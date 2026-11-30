@@ -112,6 +112,24 @@ def on_main(git: Git, ref: str, records: list[dict[str, Any]], main: str = "main
     return bool(new) and git("merge-base", "--is-ancestor", new, main).returncode == 0
 
 
+_EXISTING: set = set()  # (git callable, sha): a test repo and the real one never share an answer
+
+
+def _commit_exists(git: Git, sha: str) -> bool:
+    """A commit that exists keeps existing for the life of this process, so it is asked once.
+
+    The sweep asked `git cat-file -e` for every record and every task branch, the same answer each
+    time, and each git start leaks kernel objects on Windows. A missing
+    commit is asked again, because a fetch can bring it."""
+    key = (git, sha)
+    if key in _EXISTING:
+        return True
+    if git("cat-file", "-e", f"{sha}^{{commit}}").returncode:
+        return False
+    _EXISTING.add(key)
+    return True
+
+
 def fork_point(git: Git, branch: str, records: list[dict[str, Any]], main: str = "main") -> str | None:
     """Where `branch` left an old (rewritten) main, or None when it forks from the current one.
 
@@ -120,7 +138,7 @@ def fork_point(git: Git, branch: str, records: list[dict[str, Any]], main: str =
     is that shared commit: the branch's own commits are exactly <fork>..<branch>."""
     for record in records:
         old_tip = str(record.get("old_tip") or "")
-        if not old_tip or git("cat-file", "-e", f"{old_tip}^{{commit}}").returncode:
+        if not old_tip or not _commit_exists(git, old_tip):
             continue
         base = git("merge-base", branch, old_tip).stdout.strip()
         if base and base in record["map"] and git("merge-base", "--is-ancestor", base, main).returncode:

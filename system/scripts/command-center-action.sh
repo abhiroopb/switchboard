@@ -386,18 +386,24 @@ case "$action" in
         echo "[$(ts)] closed cmux tab $ref for $slug"
       fi
     fi
-    # Set status: paused in config.yaml
-    if grep -qE '^status:' "$ws_dir/config.yaml"; then
-      sed -i '' -E 's/^status:.*/status: "paused"/' "$ws_dir/config.yaml"
-    else
-      echo 'status: "paused"' >> "$ws_dir/config.yaml"
-    fi
+    # Set status: paused in config.yaml and the CONTEXT status line. `sed -i ''` is
+    # BSD-only: GNU sed (Git Bash on Windows) read '' as its script and failed.
+    python3 "$REPO_ROOT/system/scripts/workstream_archive.py" set-status "$slug" paused --root "$REPO_ROOT" --folder "$ws_dir" >/dev/null
     echo "[$(ts)] marked $slug as paused (workstream files remain in workstreams/$slug/)"
     ;;
 
   archive)
     slug="$target"
     ws_dir="$(ws_dir_for_slug "$slug" 2>/dev/null || true)"
+    if [[ -z "${ws_dir:-}" && -f "$ARCHIVE/$slug/CONTEXT.md" ]]; then
+      # Already moved: set status done and commit a move an earlier run left uncommitted.
+      if ! out="$(SWITCHBOARD_DIR="$REPO_ROOT" bash "$REPO_ROOT/system/scripts/archive-workstream.sh" "$slug")"; then
+        echo "ERROR: $slug not archived (see .state/archive-workstream.log)" >&2
+        exit 1
+      fi
+      echo "[$(ts)] $out"
+      exit 0
+    fi
     if [[ -z "${ws_dir:-}" ]]; then
       # No workstream folder — fall back to closing matching cmux tab
       ref=$(find_cmux_ref_by_slug "$slug")
@@ -429,16 +435,15 @@ case "$action" in
         echo "[$(ts)] closed cmux tab $ref for $slug"
       fi
     fi
-    # Move to _archive/
-    mkdir -p "$ARCHIVE"
-    if [[ -d "$ws_dir" && "$ws_dir" != "$ARCHIVE/$slug" ]]; then
-      mv "$ws_dir" "$ARCHIVE/$slug"
-      echo "[$(ts)] moved workstreams/$slug → workstreams/_archive/$slug"
+    # Status done, move to _archive/, README re-render, and one commit of exactly
+    # those paths on main, plus todo and sidebar-state cleanup (archive-workstream.sh
+    # through workstream_archive.py). Before this change this was a bare mv: the move
+    # sat uncommitted on main with status: active (example-list, example-scans).
+    if ! out="$(SWITCHBOARD_DIR="$REPO_ROOT" bash "$REPO_ROOT/system/scripts/archive-workstream.sh" "$slug")"; then
+      echo "ERROR: $slug not archived (see .state/archive-workstream.log)" >&2
+      exit 1
     fi
-    # Re-render workstreams README
-    if [[ -x "$REPO_ROOT/system/scripts/render-workstreams-readme.py" ]]; then
-      python3 "$REPO_ROOT/system/scripts/render-workstreams-readme.py" --root "$REPO_ROOT" --write >/dev/null 2>&1 || true
-    fi
+    echo "[$(ts)] $out"
     echo "[$(ts)] $slug archived"
     ;;
 

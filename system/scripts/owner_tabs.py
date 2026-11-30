@@ -26,6 +26,7 @@ CLI (one JSON line each):
   owner_tabs.py agent --ref R                   claude | amp | "" for one tab
   owner_tabs.py owner-tab --workstream SLUG     the open owner tab of a workstream
   owner_tabs.py message --ref R --from NAME     send stdin (or --text) by cmux agent message
+                                               (--park-on-fail: a refused line to CoS waits in the CoS outbox, exit 4)
   owner_tabs.py result-card --task-id ID ...    card to the owner tab, else CONTEXT.md
 
 Env: OWNER_TABS_ROOT (repo root for workstreams/, tests), SWITCHBOARD_STATE_DIR,
@@ -36,6 +37,7 @@ CMUX_BIN / CMUX.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -398,6 +400,26 @@ def agent_message(target: str, text: str, sender: str, timeout: float = 45.0) ->
     return out
 
 
+def park_refused(target: str, text: str, sender: str, reason: str) -> dict[str, Any]:
+    """`message --park-on-fail`: a line CoS refused waits in the
+    CoS outbox, which the CoS prompt hook shows on the next CoS prompt and the command-center
+    tick retries, instead of being lost with the sender's exit code. Only the CoS tab has an
+    outbox: a refused line to any other tab is not parked."""
+    try:
+        cos = cos_tab(cmux_workspaces(), agents_by_workspace(), configured_agent())
+    except Exception as error:  # noqa: BLE001
+        return {"parked": False, "reason": f"CoS tab unknown ({type(error).__name__})"}
+    if target not in {str(cos.get("ref") or ""), str(cos.get("id") or "")} or not target:
+        return {"parked": False, "reason": "not the CoS tab"}
+    try:
+        import cos_outbox
+        key = "message-" + hashlib.sha1(f"{sender}\n{text}".encode("utf-8")).hexdigest()[:16]
+        got = cos_outbox.park(key, text, sender=sender, kind="message", reason=reason)
+        return {"parked": True, "key": got["key"], "new": got["new"], "phone_push": got.get("phone_push")}
+    except Exception as error:  # noqa: BLE001
+        return {"parked": False, "reason": f"park failed ({type(error).__name__}: {error})"[:200]}
+
+
 def agent_seen(target: str, marker: str, timeout: float = 20.0) -> dict[str, Any]:
     """Did the agent in `target` already take a line holding `marker`? The wmux
     shim reads the pane's prompt log, then its screen. cmux has no such verb:
@@ -431,6 +453,16 @@ def split_report(summary: str) -> dict[str, Any]:
     return {"prose": prose, "drafts": drafts, "followups": followups}
 
 
+def owner_safe_links(text: str) -> str:
+    """review_surface.owner_safe_links: no 127.0.0.1 bridge link reaches the owner
+   . Text passes unchanged when review_surface cannot load."""
+    try:
+        from review_surface import owner_safe_links as scrub
+        return scrub(text)
+    except Exception:
+        return text or ""
+
+
 def review_link(url: str) -> str:
     if not url:
         return ""
@@ -458,7 +490,7 @@ def build_card(task: dict[str, Any], status: str, summary: str, review_url: str 
             out.pop()
     if parts["followups"]:
         out += ["", "Follow-ups:"] + [f"- {f}" for f in parts["followups"]]
-    return "\n".join(out).rstrip() + "\n"
+    return owner_safe_links("\n".join(out).rstrip()) + "\n"
 
 
 def card_message(card: str, slug: str, root: Path | None = None) -> str:
@@ -486,13 +518,43 @@ def sandbox_reaching_main(root: Path | str) -> bool:
     return same(root, main_checkout(SCRIPTS.parents[1]))
 
 
+_ARCHIVE_DATE_SUFFIX = re.compile(r"-\d{4}-\d{2}-\d{2}$")
+
+
+def workstream_context_rel(root: Path, slug: str) -> str:
+    """Repo-relative CONTEXT.md for `slug`: workstreams/<slug>/CONTEXT.md, or the
+    archived copy when the workstream was archived before the close-out ran.
+
+    A worker that archives its own workstream lands first, and the close-out line
+    and result card are written on main after. Gitignored leftovers (private/,
+    .signals/, inbox/) kept the old folder alive on main, so both writers made a
+    fresh stub CONTEXT.md there (example-tv and example-wifi,
+    rt-00000000021b). When the live file is missing, the newest of
+    _archive/<slug>/CONTEXT.md and _archive/<slug>-YYYY-MM-DD/CONTEXT.md wins."""
+    live = f"workstreams/{slug}/CONTEXT.md"
+    if not slug or (root / live).is_file():
+        return live
+    archive = root / "workstreams" / "_archive"
+    try:
+        folders = [entry for entry in archive.iterdir() if entry.is_dir()
+                   and (entry.name == slug or (entry.name.startswith(slug + "-")
+                                               and _ARCHIVE_DATE_SUFFIX.fullmatch(entry.name[len(slug):])))]
+    except OSError:
+        return live
+    found = [folder / "CONTEXT.md" for folder in folders if (folder / "CONTEXT.md").is_file()]
+    if not found:
+        return live
+    newest = max(found, key=lambda path: path.stat().st_mtime)
+    return newest.relative_to(root).as_posix()
+
+
 def write_latest_results(root: Path, slug: str, task_id: str, card: str, when: datetime | None = None) -> dict[str, Any]:
     """Put `card` at the top of "## Latest results" in root/workstreams/<slug>/CONTEXT.md.
     The section is created before the first "## " heading; at most
     LATEST_RESULTS_KEEP cards stay. Idempotent per task id."""
     if sandbox_reaching_main(root):
         return {"written": False, "reason": "sandboxed run; main is not written"}
-    path = root / "workstreams" / slug / "CONTEXT.md"
+    path = root / workstream_context_rel(root, slug)
     if not slug or not path.parent.is_dir():
         return {"written": False, "reason": f"no workstream directory for {slug or '(none)'}"}
     text = path.read_text(encoding="utf-8") if path.is_file() else f"# {owner_title(slug, root)}\n"
@@ -720,7 +782,7 @@ def commit_written_paths(root: Path, rels: list[str], message: str) -> dict[str,
 
 
 def _commit_context(root: Path, slug: str, task_id: str, was_dirty: bool) -> dict[str, Any]:
-    rel = f"workstreams/{slug}/CONTEXT.md"
+    rel = workstream_context_rel(root, slug)
     if was_dirty:
         return {"committed": False, "reason": f"{rel} had uncommitted edits on main; card left for the next landing"}
     outcome = commit_written_paths(root, [rel], f"{task_id}: result card recorded in {rel}")
@@ -791,7 +853,7 @@ def deliver_result_card(task: dict[str, Any], status: str, summary: str, review_
         fallback_reason = f"owner tab {tab_title(tab)} unreachable: {sent.get('reason')}"
     else:
         fallback_reason = "no open owner tab"
-    rel = f"workstreams/{slug}/CONTEXT.md"
+    rel = workstream_context_rel(root, slug)
     was_dirty = dirty_by_others(root, rel)
     if private_workstreams.is_private_slug(slug, root):  # CONTEXT.md is tracked: status and pointer only
         card = build_card(task, status, private_workstreams.WITHHELD_REPORT, review_url, root)
@@ -841,6 +903,9 @@ def main() -> int:
     ms.add_argument("--decode-marks", action="store_true", help='turn " ⏎ " markers into newlines first')
     ms.add_argument("--require-verified", action="store_true",
                     help="exit 0 only when delivery is proven (wmux: prompt-log match), not merely accepted")
+    ms.add_argument("--park-on-fail", action="store_true",
+                    help="a refused line to the CoS tab goes to the CoS outbox (cos_outbox.py), which the CoS "
+                         "prompt hook shows on the next CoS prompt; exit 4 when parked")
     sn = sub.add_parser("seen")
     sn.add_argument("--ref", required=True)
     sn.add_argument("--marker", required=True)
@@ -885,6 +950,11 @@ def main() -> int:
         if args.decode_marks:
             text = decode_marks(text)
         out = agent_message(args.ref, text, args.sender)
+        if args.park_on_fail and not out.get("ok"):
+            out["parked"] = park_refused(args.ref, text, args.sender, str(out.get("reason") or ""))
+            if out["parked"].get("parked"):
+                print(json.dumps(out))
+                return 4
         print(json.dumps(out))
         if args.require_verified:
             return 0 if out.get("verified") else (3 if out.get("ok") else 1)

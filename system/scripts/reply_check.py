@@ -1978,7 +1978,7 @@ _REVIEW_FRAMED_RE = re.compile(r"^\s*(?:review|please review|re-?review)\b.*\b(?
 
 def review_framed(title: str) -> bool:
     """True when a to-do or ask label asks the owner to *review* a PR (auto-capture's
-    "Review GitHub PR: …" and hand-written "Review acme/x#12 …"). "Get review
+    "Review GitHub PR: …" and hand-written "Review example/x#12 …"). "Get review
     and merge example-repo#10002" is the owner's own work, not review-framed."""
     return bool(_REVIEW_FRAMED_RE.search(str(title or "")))
 

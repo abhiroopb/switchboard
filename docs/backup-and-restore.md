@@ -26,6 +26,7 @@ Every command runs from the switchboard folder.
 | Bring commit history back into a folder with no `.git` | `python3 system/scripts/local_backup.py restore-git --into "<switchboard folder>"` |
 | Clone the history somewhere new | `git clone local/backups/<hostname>/<date>/repo.bundle <new folder>` |
 | Take a backup now | `python3 system/scripts/local_backup.py run` |
+| Take one only if today has none (what the schedule runs) | `python3 system/scripts/local_backup.py run --if-due` |
 | List backups and sizes | `python3 system/scripts/local_backup.py list` |
 | Re-check the newest backup | `python3 system/scripts/local_backup.py verify` |
 
@@ -41,9 +42,9 @@ A restore is safe to rerun:
 
 ## Schedule and retention
 
-- **Schedule.** `com.switchboard.local-backup` runs at 02:30 local time, through Task Scheduler on Windows and launchd on a Mac. A laptop that was asleep runs it at wake.
+- **Schedule.** `com.switchboard.local-backup` runs at 02:30 local time, through Task Scheduler on Windows and launchd on a Mac. A laptop that was asleep runs it at wake. It also runs after each sign-in (10 minutes after, on Windows), because the task runs only while you are signed in and a start skipped for that reason is never caught up: a Windows Update restart in the afternoon of 2026-11-20 left nobody signed in until the next afternoon, and that night got no copy. Both triggers run `run --if-due`, which does nothing when today's full copy exists or another run is going. A partial or broken copy counts as none.
 - **Retention.** It keeps the 14 newest daily copies, then the newest copy of each of the 8 weeks before them. Pruning runs only after a new backup passes verification, and only inside this machine's folder.
-- **Alerts.** A failed run sends CoS one urgent line. The `local-backup-health` background task checks every 6 hours and sends the same line when the newest copy is over 48 hours old. An unresolved problem repeats at most once a day.
+- **Alerts.** A failed run sends CoS one urgent line. The `local-backup-health` background task checks every 6 hours and sends the same line when the newest copy is over 48 hours old. An unresolved problem repeats at most once a day. While a run holds the lock (under 6 hours old), an old copy reads `running` and sends nothing, so a laptop that slept for days does not alert minutes into the run that replaces it.
 - **Doctor.** `check-windows-install.py` shows the newest copy, its age, the copy count and the disk used.
 - **Processes.** One Python process plus four git calls, with no per-file forks.
 - **Refusals.** A run that finds no files, a missing folder, or a folder under half its last file count publishes nothing and alerts CoS, so one bad night cannot push out good copies. `run --allow-shrink` overrides this after a deliberate cleanup.
@@ -77,7 +78,7 @@ Add-Type -AssemblyName System.Security; [Text.Encoding]::UTF8.GetString([Securit
 
 Credential files outside these folders (for example `~/.claude.json` or `~/.config/<tool>/credentials.json`) are never read.
 
-**Owner files.** `owner.zip` holds `local/agents-local.md`, `local/user-lens.yaml` when it exists, and `local/machines/`. Nothing else under `local/` is opened, so `local/backups` and `local/verify-logs` never go into a backup. These files get the same token scan as every other file. A file with a hit, or a file under `machines/` with a secret-looking key, stays out whole and is named in `LEFT-OUT.txt` and in the run's warnings. A named file that is gone since the last backup is a warning too. Warnings stay in `system/state/local-backup.json` until the next run and send no CoS line. A restore with `--home` writes them to `<home>/switchboard-local`, never to the real `local/`.
+**Owner files.** `owner.zip` holds `local/agents-local.md`, `local/user-lens.yaml` when it exists, and `local/machines/`. Nothing else under `local/` is opened, so `local/backups` and `local/verify-logs` never go into a backup. `local/skill-settings.json` stays out on purpose: it holds the private values (account numbers, Sheet IDs, the home address) that the finance-sync, mortgage-statement and organizing-downloads skills read at run time, so no dated backup carries them (Account Security). Its only copy is the live file, which Dropbox syncs with the switchboard folder. If it is lost, those three skills stop with a message naming the file, and it has to be rebuilt from the owner's records. These files get the same token scan as every other file. A file with a hit, or a file under `machines/` with a secret-looking key, stays out whole and is named in `LEFT-OUT.txt` and in the run's warnings. A named file that is gone since the last backup is a warning too. Warnings stay in `system/state/local-backup.json` until the next run and send no CoS line. A restore with `--home` writes them to `<home>/switchboard-local`, never to the real `local/`.
 
 **Git history.** A bundle cannot be redacted, so every run scans all refs and stashes for token shapes. A hit withholds `repo.bundle` from that night's copy and alerts CoS, naming the commit, file and kind. Fix the history, or set `SWITCHBOARD_BACKUP_ALLOW_HISTORY=on` in `~/.switchboard/env` for a false alarm. `HISTORY_FALSE_ALARMS` in `local_backup.py` pins one reviewed exception by commit, path and kind: fake key headers in the backup's own test file.
 

@@ -168,6 +168,14 @@ def check_mcp() -> None:
     else:
         add("warn", "mcp chrome-devtools", f"not the sanctioned headless profile ({args[:80]}); "
             "rerun install-claude-code.sh, which replaces it")
+    browser = {name: " ".join(spec.get("args", [])) for name, spec in servers.items()
+               if name.startswith("chrome-devtools") and isinstance(spec, dict)}
+    eager = sorted(name for name, text in browser.items() if "lazy_mcp.py" not in text)
+    if browser and not eager:
+        add("ok", "mcp browser tools", "start on a session's first browser call (lazy_mcp.py)")
+    elif browser and os.environ.get("SWITCHBOARD_LAZY_MCP", "").lower() != "off":
+        add("warn", "mcp browser tools", f"{', '.join(eager)} start with every session, about 200 MB each; "
+            "rerun install-claude-code.sh, which puts them behind lazy_mcp.py")
     if owner == "off" and "chrome-devtools-owner" in servers:
         add("warn", "mcp chrome-devtools-owner", "registered, but this machine never opted in to the owner's browser; "
             "rerun install-claude-code.sh, which removes it")
@@ -384,7 +392,7 @@ def check_backup() -> None:
     report = local_backup.health(ROOT)
     sizes = f"{report['copies']} copies, {local_backup.fmt_bytes(report['bytes_on_disk'])} on disk"
     fix = "python3 system/scripts/local_backup.py run"
-    if report["status"] == "ok":
+    if report["status"] in ("ok", "running"):
         add("ok", "backup", f"{report['reason']}; {sizes}")
     else:
         add("warn", "backup", f"{report['reason']}; {sizes} (run: {fix})")

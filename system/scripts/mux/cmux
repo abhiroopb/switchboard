@@ -5,4 +5,15 @@ set -euo pipefail
 # Parameter expansion, not $(dirname): a fork is a leaked process on Windows.
 here="${BASH_SOURCE[0]//\\//}"
 if [[ "$here" == */* ]]; then here="${here%/*}"; else here="."; fi
+# Text typed into a tab is never a path: Git Bash rewrites a leading-slash argument such as
+# "/exit" or "/rc" into "C:/Program Files/Git/exit" when it starts the native Python.
+# Other commands keep the
+# conversion, because callers pass /c/... file paths.
+# With conversion off, the shim path must already be a Windows path: a caller that names this
+# wrapper as /c/... (lib/mux.sh does) would hand Python "/c/Users/.../cmux-shim.py".
+case "${1:-}" in
+    send|message)
+        [[ "$here" =~ ^/([A-Za-z])/(.*)$ ]] && here="${BASH_REMATCH[1]}:/${BASH_REMATCH[2]}"
+        export MSYS2_ARG_CONV_EXCL='*' ;;
+esac
 exec "${SWITCHBOARD_PYTHON:-python3}" "$here/cmux-shim.py" "$@"

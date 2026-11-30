@@ -1553,7 +1553,12 @@ class Shim:
     # Refused, never typed: a blocked pane (a dialog would take the keystrokes as
     # its answer), a composer holding a draft, an unreadable composer, and a pane
     # that runs no Claude session.
-    COMPOSER_RULE = re.compile(r"^\s*─{10,}\s*$")
+    # Claude Code 2.1.332 draws the effort level inside the composer's top rule
+    # (`──────…── ◉ xhigh · /effort ─`, rt-00000000020a). A rule of bare `─`
+    # only read every CoS screen as "no Claude composer", so worker questions, report
+    # callbacks and flush lines were all refused from about 3:30 PM PT. A rule is ten or
+    # more `─`, optionally followed by one short label and a closing run of `─`.
+    COMPOSER_RULE = re.compile(r"^\s*─{10,}(?:[^─\n]{1,60}─+)?\s*$")
     COMPOSER_HINTS = (re.compile(r'^\s*Try "[^"]*"\s*$'), re.compile(r"^\s*Press up to edit queued messages\s*$"))
     # Claude Code draws its prompt as "❯", or as a plain ">" (seen on Windows). A ">"
     # counts only on a line fenced by two rules, which no shell draws, and never as ">>".
@@ -1751,7 +1756,10 @@ class Shim:
             return done(failure_reason=str(error))
         entry = self.agent_entry(sid)
         screen, state, draft, suggestion = self.read_composer(sid)
-        agent = str(entry.get("agent") or "").lower()
+        # wmux 2.49 can leave `agent` null on a live Claude pane and name it only as the
+        # session's provider (the CoS pane), which made a parse miss read as
+        # "no Claude composer" instead of "not fully on screen".
+        agent = str(entry.get("agent") or entry.get("sessionProvider") or "").lower()
         is_claude = agent == "claude" or (not agent and state != "none")
         reply["recipient_has_agent"] = is_claude
         if agent and agent != "claude":
@@ -1940,13 +1948,21 @@ class Shim:
 
     @classmethod
     def above_composer(cls, screen: str) -> str:
-        """The screen above the live Claude composer (all of it when none shows)."""
+        """The screen above the live Claude composer (all of it when none shows). The
+        prompt mark is the one composer() reads, `❯` or a plain `>`: this check took
+        only `❯`, so on the Windows CoS, which draws `>`, a report left unsent in the box
+        counted as seen on screen. The 2026-11-20 digest-stale alert was marked delivered
+        that way and then read as an owner draft that held every digest that afternoon."""
         lines = screen.splitlines()
-        top = None
+        top = bottom = None
         for i, line in enumerate(lines):
-            if line.lstrip().startswith("❯") and i and cls.COMPOSER_RULE.match(lines[i - 1]):
-                top = i - 1
-        return "\n".join(lines[:top] if top is not None else lines)
+            if cls.prompt_at(line) is not None and i and cls.COMPOSER_RULE.match(lines[i - 1]):
+                top, bottom = i - 1, None
+            elif cls.COMPOSER_RULE.match(line) and top is not None and i > top + 1 and bottom is None:
+                bottom = i
+        # A composer needs its closing rule, as in composer(): a rule and a `>` line in
+        # scrollback with no live box below must not cut the screen short.
+        return "\n".join(lines[:top] if top is not None and bottom is not None else lines)
 
     def cmd_agent(self, pos, flags) -> None:
         sub = pos[0] if pos else ""

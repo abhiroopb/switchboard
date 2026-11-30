@@ -62,7 +62,7 @@ READY = "❯ \n  ⏵⏵ bypass permissions on (shift+tab to cycle)"
 
 def helper(expr: str, **env: str) -> str:
     """Run `expr` in a bash that sourced cmux-helpers.sh; returns stdout."""
-    base = {k: v for k, v in os.environ.items() if not k.startswith(("SWITCHBOARD_COS", "CMUX", "WMUX"))}
+    base = {k: v for k, v in os.environ.items() if not k.startswith(("SWITCHBOARD_COS", "SWITCHBOARD_PHONE", "CMUX", "WMUX"))}
     base.update({"SWITCHBOARD_TEST_SANDBOX": "1", "SWITCHBOARD_AGENT": "claude", "REPO_ROOT": str(ROOT).replace("\\", "/"),
                  "SWITCHBOARD_LOCAL_DIR": env.pop("SWITCHBOARD_LOCAL_DIR", str(ROOT / "no-such-local")), "SWITCHBOARD_MACHINE": "TESTBOX"})
     base.update(env)
@@ -75,7 +75,7 @@ def helper(expr: str, **env: str) -> str:
 class HelperLines(unittest.TestCase):
     def test_start_day_cos_line_has_named_remote_control(self) -> None:
         line = helper("agent_interactive_command ultra switchboard")
-        self.assertTrue(line.startswith("SWITCHBOARD_COS_REMOTE_CONTROL_LAUNCH=1 claude "), line)
+        self.assertTrue(line.startswith("SWITCHBOARD_COS_REMOTE_CONTROL_LAUNCH=1 CLAUDE_CODE_DISABLE_NOTIFICATION_PRESENCE_CHECK=1 claude "), line)
         self.assertTrue(line.rstrip().endswith("--remote-control CoS"), line)
         self.assertIn("--dangerously-skip-permissions --model opus --effort high", line)
 
@@ -88,13 +88,14 @@ class HelperLines(unittest.TestCase):
             line = helper(expr)
             self.assertNotIn("--remote-control", line, expr)
             self.assertNotIn("SWITCHBOARD_COS_REMOTE_CONTROL_LAUNCH", line, expr)
+            self.assertNotIn("NOTIFICATION_PRESENCE_CHECK", line, expr)
 
     def test_routine_launch_keeps_the_seed_prompt_after_the_name(self) -> None:
         line = helper('SWITCHBOARD_LAUNCH_SEED_FILE="" local_amp_launch_command "$REPO_ROOT/routines/switchboard" ultra switchboard')
         match = re.search(r"--remote-control CoS (\S.*)$", line.strip())
         self.assertIsNotNone(match, line)
         self.assertNotRegex(match.group(1), r"^--", "the seed prompt must follow the explicit name")
-        self.assertIn("SWITCHBOARD_COS_REMOTE_CONTROL_LAUNCH=1 SWITCHBOARD_WORKSTREAM_SLUG=", line)
+        self.assertIn("SWITCHBOARD_COS_REMOTE_CONTROL_LAUNCH=1 CLAUDE_CODE_DISABLE_NOTIFICATION_PRESENCE_CHECK=1 SWITCHBOARD_WORKSTREAM_SLUG=", line)
 
     def test_routine_resume_carries_the_flag(self) -> None:
         line = helper(f'local_agent_resume_command "$REPO_ROOT/routines/switchboard" ultra {SESSION} switchboard')
@@ -123,6 +124,24 @@ class HelperLines(unittest.TestCase):
                "worktree": str(ROOT), "mode": "ultra", "agent": "claude", "session_id": SESSION}
         self.assertNotIn("--remote-control", dispatch.launch_command_for(row))
         self.assertNotIn("--remote-control", dispatch.launch_command_for({**row, "workstream": "switchboard"}))
+        self.assertNotIn("NOTIFICATION_PRESENCE_CHECK", dispatch.launch_command_for({**row, "workstream": "switchboard"}))
+
+    def test_phone_push_presence_switch_rides_on_cos_only(self) -> None:
+        """cos_phone_push.py decides presence, so CoS turns off Claude Code's own check."""
+        presence = "CLAUDE_CODE_DISABLE_NOTIFICATION_PRESENCE_CHECK=1 "
+        self.assertIn(presence, helper("agent_interactive_command ultra switchboard"))
+        self.assertIn(presence, helper(f'local_agent_resume_command "$REPO_ROOT/routines/switchboard" ultra {SESSION} switchboard'))
+        for value in ("off", "OFF", "0", "false", "no"):
+            line = helper("agent_interactive_command ultra switchboard", SWITCHBOARD_PHONE_PUSH=value)
+            self.assertNotIn(presence, line, value)
+            self.assertIn("--remote-control CoS", line, "the push switch never turns Remote Control off")
+        # No Remote Control, no phone: the presence line goes with it.
+        self.assertNotIn(presence, helper("agent_interactive_command ultra switchboard", SWITCHBOARD_COS_REMOTE_CONTROL="off"))
+        local = Path(tempfile.mkdtemp(prefix="launch-cos-push-"))
+        self.addCleanup(shutil.rmtree, local, True)
+        (local / "machines").mkdir()
+        (local / "machines" / "TESTBOX.env").write_text("SWITCHBOARD_PHONE_PUSH=off\n", encoding="utf-8")
+        self.assertNotIn(presence, helper("agent_interactive_command ultra switchboard", SWITCHBOARD_LOCAL_DIR=str(local)))
 
 
 class Launcher(unittest.TestCase):
@@ -166,7 +185,7 @@ class Launcher(unittest.TestCase):
         proc = self.run_launch("--dry-run")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         line = proc.stdout.strip()
-        self.assertIn("SWITCHBOARD_COS_REMOTE_CONTROL_LAUNCH=1 claude --dangerously-skip-permissions", line)
+        self.assertIn("SWITCHBOARD_COS_REMOTE_CONTROL_LAUNCH=1 CLAUDE_CODE_DISABLE_NOTIFICATION_PRESENCE_CHECK=1 claude --dangerously-skip-permissions", line)
         self.assertTrue(line.endswith("--remote-control CoS CoS"), line)  # explicit name, then the CoS seed
         self.assertEqual(self.calls(), [])
 

@@ -32,6 +32,14 @@ class EmptyPointerTests(unittest.TestCase):
 
 
 class HttpModeTests(unittest.TestCase):
+    def setUp(self):
+        # Another test module in the same run may have probed a live bridge (an
+        # older protocol renders 127.0.0.1); these tests pin a fresh process.
+        for name in ("_NOTE_LINK_PROTOCOL", "_NOTE_LINK_UP"):
+            guard = mock.patch.object(rs, name, None)
+            guard.start()
+            self.addCleanup(guard.stop)
+
     def test_wmux_picks_http_only_when_server_answers(self):
         with mock.patch.dict(os.environ, {"SWITCHBOARD_MUX": "wmux"}):
             os.environ.pop("SWITCHBOARD_NOTE_LINK", None)
@@ -39,6 +47,36 @@ class HttpModeTests(unittest.TestCase):
                 self.assertEqual(rs.note_link_mode(), "http")
             with mock.patch.object(rs, "note_link_server_up", return_value=False):
                 self.assertNotEqual(rs.note_link_mode(), "http")
+
+    def probe(self, port: int) -> bool:
+        with mock.patch.dict(os.environ, {"SWITCHBOARD_NOTE_LINK_PORT": str(port)}),                 mock.patch.object(rs, "_NOTE_LINK_UP", None), mock.patch.object(rs, "_NOTE_LINK_PROTOCOL", None):
+            up = rs.note_link_server_up()
+            return up, rs._NOTE_LINK_PROTOCOL
+
+    def test_a_bridge_that_accepts_but_answers_slowly_counts_as_up(self):
+        # The switchboard port's done report: the idle bridge took 5 to
+        # 18 s to page back in, the 0.5 s probe missed, and "Open in Obsidian" became
+        # a file:// link a wmux pane never opens. Wrong impl: any probe miss means down.
+        import socket
+
+        listener = socket.socket()
+        self.addCleanup(listener.close)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(5)  # accepts from the backlog, never replies
+        self.assertEqual(self.probe(listener.getsockname()[1]), (True, None))
+        with mock.patch.dict(os.environ, {"SWITCHBOARD_MUX": "wmux"}), mock.patch.object(rs, "_NOTE_LINK_PROTOCOL", None):
+            os.environ.pop("SWITCHBOARD_NOTE_LINK", None)
+            with mock.patch.object(rs, "note_link_server_up", return_value=True):
+                self.assertRegex(rs.note_click_url(NOTE), r"^http://obsidian\.localhost:\d+/n/[0-9a-f]{10}$")
+
+    def test_nothing_on_the_port_is_down(self):
+        import socket
+
+        spare = socket.socket()
+        spare.bind(("127.0.0.1", 0))
+        port = spare.getsockname()[1]
+        spare.close()
+        self.assertEqual(self.probe(port), (False, None))
 
     def test_forced_mode_wins(self):
         with mock.patch.dict(os.environ, {"SWITCHBOARD_MUX": "wmux", "SWITCHBOARD_NOTE_LINK": "file"}):
@@ -52,14 +90,14 @@ class HttpModeTests(unittest.TestCase):
             (root / NOTE).write_text("# note", encoding="utf-8")
             with mock.patch.object(rs, "vault_root", return_value=root):
                 url = rs.http_note_url(NOTE)
-                self.assertTrue(url.startswith("http://127.0.0.1:"))
+                self.assertTrue(url.startswith("http://obsidian.localhost:"))
                 self.assertEqual(rs.click_url_note(url), NOTE)
         self.assertIsNone(rs.http_url_note("http://example.com/open?file=" + NOTE))
 
     def test_http_render_is_stable(self):
         with mock.patch.dict(os.environ, {"SWITCHBOARD_NOTE_LINK": "http"}):
             once = rs.report_text("Review done", review_url=rs.obsidian_uri(NOTE))
-            self.assertIn("[Open in Obsidian](http://127.0.0.1:", once)
+            self.assertIn("[Open in Obsidian](http://obsidian.localhost:", once)
             self.assertEqual(rs.report_text(once), once)
 
 
@@ -74,6 +112,10 @@ class ShortHttpLinkTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name).resolve()
+        for name in ("_NOTE_LINK_PROTOCOL", "_NOTE_LINK_UP"):
+            guard = mock.patch.object(rs, name, None)
+            guard.start()
+            self.addCleanup(guard.stop)
         (self.root / "workstreams" / "example-boots").mkdir(parents=True)
         (self.root / self.LONG).write_text("# note", encoding="utf-8")
         env = {"SWITCHBOARD_VAULT_ROOT": str(self.root), "SWITCHBOARD_NOTE_LINK": "http"}
@@ -90,8 +132,9 @@ class ShortHttpLinkTests(unittest.TestCase):
 
     def test_link_is_short_and_stable(self):
         url = rs.http_note_url(self.LONG)
-        self.assertEqual(url, f"http://127.0.0.1:7472/n/{rs.note_link_id(self.LONG)}")
-        self.assertLessEqual(len(url), 40)
+        self.assertEqual(url, f"http://obsidian.localhost:7472/n/{rs.note_link_id(self.LONG)}")
+        # obsidian.localhost makes it 43; the long /open?file= form ran past 100 and wrapped.
+        self.assertLessEqual(len(url), 45)
         self.assertEqual(rs.note_link_id(self.LONG), rs.note_link_id(self.LONG[:-3]))
         self.assertEqual(rs.note_link_id(self.LONG), rs.note_link_id(self.LONG.replace("/", "\\")))
 

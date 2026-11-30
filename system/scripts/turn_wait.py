@@ -182,6 +182,23 @@ def _report(args: list[str], summary: str) -> tuple[subprocess.CompletedProcess,
     return result, reply if isinstance(reply, dict) else {"raw": line[:300]}
 
 
+def _rewait(row: dict, text: str) -> bool:
+    """The same ask CoS already has, on a row whose wait has since ended (a background
+    job woke the worker, its heartbeat ended the wait, and the turn parked again on the
+    same text): mark the row waiting again without a second callback, so the digest
+    does not show a parked worker as running."""
+    if row.get("needs_ruling") or str(row.get("summary") or "").lower().startswith("waiting on the owner"):
+        return False
+    args = [sys.executable, str(SCRIPTS / "running-task-state.py"), "update", "--task-id", str(row["id"]),
+            "--status", "active", "--needs-ruling", "--summary", callback_summary(text)]
+    if row.get("attempt_id"):
+        args += ["--attempt-id", str(row["attempt_id"])]
+    try:
+        return subprocess.run(args, capture_output=True, text=True, timeout=60).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def park(thread_id: str, text: str, dry_run: bool = False) -> dict[str, object]:
     if os.environ.get("TURN_WAIT_DISABLED") == "1":
         return {"sent": False, "reason": "disabled"}
@@ -196,7 +213,10 @@ def park(thread_id: str, text: str, dry_run: bool = False) -> dict[str, object]:
     for row in rows:
         task_id = str(row["id"])
         if _seen(task_id, digest, record=False):
-            out.append({"task_id": task_id, "sent": False, "reason": "already sent for this text"})
+            entry: dict[str, object] = {"task_id": task_id, "sent": False, "reason": "already sent for this text"}
+            if not dry_run and _rewait(row, text):
+                entry["rewaited"] = True
+            out.append(entry)
             continue
         args = ["bash", str(SCRIPTS / "report-to-cos.sh"), "--task-id", task_id, "--status", "active", "--needs-ruling",
                 "--delivery", "direct", "--thread-id", thread_id]

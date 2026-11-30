@@ -319,6 +319,36 @@ class WmuxProvenDeliveryTest(unittest.TestCase):
         out = self.h.run("agent", "seen", "workspace:1", "--marker", "[🧭 switchboard · rt-9] done:", "--json")
         self.assertFalse(json.loads(out.stdout)["seen"], out.stdout)
 
+    def test_agent_seen_ignores_a_line_still_in_a_plain_gt_composer(self):
+        # the Windows CoS draws its prompt as ">". The
+        # alert sat unsent in that box, `seen` found it "on screen", the row was marked
+        # delivered, and every next-up digest that afternoon deferred on it as a draft.
+        self.h.set_state(prompt_log=[], submitted=[],
+                         composer={"mark": ">", "draft": "[📊 Switchboard Maintenance · digest-stale-1] blocked: unsent",
+                                   "scrollback": ["● Done."]})
+        out = self.h.run("agent", "seen", "workspace:1", "--marker", "[📊 Switchboard Maintenance · digest-stale-1] blocked:", "--json")
+        self.assertFalse(json.loads(out.stdout)["seen"], out.stdout)
+        # The same line in the transcript above that composer is seen.
+        self.h.set_state(composer={"mark": ">", "draft": "",
+                                   "scrollback": ["> [📊 Switchboard Maintenance · digest-stale-1] blocked: taken", "● On it."]})
+        out = self.h.run("agent", "seen", "workspace:1", "--marker", "[📊 Switchboard Maintenance · digest-stale-1] blocked:", "--json")
+        self.assertEqual(json.loads(out.stdout)["where"], "screen", out.stdout)
+
+    def test_above_composer_agrees_with_the_composer_parser(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("cmux_shim_above", SHIM)
+        shim = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(shim)
+        rule = "─" * 30
+        for mark in ("❯", ">"):
+            screen = f"history line\n{rule}\n{mark} unsent text\n{rule}\n  ? for shortcuts\n"
+            self.assertEqual(shim.Shim.composer(screen)[0], "claude-text", mark)
+            self.assertEqual(shim.Shim.above_composer(screen), "history line", mark)
+        self.assertEqual(shim.Shim.above_composer("PS C:\\> dir\nout\n"), "PS C:\\> dir\nout")
+        # No closing rule, no composer: a scrollback rule and `>` line must not cut the screen.
+        self.assertEqual(shim.Shim.above_composer(f"intro\n{rule}\n> quoted line\nreport text"),
+                         f"intro\n{rule}\n> quoted line\nreport text")
+
     def test_agent_seen_rejects_a_pointer_line_cut_short(self):
         # The opening arrived, the file path did not.
         self.h.set_state(prompt_log=["[🧭 switchboard · rt-9] done: start … [full message, 2900 characters: C:\\Us"])

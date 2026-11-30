@@ -180,7 +180,8 @@ FILING_PROMISE_PATTERNS = [
         re.I,
     ),
     # "open a ticket", "raise an issue", "log a bug": the bare and -s forms double as nouns and
-    # adjectives ("the run log records the source", "three open issues"), so they promise a record only with a determiner before the noun.
+    # adjectives ("the run log records the source", "three open issues"; a session report,
+    # rt-00000000021e), so they promise a record only with a determiner before the noun.
     re.compile(
         rf"\b(?:opens?|creates?|logs?|raises?)\s+{_DET}\s+(?:\w+\s+){{0,2}}?{_RECORD_NOUN}\b",
         re.I,
@@ -252,6 +253,16 @@ _NOUN_BEFORE = re.compile(
     r"\b(?:a|an|the|this|that|each|every|one|any|no|which|whose|its|his|her|our|your|their|my|same|other|new|old)\s*$",
     re.I,
 )
+# "The UI dump file this task wrote was removed" once raised "Filing promised ('file this task')":
+# "file" right after a word that makes a file name ("dump file", "log file", "temp file") is a
+# file on disk. Everywhere else "file" stays a possible verb, so "Workers file a ticket" and
+# "- file a bug" still read as promises: a false alarm costs less than a missed filing.
+_NOUN_COMPOUND_BEFORE = re.compile(
+    r"\b(?:dump|log|temp|tmp|lock|state|config|output|scratch|json|csv|md|text|data|patch|diff|backup"
+    r"|source|test|ui|cache|env|image|video|audio|zip|pdf|html|script|batch|settings|manifest|trace|crash)"
+    r"[\s-]*$",
+    re.I,
+)
 # The check's own warning, appended to a stored report, is not a promise ("create the record via
 # switchboard"): a report read a second time (result cards, reconcile) re-flagged itself.
 _OWN_WARNING = re.compile(re.escape("⚠️ Filing promised, no record URL") + r".*?\(external-replies Rule 9\)\.?", re.S)
@@ -289,7 +300,10 @@ def _names_tracker(sentence: str) -> bool:
 
 
 def _is_noun_file(text: str, match: re.Match[str]) -> bool:
-    return bool(re.match(r"file\b", match.group(0), re.I)) and bool(_NOUN_BEFORE.search(text[max(0, match.start() - 12):match.start()]))
+    if not re.match(r"file\b", match.group(0), re.I):
+        return False
+    before = text[max(0, match.start() - 24):match.start()]
+    return bool(_NOUN_BEFORE.search(before[-12:]) or _NOUN_COMPOUND_BEFORE.search(before))
 
 
 def has_record_url(text: str) -> bool:
@@ -526,51 +540,42 @@ def _is_example_path(path: str) -> bool:
     return path.startswith("/abs/")
 
 
-# An image word used as the name of a program, not a picture: "The poster and report-to-cos.sh
-# now clear a lock folder" means the next-up digest poster script. The word is the
-# software sense when a tool noun follows it ("the screenshot script", "the thumbnail job"), when
-# it is paired with a script file ("the poster and report-to-cos.sh"), or, for "poster", which
-# also names whatever posts, when a program word comes before it ("the digest poster", "the
-# original poster") or a program verb follows it ("the poster ticks", "the poster now clears").
-# Picture verbs ("the poster shows", "two posters attached") still read as images.
-_CODE_FILE = r"`?[\w./\\-]+\.(?:sh|py|ps1|ts|js|mjs|cjs|bash|zsh)\b`?"
-# A tool noun with a label after it ("the screenshot step 3") is still a picture.
+# An image word used as the name of a program, not a picture: a
+# tool noun after it ("the screenshot script", "the thumbnail job") is the software sense. A
+# tool noun with a label after it ("the screenshot step 3") is still a picture.
 _SOFTWARE_AFTER = re.compile(
     r"^\s+(?:script|scripts|job|jobs|loop|loops|daemon|daemons|process|processes|lock|locks|tick|ticks|cron|hook|hooks"
     r"|bot|bots|service|services|cli|tool|tools|step|steps|module|modules|routine|routines|worker|workers)\b(?!\s+#?\d)",
     re.I,
 )
-_CODE_FILE_PAIR = re.compile(rf"^\s*(?:,|/|\band\b|\bor\b|\bplus\b)\s*(?:the\s+)?{_CODE_FILE}", re.I)
-# A picture modifier right before "poster" keeps it an image ("the final poster now ...").
-_PICTURE_BEFORE = re.compile(
-    r"\b(?:attached|new|final|draft|printed|printable|launch|event|movie|film|campaign|\d+|two|three|four|five|six)\s+$",
-    re.I,
-)
-_AGENT_WORD = re.compile(r"\bposters?\b", re.I)
-_AGENT_BEFORE = re.compile(
-    r"\b(?:digest|next-?up|autopost|auto-post|slack|message|comment|reply|original|forum|thread|cron|job|bot|launchd"
-    r"|scheduled|background|command-center|loop|script)\s+$",
-    re.I,
-)
-_AGENT_AFTER = re.compile(
-    r"^\s+(?:(?:now|also|then|still|only|already|never|no longer)\s+)?"
-    r"(?:posts?|posted|posting|ticks?|ticked|clears?|cleared|stops?|stopped|retries|retried|sends?|sent"
-    r"|fires?|fired|locks?|locked|skips?|skipped|exits?|exited|crash(?:es|ed)?|hangs?|hung|reclaims?|reclaimed"
-    r"|removes?|removed|waits?|waited|delivers?|delivered)\b",
-    re.I,
-)
+# "Poster" is an image only when an image file sits right by it (CoS, rt-00000000021f).
+# The word more often names whoever or whatever posts: "the poster didn't install an OS" meant a
+# Reddit poster and "the live poster for Mon 10:00 AM PT" meant the next-up
+# digest script, and both drew "⚠️ Image not linked ("poster")". Guessing the
+# sense from the words around it kept missing, so the test is now the file: an
+# image extension on the same line within 60 characters ("poster-v2.png", "the PNG poster"). An
+# image path or link anywhere in the report already clears the warning (`has_image_link`), and
+# "generated/exported/rendered posters" stays its own picture phrase in IMAGE_MENTION.
+_POSTER_WORD = re.compile(r"posters?", re.I)
+_IMAGE_EXT_NEAR = re.compile(r"\b(?:" + "|".join(IMAGE_EXTS) + r")\b", re.I)
+_POSTER_WINDOW = 60
 
 
 def _software_sense(blob: str, match: re.Match) -> bool:
-    before, after = blob[max(0, match.start() - 40):match.start()], blob[match.end():match.end() + 80]
-    if _SOFTWARE_AFTER.match(after):
-        return True
-    if not _AGENT_WORD.fullmatch(match.group(0)) or _PICTURE_BEFORE.search(before):
-        return False
-    return bool(_AGENT_BEFORE.search(before) or _AGENT_AFTER.match(after) or _CODE_FILE_PAIR.match(after))
+    return bool(_SOFTWARE_AFTER.match(blob[match.end():match.end() + 80]))
+
+
+def _poster_has_image_file(blob: str, match: re.Match) -> bool:
+    line_start = blob.rfind("\n", 0, match.start()) + 1
+    line_end = blob.find("\n", match.end())
+    line_end = len(blob) if line_end < 0 else line_end
+    window = blob[max(line_start, match.start() - _POSTER_WINDOW):min(line_end, match.end() + _POSTER_WINDOW)]
+    return bool(_IMAGE_EXT_NEAR.search(window))
 
 
 def _explicit_image_mention(blob: str, match: re.Match) -> bool:
+    if _POSTER_WORD.fullmatch(match.group(0)):
+        return _poster_has_image_file(blob, match)
     before, after = blob[max(0, match.start() - 40):match.start()], blob[match.end():match.end() + 60]
     if _MENTION_LIST.match(after) or _software_sense(blob, match):
         return False
@@ -748,10 +753,16 @@ _LOCAL_IMAGE_URL = re.compile(r"file://(?P<path>[^\s<>)\]\"']+?" + _IMAGE_EXT + 
 _MD_ANY_LINK = re.compile(r"\[(?P<label>[^\]\n]+)\]\((?P<target>[^\s)]+)\)")
 
 
+# The obsidian:// pointer to a compare note.
+_OBSIDIAN_COMPARE_URL = re.compile(r"obsidian://open\?vault=[^&\s]+&file=[^\s)\]]*?/compare/[^\s)\]/]+")
+
+
 def is_compare_url(url: str) -> bool:
-    """A local compare page: its ``file://`` URL, or its bridge link under wmux."""
+    """A local compare page: its ``file://`` URL, its bridge link under wmux, or
+    the obsidian:// pointer to its compare note."""
     url = (url or "").rstrip(".,;:")
-    return bool(_COMPARE_URL.fullmatch(url) or _HTTP_COMPARE_URL.fullmatch(url))
+    return bool(_COMPARE_URL.fullmatch(url) or _HTTP_COMPARE_URL.fullmatch(url)
+                or _OBSIDIAN_COMPARE_URL.fullmatch(url))
 
 
 def link_compare_paths(text: str, mode: str = "resolve", task_id: str | None = None) -> str:
@@ -764,7 +775,8 @@ def link_compare_paths(text: str, mode: str = "resolve", task_id: str | None = N
 
 def has_compare_link(text: str) -> bool:
     blob = _FENCED_BLOCK.sub(" ", _LINE_MARK.sub("\n", text or ""))
-    return bool(_COMPARE_URL.search(blob) or _HTTP_COMPARE_URL.search(blob) or _COMPARE_PATH.search(blob)
+    return bool(_COMPARE_URL.search(blob) or _HTTP_COMPARE_URL.search(blob) or _OBSIDIAN_COMPARE_URL.search(blob)
+                or _COMPARE_PATH.search(blob)
                 or _MD_COMPARE_PATH_LINK.search(blob) or _OPENED_PAGE.search(blob))
 
 
@@ -942,6 +954,19 @@ def vault_relative_note(pointer: str, task_id: str | None = None) -> str | None:
                 continue
             if resolved.is_file():
                 return _relative_to_root(resolved, root)
+        # A bare file name ("Review note: 2026-11-28-x.md") names the note in its
+        # workstream folder or outputs/reviews/. rt-00000000021d's real done report
+        # was refused for exactly that, and the retry that followed sent
+        # a stray "probe --dry-run" as the report. One match only, so the name is never
+        # guessed between two notes.
+        if len(path.parts) == 1:
+            for root in roots:
+                hits = sorted({p.resolve() for pattern in (f"workstreams/*/{raw}", f"outputs/reviews/{raw}")
+                               for p in root.glob(pattern) if p.is_file()})
+                if len(hits) == 1:
+                    return _relative_to_root(hits[0], root)
+                if len(hits) > 1:
+                    return None
         return None
     try:
         resolved = path.resolve()
@@ -1007,6 +1032,15 @@ NOTE_LINK_MODES = ("handler", "file", "http")
 # a file:// or obsidian:// link in a wmux pane is plain text. The ``http`` mode points at system/scripts/mux/note-links.py, a
 # 127.0.0.1 server that opens the note in Obsidian and shows it in the panel.
 NOTE_LINK_HOST = "127.0.0.1"
+# What a rendered link names. wmux 2.69 still opens only http(s) links (its
+# terminal link check accepts http: and https: alone), so the click still reaches
+# the bridge, which opens Obsidian. Chromium, and so wmux and Brave, resolves
+# every *.localhost name to this machine with no DNS lookup, so the link reads
+# http://obsidian.localhost:7472/n/<id>. Probes still connect to NOTE_LINK_HOST.
+NOTE_LINK_PUBLIC_HOST = "obsidian.localhost"
+NOTE_LINK_HOSTS = (NOTE_LINK_PUBLIC_HOST, NOTE_LINK_HOST, "localhost")
+# The bridge protocol that accepts the obsidian.localhost Host header.
+PUBLIC_HOST_MIN_PROTOCOL = 7
 NOTE_LINK_DEFAULT_PORT = 7472
 
 
@@ -1050,17 +1084,38 @@ _NOTE_LINK_PROTOCOL: str | None = None
 
 
 def note_link_server_up() -> bool:
-    """One short /health probe per process: an http link only when it would open."""
+    """One short /health probe per process: an http link only when it would open.
+
+    A server that accepts the connection but does not answer in time still counts
+    as up. Windows trims an idle bridge's memory, so its first reply after a quiet
+    spell took 5 to 18 s, and the 0.5 s probe used to turn a finished report's
+    "Open in Obsidian" link into file://, which a wmux pane never opens (the
+    switchboard port's done report). The link opens once the bridge
+    has paged back in; its protocol stays unknown, so it gets the short form."""
     global _NOTE_LINK_UP, _NOTE_LINK_PROTOCOL
     if _NOTE_LINK_UP is None:
-        import urllib.request
+        import http.client
+        import socket
 
+        conn = http.client.HTTPConnection(NOTE_LINK_HOST, note_link_port(), timeout=0.5)
         try:
-            with urllib.request.urlopen(f"http://{NOTE_LINK_HOST}:{note_link_port()}/health", timeout=0.5) as resp:
-                _NOTE_LINK_UP = resp.status == 200
-                _NOTE_LINK_PROTOCOL = (resp.headers.get("X-Note-Links-Protocol") or "1").strip()
+            conn.connect()
         except OSError:
             _NOTE_LINK_UP = False
+            return _NOTE_LINK_UP
+        try:
+            conn.request("GET", "/health")
+            resp = conn.getresponse()
+            _NOTE_LINK_UP = resp.status == 200
+            _NOTE_LINK_PROTOCOL = (resp.getheader("X-Note-Links-Protocol") or "1").strip()
+            if _NOTE_LINK_UP:
+                _upgrade_bridge(_NOTE_LINK_PROTOCOL)
+        except (socket.timeout, TimeoutError):
+            _NOTE_LINK_UP = True  # connected, reply slow: the bridge is paging back in
+        except (OSError, http.client.HTTPException):
+            _NOTE_LINK_UP = False
+        finally:
+            conn.close()
     return _NOTE_LINK_UP
 
 
@@ -1131,26 +1186,98 @@ def note_for_link_id(link_id: str, root: Path | None = None) -> str | None:
     return index.get(link_id)
 
 
+def note_link_public_host() -> str:
+    """The host every rendered bridge link names: always ``obsidian.localhost``.
+
+    Until rt-000000000220 this fell back to 127.0.0.1 while the probed bridge was
+    older than PUBLIC_HOST_MIN_PROTOCOL, so for up to 10 minutes after the bridge
+    code changed, ``review_surface.py link`` and done reports still showed the
+    owner 127.0.0.1 links. An older bridge is now
+    replaced on the spot (``_upgrade_bridge``), and the link never changes host."""
+    return NOTE_LINK_PUBLIC_HOST
+
+
+_BRIDGE_UPGRADE_STARTED = False
+
+
+def _upgrade_bridge(protocol: str | None) -> bool:
+    """Start main's ``mux/note-links.py ensure`` detached when the probed bridge
+    is older than PUBLIC_HOST_MIN_PROTOCOL and so refuses Host obsidian.localhost.
+    ensure stops only an older note-links server and starts the current one, so
+    the link this process renders opens within seconds, not at the scheduled
+    task's next 10-minute check. Once per process; never in a test sandbox or
+    with SWITCHBOARD_NOTE_LINK_UPGRADE=off. True when it started ensure."""
+    global _BRIDGE_UPGRADE_STARTED
+    if _BRIDGE_UPGRADE_STARTED or _protocol_number(protocol) >= PUBLIC_HOST_MIN_PROTOCOL:
+        return False
+    if os.environ.get("SWITCHBOARD_TEST_SANDBOX") == "1" or os.environ.get("SWITCHBOARD_NOTE_LINK_UPGRADE", "").lower() == "off":
+        return False
+    _BRIDGE_UPGRADE_STARTED = True
+    root = vault_root()
+    script = root / "system" / "scripts" / "mux" / "note-links.py"
+    if not script.is_file():
+        return False
+    import subprocess
+    import sys
+
+    kwargs: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
+                    "stderr": subprocess.DEVNULL, "close_fds": True, "cwd": str(root)}
+    if os.name == "nt":
+        kwargs["creationflags"] = 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        subprocess.Popen([sys.executable, str(script), "ensure", "--port", str(note_link_port())], **kwargs)
+    except OSError:
+        return False
+    return True
+
+
+# A bridge link on a loopback host (127.0.0.1 or localhost): the form renders
+# wrote before rt-000000000219 and, while the bridge was older, until
+# rt-000000000220. ``owner_safe_links`` rewrites it to obsidian.localhost.
+_LOOPBACK_BRIDGE_URL = re.compile(r"http://(?:127\.0\.0\.1|localhost)(:\d+)(?=/(?:n/|c/|open\?))")
+
+
+def owner_safe_links(text: str) -> str:
+    """Rewrite every note-links bridge link on a loopback host to
+    ``obsidian.localhost`` on the same port and path. It is the last pass of
+    every formatter that shows the owner a link. Other local servers (the board on /,
+    DevTools) use other paths and are left alone."""
+    return _LOOPBACK_BRIDGE_URL.sub(lambda m: f"http://{NOTE_LINK_PUBLIC_HOST}{m.group(1)}", text or "")
+
+
 def http_note_url(rel_note: str) -> str:
-    """``http://127.0.0.1:<port>/n/<id>`` served by mux/note-links.py; the long
-    ``/open?file=`` form while the probed server is an older one without /n/.
-    SWITCHBOARD_NOTE_LINK=http skips the probe, so it always gets the short form, and a
-    long-running process keeps the protocol it probed first."""
+    """``http://obsidian.localhost:<port>/n/<id>`` served by mux/note-links.py,
+    which opens the note in Obsidian; the long ``/open?file=`` form while the
+    probed server is an older one without /n/. SWITCHBOARD_NOTE_LINK=http skips the
+    probe, so it always gets the short form, and a long-running process keeps
+    the protocol it probed first."""
     if _NOTE_LINK_PROTOCOL == "1":
         return http_open_url(rel_note)
-    return f"http://{NOTE_LINK_HOST}:{note_link_port()}/n/{note_link_id(rel_note)}"
+    return f"http://{note_link_public_host()}:{note_link_port()}/n/{note_link_id(rel_note)}"
 
 
-def http_open_url(rel_note: str) -> str:
+def http_open_url(rel_note: str, host: str | None = None) -> str:
     """The pre-2026-11-26 long form ``/open?file=<note>``; the server still answers it."""
-    return f"http://{NOTE_LINK_HOST}:{note_link_port()}/open?file={quote(rel_note, safe='/')}"
+    return f"http://{host or note_link_public_host()}:{note_link_port()}/open?file={quote(rel_note, safe='/')}"
+
+
+def http_click_forms(rel_note: str) -> list[str]:
+    """Every bridge link a render may have written for a note, on every host:
+    a stored summary rendered before rt-000000000219 names 127.0.0.1."""
+    port = note_link_port()
+    forms = []
+    for host in NOTE_LINK_HOSTS:
+        forms += [f"http://{host}:{port}/n/{note_link_id(rel_note)}", http_open_url(rel_note, host)]
+    return forms
 
 
 # Compare pages under wmux. A compare page
 # (image_compare.py) was linked as file:///.../assets/compare/<page>.html, and a
 # wmux pane opens only http(s) links, so the click did nothing (issue 48). Under
 # the ``http`` note-link mode a compare page links as
-# http://127.0.0.1:7472/c/<id>: the note-links bridge serves the page with its
+# http://obsidian.localhost:7472/c/<id>: the note-links bridge serves the page with its
 # local images inlined. The id is the first 10 hex characters of the SHA-1 of
 # the page's vault-relative path, so a worktree copy and its landed copy share
 # one link. The bridge finds landed pages by walking the vault, and a page not
@@ -1162,7 +1289,8 @@ COMPARE_MIN_PROTOCOL = 5
 COMPARE_REGISTRY = (".state", "compare-links")
 COMPARE_REGISTRY_MAX = 500
 _COMPARE_SCAN_SKIP = _NOTE_SCAN_SKIP | {"_archive"}
-_HTTP_COMPARE_URL = re.compile(r"http://127\.0\.0\.1:\d+/c/[0-9a-f]{%d}(?![\w/?#])" % NOTE_LINK_ID_CHARS)
+_HTTP_COMPARE_URL = re.compile(r"http://(?:127\.0\.0\.1|(?:obsidian\.)?localhost):\d+/c/[0-9a-f]{%d}(?![\w/?#])"
+                               % NOTE_LINK_ID_CHARS)
 
 
 def compare_rel_ok(rel: str) -> bool:
@@ -1253,7 +1381,7 @@ def compare_link_id(rel: str) -> str:
 
 
 def http_compare_url(rel: str) -> str:
-    return f"http://{NOTE_LINK_HOST}:{note_link_port()}{COMPARE_LINK_PREFIX}{compare_link_id(rel)}"
+    return f"http://{note_link_public_host()}:{note_link_port()}{COMPARE_LINK_PREFIX}{compare_link_id(rel)}"
 
 
 def _protocol_number(value: str | None) -> int:
@@ -1376,17 +1504,84 @@ def compare_page_for_link_id(link_id: str, root: Path | None = None) -> tuple[Pa
     return live, checkout
 
 
+# Compare pages open in Obsidian. The /c/ page opened in a wmux browser split
+# about a third of the pane wide, where 37 images showed as thumbnails.
+# image_compare.py writes a Markdown note beside every page (same folder and
+# name, .md) that embeds the images, and Obsidian shows it with no plugin. A
+# compare-page link becomes that note's obsidian:// pointer, which every surface
+# renders like any review note (review_link): the click link, then the URI.
+def compare_note_rel(rel_page: str) -> str | None:
+    """Vault-relative path of the compare note for a compare page, or None for a
+    page in a folder Obsidian ignores (.amp/in/artifacts)."""
+    if not rel_page or any(p.startswith(".") for p in rel_page.split("/")):
+        return None
+    return rel_page.rsplit(".", 1)[0] + ".md"
+
+
+def compare_note_uri(path: str | Path, mode: str = "resolve", task_id: str | None = None) -> str | None:
+    """The obsidian:// URI of a compare page's note when Obsidian can open it:
+    the note is on main, or this report lands its branch first (``landing``)
+    and the note is in the live copy. Else None, and the page link stays."""
+    root = vault_root()
+    page = resolve_local_path(path, mode, task_id)
+    rel = compare_page_rel(page, root) or compare_page_rel(Path(path), root)
+    rel_note = compare_note_rel(rel or "")
+    if not rel_note:
+        return None
+    if (root / rel_note).is_file():
+        return obsidian_uri(rel_note)
+    if mode == "landing":
+        live = [Path(os.path.abspath(Path(path).expanduser())), resolve_local_path(path, "resolve", task_id)]
+        live += [tree / rel_note for tree in worktree_roots(task_id)]
+        if any(c.with_suffix(".md").is_file() for c in live):
+            return obsidian_uri(rel_note)
+    return None
+
+
+def compare_page_for_note_uri(uri: str, task_id: str | None = None) -> Path | None:
+    """The compare page (.html) beside the compare note an obsidian:// URI names:
+    the copy that exists now (main, else a live task worktree), or None."""
+    rel_note = obsidian_note_path(uri)
+    if not rel_note.endswith(".md"):
+        return None
+    rel_page = rel_note[:-3] + ".html"
+    if not compare_rel_ok(rel_page):
+        return None
+    page = resolve_local_path(vault_root() / rel_page, "resolve", task_id)
+    return page if page.is_file() else None
+
+
 def http_compare_links(text: str, mode: str = "resolve", task_id: str | None = None) -> str:
-    """Point every ``file://`` compare-page link at the bridge when compare
-    links go through it (``compare_click_url``); other links stay as written."""
-    if not compare_links_http():
-        return text or ""
+    """Point every compare-page link at its Obsidian note (``compare_note_uri``):
+    a ``file://`` page link or a bridge /c/<id> link. A page with no note Obsidian
+    can open yet keeps the bridge link under wmux (``compare_click_url``), else
+    its file:// link."""
+    text = text or ""
+
+    def fix_bridge(match: re.Match) -> str:
+        found = compare_for_link_id(match.group(0).rsplit("/", 1)[-1])
+        note = compare_note_uri(found, mode, task_id) if found else None
+        # No note yet: the same /c/ link, on the host a link names now.
+        return note or re.sub(r"^http://[^/]+:", f"http://{note_link_public_host()}:", match.group(0))
+
+    text = _HTTP_COMPARE_URL.sub(fix_bridge, text)
+
+    def fix_note(match: re.Match) -> str:
+        # An obsidian:// compare-note link (build's main_link) stays only while
+        # Obsidian can open the note; before it lands, the page link instead.
+        page = compare_page_for_note_uri(match.group(0), task_id)
+        if page is None or compare_note_uri(page, mode, task_id):
+            return match.group(0)
+        click = compare_click_url(page) if compare_links_http() else None
+        return click or local_file_url(page, "resolve", task_id)
+
+    text = _OBSIDIAN_COMPARE_URL.sub(fix_note, text)
 
     def fix(match: re.Match) -> str:
         raw = match.group(0)
         url = raw.rstrip(".,;:")
         path = resolve_local_path(_url_path(unquote(urlsplit(url).path)), mode, task_id)
-        click = compare_click_url(path)
+        click = compare_note_uri(path, mode, task_id) or (compare_click_url(path) if compare_links_http() else None)
         return click + raw[len(url):] if click else raw
 
     return _COMPARE_URL.sub(fix, text or "")
@@ -1395,7 +1590,7 @@ def http_compare_links(text: str, mode: str = "resolve", task_id: str | None = N
 def http_url_note(url: str) -> str | None:
     """Vault-relative note path of a note-links URL (``/n/<id>`` or ``/open?file=``), else None."""
     parts = urlsplit(url)
-    if parts.scheme != "http" or parts.hostname != NOTE_LINK_HOST:
+    if parts.scheme != "http" or parts.hostname not in NOTE_LINK_HOSTS:
         return None
     if parts.path.startswith("/n/"):
         return note_for_link_id(parts.path[len("/n/"):])
@@ -1451,9 +1646,9 @@ def review_link(url: str) -> str:
     Review web app, digests and ledgers keep parsing as the canonical pointer.
     """
     if not url.startswith("obsidian://"):
-        return f"[Review artifact]({url})"
+        return f"[Review artifact]({owner_safe_links(url)})"
     path = obsidian_note_path(url)
-    return f"{path}\n[Open in Obsidian]({note_click_url(path)}) · [obsidian:// link]({url})"
+    return owner_safe_links(f"{path}\n[Open in Obsidian]({note_click_url(path)}) · [obsidian:// link]({url})")
 
 
 # A ``` fenced block inside a report is a draft the owner must see verbatim. Fences are matched after `` ⏎ `` expansion, so a block whose lines
@@ -1586,8 +1781,8 @@ def report_text(text: str, limit: int | None = None, review_url: str = "", *,
         # The click link may be either form (file:// from an Amp render, switchboard-obsidian://
         # from a Claude render), whatever this surface would render now.
         path = review_link(url).splitlines()[0]
-        click = "|".join(re.escape(f"[Open in Obsidian]({u})") for u in (
-            note_file_url(path), handler_url(path), http_note_url(path), http_open_url(path)))
+        click = "|".join(re.escape(f"[Open in Obsidian]({u})") for u in dict.fromkeys((
+            note_file_url(path), handler_url(path), http_note_url(path), *http_click_forms(path))))
         text = re.sub(re.escape(path) + r"\s*(?:" + click + r")\s*·\s*(?=\[obsidian:// link\]\(" + re.escape(url) + r"\))",
                       "", text)
         text = re.sub(re.escape(path) + r"\s*(?=\[Open in Obsidian\]\(" + re.escape(url) + r"\))", "", text)
@@ -1621,7 +1816,10 @@ def report_text(text: str, limit: int | None = None, review_url: str = "", *,
         at = rest.index(images[0]) if images else len(rest)
         order = rest[:at] + compare + rest[at:]
     suffix = [review_link(url) if url.startswith("obsidian://") else f"[{urls[url]}]({url})" for url in order]
-    return "\n".join(part for part in [prose, *blocks, *suffix] if part)
+    # No 127.0.0.1 anywhere the owner sees: a stored or
+    # hand-written loopback bridge link left in prose, a draft or the suffix
+    # names obsidian.localhost.
+    return owner_safe_links("\n".join(part for part in [prose, *blocks, *suffix] if part))
 
 
 # --- detection helpers -------------------------------------------------------
@@ -1654,6 +1852,37 @@ def find_local_review_paths(text: str) -> list[str]:
             if tok and tok not in found:
                 found.append(tok)
     return found
+
+
+# A terminal report whose whole text is a probe word, a placeholder, or a CLI flag
+# is never a report. rt-00000000021d ran report-to-cos.sh with
+# `"probe" --dry-run` to test the call; the script has no dry-run flag then, took
+# both words as the summary, and "probe --dry-run" replaced the real report in the
+# ledger, the CONTEXT result card and the CoS callback.
+_PLACEHOLDER_WORDS = frozenset({
+    "probe", "probing", "test", "testing", "tests", "dry", "run", "dryrun", "dry-run", "ping", "pong",
+    "placeholder", "tbd", "todo", "wip", "noop", "no-op", "xxx", "x", "foo", "bar", "baz", "hello",
+    "check", "summary", "report", "sample", "dummy", "lorem", "ipsum", "asdf",
+})
+
+
+def placeholder_report(text: str) -> str | None:
+    """The reason `text` is not a real report (a probe word, a placeholder, or a
+    command-line flag), or None when it reads as a report."""
+    raw = (text or "").strip()
+    if not raw:
+        return "empty"
+    tokens = raw.split()
+    flags = [t for t in tokens if re.fullmatch(r"--?[A-Za-z][A-Za-z0-9-]*(=\S*)?", t)]
+    words = [re.sub(r"^[^\w-]+|[^\w-]+$", "", t).lower() for t in tokens if t not in flags]
+    words = [w for w in words if w]
+    if flags and len(words) <= 3:
+        return f"looks like a command line, not a report ({' '.join(flags)})"
+    if words and len(words) <= 3 and all(w in _PLACEHOLDER_WORDS for w in words):
+        return f"a placeholder, not a report ({raw[:40]})"
+    if not words:
+        return "no words"
+    return None
 
 
 def has_review_intent(text: str) -> bool:

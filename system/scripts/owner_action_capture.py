@@ -727,6 +727,15 @@ def close_reason(item: dict[str, Any], kind: str, key: str, row: dict[str, Any] 
             return "answered in CoS"
     if kind in {"ruling", "waiting"} and row.get("_continued"):
         return "CoS dispatched a continuation, which carries the answer"
+    if kind in {"ruling", "waiting"} and row.get("owner_wait_ended_at") and not row.get("needs_ruling") \
+            and row.get("owner_wait_ended_by") in {"steer", "report"}:
+        # running-task-state.end_owner_wait: a steer reached the worker, or the worker's own
+        # report superseded the ask, after this ask was raised. A heartbeat
+        # alone only shows a running turn (a background job can wake a parked worker), so it
+        # clears the running line but leaves the to-do; a row waiting again keeps it too.
+        ended, raised = parse_when(row.get("owner_wait_ended_at")), parse_when(item.get("created_at"))
+        if ended and raised and ended >= raised:
+            return f"the worker is running again ({row.get('owner_wait_ended_by') or 'resumed'} after the ask)"
     if kind == "question":
         question = next((q for q in row.get("worker_questions") or [] if isinstance(q, dict) and q.get("id") == key), None)
         if question and question.get("answered"):

@@ -4,6 +4,11 @@ set -euo pipefail
 REPO_ROOT="${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 CMUX_BIN="${CMUX_BIN:-${CMUX:-/Applications/cmux.app/Contents/Resources/bin/cmux}}"
 SKIP_FILE="${CMUX_RELAUNCH_SKIP_FILE:-$REPO_ROOT/.state/cmux-skip-record}"
+# On Windows the lock blocks below import flock_compat from this script's folder.
+# Without it the fallback was $SWITCHBOARD_ROOT or ~/Development/switchboard, so an install
+# elsewhere with no root set (a fresh kit install) failed the import. pwd -W gives
+# the C:/ form native Python can open.
+LOCK_SCRIPTS_DIR="${SWITCHBOARD_SCRIPTS_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && { pwd -W 2>/dev/null || pwd; })}"
 workspace_ref=""
 
 if [[ "${1:-}" == "--workspace" ]]; then
@@ -27,7 +32,7 @@ workspace_id="$($CMUX_BIN list-workspaces --id-format both 2>/dev/null | awk -v 
 ')"
 
 if [[ -n "$workspace_id" ]]; then
-    python3 - "$SKIP_FILE" "$workspace_id" <<'PY'
+    SWITCHBOARD_SCRIPTS_DIR="$LOCK_SCRIPTS_DIR" python3 - "$SKIP_FILE" "$workspace_id" <<'PY'
 try:
     import fcntl
 except ImportError:  # Windows: flock() over msvcrt, system/scripts/flock_compat.py

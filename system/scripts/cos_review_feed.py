@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Build the one JSON feed the CoS Review app reads.
 
-The app (its own cos-review repo, /Applications/CoS Review.app)
-never parses raw switchboard state. This script turns the last month of worker
+The app (an optional companion desktop app, kept in its own repository) never
+parses raw switchboard state. This script turns the last month of worker
 reports, live ledger rows and held Comms Triage drafts into five fixed sections
 (feed v3):
 

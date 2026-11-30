@@ -21,7 +21,14 @@ case "${1:-}" in
 esac
 
 if [[ -n "${CMUX_WORKSPACE_ID:-}" ]] && (( gate_start )); then
-    python3 - <<'PY' || exit $?
+    # On Windows the gate imports flock_compat from system/scripts beside this file.
+    # Without it the fallback was $SWITCHBOARD_ROOT or ~/Development/switchboard, so an install
+    # elsewhere with no root set failed the gate and never started Amp. This file is
+    # installed as a symlink, so resolve it; pwd -W gives the C:/ form native Python opens.
+    wrapper_src="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+    wrapper_scripts="$(cd "$(dirname "$wrapper_src")/scripts" 2>/dev/null && { pwd -W 2>/dev/null || pwd; })"
+    [[ -f "$wrapper_scripts/flock_compat.py" ]] || wrapper_scripts=""
+    SWITCHBOARD_SCRIPTS_DIR="${SWITCHBOARD_SCRIPTS_DIR:-$wrapper_scripts}" python3 - <<'PY' || exit $?
 try:
     import fcntl
 except ImportError:  # Windows: flock() over msvcrt, system/scripts/flock_compat.py

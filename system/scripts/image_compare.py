@@ -461,6 +461,243 @@ def render(page: Page, out_actual: Path, out_main: Path, top: Path, main: Path, 
     return doc, records
 
 
+# --- the Obsidian compare note ----------------------------------------------------------
+# Compare pages open in Obsidian. Obsidian shows no .html file without a community
+# plugin, so every page gets a Markdown note beside it, same folder and name with
+# .md: each group is a heading and a table with one column per image, embedded
+# with a vault-path wikilink, which Obsidian renders natively. Links to the page
+# name the note (review_surface.compare_note_uri). The .html stays for a browser.
+
+_WIKILINK_UNSAFE = re.compile(r"[\[\]|#^]")
+
+
+def note_path_for(page_path: Path) -> Path:
+    """The compare note beside a compare page: same folder and name, ``.md``."""
+    return Path(page_path).with_suffix(".md")
+
+
+def _embed(on_main: Path, found: Path, main: Path, note_main: Path) -> str:
+    """An Obsidian embed of an image: ``![[vault/path.jpg]]`` for an image inside
+    the vault, a relative Markdown embed for a name a wikilink cannot carry, and
+    a file:/// embed for an image outside the vault."""
+    try:
+        rel = on_main.resolve().relative_to(main.resolve()).as_posix() if on_main.is_absolute() else None
+    except (ValueError, OSError):
+        rel = None
+    if rel and any(part.startswith(".") for part in rel.split("/")):
+        rel = None  # Obsidian indexes no dot-folder (.amp/in): embed by file path instead
+    if rel and not _WIKILINK_UNSAFE.search(rel):
+        return f"![[{rel}]]"
+    if rel:
+        src = rel_src(on_main, note_main.parent)
+        if src:
+            return f"![]({src})"
+    return f"![]({file_url(found if found.exists() else on_main)})"
+
+
+def _md_cell(text: str) -> str:
+    return re.sub(r"\s+", " ", text).replace("|", "\\|").strip()
+
+
+def _md_block(text: str) -> str:
+    longest = max((len(m) for m in re.findall(r"`{3,}", text)), default=2)
+    fence = "`" * max(3, longest + 1)
+    return f"{fence}text\n{text.rstrip()}\n{fence}"
+
+
+def render_note(page: Page, out_main: Path, top: Path, main: Path, *, now: datetime | None = None,
+                records: list[dict] | None = None) -> str:
+    """The Obsidian compare note for ``page`` (``note_path_for``). ``records``
+    (from ``render``) skips resolving the images a second time."""
+    now = now or datetime.now(PT)
+    note_main = note_path_for(out_main)
+    out: list[str] = [
+        "---",
+        "type: image-compare",
+        f"title: {json.dumps(page.title, ensure_ascii=False)}",
+        f"created: {now:%Y-%m-%d}",
+        f"html: {json.dumps(out_main.name, ensure_ascii=False)}",
+        "---",
+        "",
+        f"# {' '.join(page.title.split())}",
+        "",
+    ]
+    if page.subtitle:
+        out += [page.subtitle, ""]
+    out += [f"Built {now:%Y-%m-%d} {now.hour % 12 or 12}:{now:%M %p} PT. Click an image to see it full size.", ""]
+    if page.caveats:
+        out += ["> [!note] Read first"] + [f"> - {c}" for c in page.caveats] + [""]
+    letters = iter("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    multi = sum(1 for g in page.groups if len(g.images) > 1 or g.name)
+    rec_iter = iter(records or [])
+    listed: list[tuple[str, str, bool]] = []
+    for g in page.groups:
+        cells: list[tuple[str, str, str]] = []
+        for img in g.images:
+            rec = next(rec_iter, None)
+            if rec is not None:
+                found, on_main = Path(rec["found"]), Path(rec["path"])
+            else:
+                found, on_main = resolve_image(img.path, top, main)
+            label = _label(img, found)
+            title = f"{g.name} · {label}" if g.name and len(g.images) > 1 else (g.name or label)
+            embed = _embed(on_main, found, main, note_main)
+            link = embed[1:] if embed.startswith("![[") else f"[{on_main.name}]{embed[3:]}"
+            listed.append((title, link, found.exists() or on_main.exists()))
+            cells.append((label, embed, img.caveat))
+        letter = next(letters) if (g.name or g.badge or len(g.images) == 1) else ""
+        key = g.key or (letter if letter and (multi > 1 or len(page.groups) > 1) else "")
+        name = g.name or (listed[-1][0] if g.images else "")
+        heading = " · ".join(p for p in (key, name) if p) + (f" ({g.badge})" if g.badge else "")
+        if heading:
+            out += [f"## {heading}", ""]
+        if len(cells) > 1:
+            out.append("| " + " | ".join(_md_cell(c[0]) for c in cells) + " |")
+            out.append("|" + " --- |" * len(cells))
+            out.append("| " + " | ".join(c[1] for c in cells) + " |")
+            if any(c[2] for c in cells):
+                out.append("| " + " | ".join(_md_cell(c[2]) for c in cells) + " |")
+            out.append("")
+        elif cells:
+            out += [cells[0][1], ""]
+            if cells[0][2]:
+                out += [f"*{cells[0][2]}*", ""]
+        out += [f"> {c}" for c in g.caveats] + ([""] if g.caveats else [])
+        for t in g.texts:
+            out += [f"**{t.label}**" if t.label else "", _md_block(t.text), ""]
+    if page.texts:
+        out += ["## Text", ""]
+        for t in page.texts:
+            out += [f"**{t.label}**" if t.label else "", _md_block(t.text), ""]
+    out += ["## Each image", ""]
+    for i, (title, link, exists) in enumerate(listed, 1):
+        out.append(f"{i}. {title}: {link}" + ("" if exists else " (not found)"))
+    out.append("")
+    return "\n".join(out)
+
+
+def write_note(page: Page, out_actual: Path, out_main: Path, top: Path, main: Path, *,
+               now: datetime | None = None, records: list[dict] | None = None) -> Path:
+    note = note_path_for(out_actual)
+    note.write_text(render_note(page, out_main, top, main, now=now, records=records), encoding="utf-8")
+    return note
+
+
+_ART = re.compile(r"<article>(.*?)</article>", re.S)
+_FIG = re.compile(r"<figure>(.*?)</figure>", re.S)
+
+
+def page_from_html(text: str) -> Page | None:
+    """The Page an image_compare HTML page was built from, read back from its
+    markup, so a page built before compare notes existed gets one (``note``).
+    None when the file is not an image_compare page."""
+    un = html.unescape
+    title = re.search(r"<h1>(.*?)</h1>", text, re.S)
+    if not title or "<article>" not in text:
+        return None
+    subs = re.findall(r'<p class="sub">(.*?)</p>', text, re.S)
+    page = Page(title=un(title.group(1)), subtitle=un(subs[0]) if subs and not subs[0].startswith("Built ") else "")
+    cav = re.search(r'<ul class="caveats">(.*?)</ul>', text, re.S)
+    page.caveats = [un(c) for c in re.findall(r"<li>(.*?)</li>", cav.group(1), re.S)] if cav else []
+    for art in _ART.findall(text):
+        name = re.search(r"<h2>(.*?)</h2>", art, re.S)
+        key = re.search(r'<span class="key">(.*?)</span>', art, re.S)
+        badge = re.search(r'<span class="badge">(.*?)</span>', art, re.S)
+        group = Group(name="", key=un(key.group(1)) if key else "", badge=un(badge.group(1)) if badge else "")
+        figs = _FIG.findall(art)
+        for fig in figs:
+            path = re.search(r"<figcaption>.*?<code>(.*?)</code>", fig, re.S)
+            if not path:
+                continue
+            lbl = re.search(r'<div class="lbl">(.*?)</div>', fig, re.S)
+            cav_ = re.search(r'<span class="cav">(.*?)</span>', fig, re.S)
+            alt = re.search(r'\balt="([^"]*)"', fig)
+            label = un(lbl.group(1)) if lbl else (un(alt.group(1)) if alt else "")
+            group.images.append(Image(un(path.group(1)), label, un(cav_.group(1)) if cav_ else ""))
+        if name and (len(figs) > 1 or not group.images or un(name.group(1)) != group.images[0].label):
+            group.name = un(name.group(1))
+        group.caveats = [un(c) for c in re.findall(r'<p class="note">(.*?)</p>', art, re.S)]
+        group.texts = [Text(un(a), un(b)) for a, b in re.findall(
+            r'<div class="lbl">([^<]*)</div><pre>(.*?)</pre>', art[art.rfind("</figure>") + len("</figure>"):] if figs else art,
+            re.S)]
+        if group.images:
+            page.groups.append(group)
+    texts = re.search(r'<section class="texts">(.*?)</section>', text, re.S)
+    if texts:
+        page.texts = [Text(un(a), un(b)) for a, b in re.findall(
+            r'<div class="lbl">([^<]*)</div><pre>(.*?)</pre>', texts.group(1), re.S)]
+    return page if page.groups else None
+
+
+_VAULT_TOPS = ("workstreams", "projects", "outputs", "knowledge", "notes", "people")
+
+
+def _relocate(raw: str, top: Path, main: Path) -> Path:
+    """An image path a page recorded, found again: as written; on main or in this
+    checkout at its path relative to main (a page not landed yet); or, for a page
+    that recorded a worktree long gone or a path on another machine, the same
+    tail from its first vault folder (workstreams/, projects/, ...) on main or
+    in this checkout. The path as written when none of those exists."""
+    path = Path(raw)
+    try:
+        if path.exists() and path.resolve().is_relative_to(main.resolve()):
+            return path
+    except OSError:
+        pass
+    parts = re.split(r"[\\/]+", raw)
+    tails = []
+    try:
+        tails.append(path.relative_to(main).parts)
+    except ValueError:
+        pass
+    for i, part in enumerate(parts):
+        if part in _VAULT_TOPS:
+            tails.append(tuple(parts[i:]))
+            if part == "workstreams" and i + 1 < len(parts) and parts[i + 1] != "_archive":
+                tails.append(("workstreams", "_archive", *parts[i + 1:]))  # the workstream closed since
+            break
+    for tail in tails:
+        for base in (main, top):
+            cand = base.joinpath(*tail)
+            if cand.exists():
+                return cand
+    return path
+
+
+def note_for_page(page_path: Path, *, cwd: Path | None = None, force: bool = False) -> dict:
+    """Write the compare note for an existing compare page (``page_from_html``).
+    Keeps a note that is already there unless ``force``."""
+    page_path = Path(os.path.abspath(page_path))
+    note = note_path_for(page_path)
+    if note.exists() and not force:
+        return {"page": str(page_path), "note": str(note), "written": False, "reason": "note exists"}
+    try:
+        parsed = page_from_html(page_path.read_text(encoding="utf-8", errors="replace"))
+    except OSError as exc:
+        return {"page": str(page_path), "note": str(note), "written": False, "reason": f"unreadable: {exc}"}
+    if parsed is None:
+        return {"page": str(page_path), "note": str(note), "written": False, "reason": "not an image_compare page"}
+    top = repo_root(cwd or page_path.parent)
+    main = main_root(top)
+    for img in parsed.all_images():
+        img.path = str(_relocate(img.path, top, main))
+    out_main = to_main(page_path, main)
+    if out_main == page_path and top != main:
+        try:
+            out_main = main / page_path.relative_to(top)
+        except ValueError:
+            pass
+    built = re.search(r"Built (\d{4}-\d{2}-\d{2}) (\d{1,2}):(\d{2}) (AM|PM) PT", page_path.read_text(
+        encoding="utf-8", errors="replace"))
+    now = None
+    if built:
+        hour = int(built.group(2)) % 12 + (12 if built.group(4) == "PM" else 0)
+        now = datetime.strptime(built.group(1), "%Y-%m-%d").replace(hour=hour, minute=int(built.group(3)), tzinfo=PT)
+    write_note(parsed, page_path, out_main, top, main, now=now)
+    return {"page": str(page_path), "note": str(note), "written": True,
+            "images": len(parsed.all_images())}
+
+
 def build(page: Page, *, out: Path | None = None, cwd: Path | None = None, embed: bool = False,
           now: datetime | None = None) -> dict:
     now = now or datetime.now(PT)
@@ -476,24 +713,59 @@ def build(page: Page, *, out: Path | None = None, cwd: Path | None = None, embed
     doc, records = render(page, out_actual, out_main, top, main, embed=embed, now=now)
     out_actual.parent.mkdir(parents=True, exist_ok=True)
     out_actual.write_text(doc, encoding="utf-8")
+    note = write_note(page, out_actual, out_main, top, main, now=now, records=records)
     n = len(records)
     label = f"Compare {n} image{'' if n == 1 else 's'}"
     # The link names the copy that exists now (the worktree page before the
     # branch lands); main_link names where it lands.
     live = out_main if out_main.exists() else out_actual
     url = file_url(live)
-    # Under wmux the owner can click only http(s) links, so the link goes through
-    # the note-links bridge, which serves the page; the same
-    # /c/<id> link names the worktree copy now and the landed copy later.
-    click = click_url(live, top, main)
-    return {"path": str(out_actual), "main_path": str(out_main), "file_url": url, "url": click or url,
-            "link": f"[{label}]({click or url})", "main_link": f"[{label}]({click or file_url(out_main)})",
+    # The Obsidian note is the link once Obsidian can open it (on main);
+    # main_link always names it, because that is where it lands.
+    # Before the branch lands, the page itself stays reachable: through the
+    # note-links bridge under wmux, else its file:// URL.
+    note_uri = obsidian_uri(note_path_for(out_main), main)
+    click = None
+    if note_uri and note_path_for(out_main).exists():
+        # On main already: the link this surface can click (http://obsidian.localhost:7472/n/<id> under wmux).
+        click = _note_click(note_uri) or note_uri
+    click = click or click_url(live, top, main)
+    return {"path": str(out_actual), "main_path": str(out_main), "note": str(note),
+            "main_note": str(note_path_for(out_main)), "obsidian_uri": note_uri or "",
+            "file_url": url, "url": click or url,
+            "link": f"[{label}]({click or url})",
+            "main_link": f"[{label}]({note_uri or click or file_url(out_main)})",
             "images": records}
 
 
+def obsidian_uri(note_main: Path, main: Path) -> str | None:
+    """``obsidian://open?vault=switchboard&file=...`` for a compare note on main, or
+    None when Obsidian cannot open it (outside the vault, or in a folder Obsidian
+    ignores, such as .amp/in/artifacts)."""
+    try:
+        rel = Path(note_main).resolve().relative_to(Path(main).resolve()).as_posix()
+    except (ValueError, OSError):
+        return None
+    if any(part.startswith(".") for part in rel.split("/")):
+        return None
+    try:
+        import review_surface
+        return review_surface.obsidian_uri(rel)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _note_click(uri: str) -> str | None:
+    try:
+        import review_surface
+        return review_surface.note_click_url(review_surface.obsidian_note_path(uri))
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def click_url(path: Path, top: Path | None = None, main: Path | None = None) -> str | None:
-    """The bridge link (http://127.0.0.1:7472/c/<id>) for a compare page when
-    this surface links compare pages through the bridge (wmux), else None."""
+    """The bridge link (http://obsidian.localhost:7472/c/<id>) for a compare page
+    not on main yet when this surface links through the bridge (wmux), else None."""
     try:
         import review_surface
         return review_surface.compare_click_url(path, main, top)
@@ -1072,6 +1344,11 @@ def open_report_pages(text: str, *, task_id: str | None = None, limit: int = 3) 
         found = review_surface.compare_for_link_id(m.group(0).rsplit("/", 1)[-1])
         if found and str(found) not in targets:
             targets.append(str(found))
+    for m in review_surface._OBSIDIAN_COMPARE_URL.finditer(blob):
+        # A compare link rendered as its Obsidian note opens the page beside the note.
+        page = review_surface.compare_page_for_note_uri(m.group(0), task_id)
+        if page and str(page) not in targets:
+            targets.append(str(page))
     pages = [open_page(t, task_id=task_id) for t in targets[:limit]]
     return {"opened": any(p["opened"] for p in pages), "pages": pages}
 
@@ -1184,6 +1461,9 @@ def main(argv: list[str] | None = None) -> int:
     orp = sub.add_parser("open-report", help="open the compare pages a delivered report links")
     orp.add_argument("--text", required=True)
     orp.add_argument("--task-id", default="")
+    nt = sub.add_parser("note", help="write the Obsidian compare note for existing compare pages")
+    nt.add_argument("pages", nargs="+", help="compare page .html paths")
+    nt.add_argument("--force", action="store_true", help="rewrite a note that is already there")
     r = sub.add_parser("from-report", help="report-to-cos backstop: build a page for a report's images")
     r.add_argument("--text", required=True)
     r.add_argument("--workstream", default="")
@@ -1214,6 +1494,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "open-report":
         print(json.dumps(open_report_pages(args.text, task_id=args.task_id or None), ensure_ascii=False))
         return 0
+    if args.cmd == "note":
+        results = [note_for_page(Path(p), force=args.force) for p in args.pages]
+        print(json.dumps(results, ensure_ascii=False))
+        return 0 if all(r["written"] or r["reason"] == "note exists" for r in results) else 1
     if os.environ.get("IMAGE_COMPARE_DISABLED") == "1":
         print(json.dumps({"built": False, "reason": "disabled"}))
         return 0

@@ -48,7 +48,7 @@ import owner_tabs  # noqa: E402
 SENDER = "switchboard worker question"
 PREFIX = "[WORKER QUESTION]"
 RETRY_SECONDS = float(os.environ.get("ASK_COS_RETRY_SECONDS") or 30)
-RETRY_MINUTES = float(os.environ.get("ASK_COS_RETRY_MINUTES") or 30)
+RETRY_MINUTES = float(os.environ.get("ASK_COS_RETRY_MINUTES") or 5)   # then the CoS outbox holds it (cos_outbox.py)
 LETTERS = "abcdefghij"
 
 
@@ -115,6 +115,31 @@ def send_once(line: str) -> dict[str, Any]:
     return {**owner_tabs.agent_message(ref, line, SENDER), "ref": ref}
 
 
+def outbox_key(task_id: str, qid: str) -> str:
+    return f"question-{task_id}-{qid}"
+
+
+def park_undelivered(task: dict[str, Any], entry: dict[str, Any], line: str, reason: str) -> str:
+    """A refused ask is never only a log line: it goes to the CoS
+    outbox, which the CoS prompt hook shows on the next CoS prompt, and the owner gets a desktop
+    notice. Dry runs park nothing."""
+    if os.environ.get("ASK_COS_DRY_RUN") == "1":
+        return "dry run"
+    try:
+        import cos_outbox
+        got = cos_outbox.park(outbox_key(task["id"], entry["id"]), line, sender=SENDER, kind="worker-question",
+                              reason=reason, meta={"task_id": task["id"], "qid": entry["id"]})
+        update_question(task["id"], entry["id"], parked_at=now_iso(), outbox=got["key"])
+        if got.get("new"):
+            name = owner_tabs.owner_name(str(task.get("workstream") or "")) if task.get("workstream") else "A worker"
+            cos_outbox.notify_owner("switchboard: worker question waiting",
+                                    f"{name} asks: {entry.get('question', '')[:140]} (CoS could not be reached: "
+                                    f"{reason[:80]}; it shows on the next CoS prompt)")
+        return "parked"
+    except Exception as exc:  # noqa: BLE001  the worker never fails over this
+        return f"park failed ({type(exc).__name__})"
+
+
 def spawn_retry(task_id: str, qid: str) -> None:
     cmd = [sys.executable, str(Path(__file__).resolve()), "retry", "--task-id", task_id, "--qid", qid]
     # A hidden console on Windows, never DETACHED_PROCESS (no_window.py).
@@ -167,7 +192,9 @@ def command_ask(args: argparse.Namespace) -> int:
         log(f"{args.task_id} {entry['id']} delivered to {sent.get('ref')}")
     else:
         update_question(args.task_id, entry["id"], last_refusal=sent.get("reason"))
-        log(f"{args.task_id} {entry['id']} not delivered yet ({sent.get('reason')}); retrying in the background")
+        parked = park_undelivered(task, entry, line, str(sent.get("reason") or ""))
+        log(f"{args.task_id} {entry['id']} not delivered yet ({sent.get('reason')}); parked in the CoS outbox "
+            f"({parked}), retrying in the background")
         if os.environ.get("ASK_COS_DRY_RUN") != "1" and not args.no_retry:
             spawn_retry(args.task_id, entry["id"])
     capture_owner_action(lambda capture: capture.capture_question_soon(task, entry))
@@ -187,14 +214,23 @@ def command_retry(args: argparse.Namespace) -> int:
             return 0
         if task.get("status") not in ("routing", "active"):
             return 0   # the worker reported; its report carries the default it chose
+        import cos_outbox
+        key = outbox_key(args.task_id, args.qid)
+        parked = cos_outbox.has(key)
+        if parked and cos_outbox.claim(key) is None:
+            return 0   # the CoS prompt hook took it
         sent = send_once(str(q.get("line") or ""))
         if sent.get("ok"):
+            if parked:
+                cos_outbox.drop(key)
             update_question(args.task_id, args.qid, delivered=True, delivered_at=now_iso(), cos_ref=sent.get("ref"))
             log(f"{args.task_id} {args.qid} delivered to {sent.get('ref')} on retry")
             return 0
+        if parked:
+            cos_outbox.release(key, str(sent.get("reason") or ""))
         update_question(args.task_id, args.qid, last_refusal=sent.get("reason"))
     update_question(args.task_id, args.qid, delivery_gave_up_at=now_iso())
-    log(f"{args.task_id} {args.qid} not delivered after {RETRY_MINUTES:g} minutes; the worker's report must name the default it used")
+    log(f"{args.task_id} {args.qid} not typed after {RETRY_MINUTES:g} minutes; it stays in the CoS outbox for the next CoS prompt")
     return 0
 
 

@@ -33,20 +33,55 @@ def render_table(items: list[dict[str, str]]) -> list[str]:
     return lines
 
 
-def tracked_workstream_names(repo_root: Path) -> set[str]:
-    """Workstream slugs tracked at main's HEAD (the commit a task worktree branched
-    from). Empty when `repo_root` is not a git checkout."""
+def branch_base(repo_root: Path) -> str:
+    """The commit this checkout's branch shares with main: `git merge-base HEAD
+    <main HEAD>`. Main moves while a task runs, so its HEAD is not the commit the
+    branch started from. Empty when either is not a git checkout."""
     main_root = main_checkout(repo_root)
+    head = subprocess.run(["git", "-C", str(main_root), "rev-parse", "HEAD"], capture_output=True, text=True)
+    if head.returncode or not head.stdout.strip():
+        return ""
+    base = subprocess.run(["git", "-C", str(repo_root), "merge-base", "HEAD", head.stdout.strip()],
+                          capture_output=True, text=True)
+    return base.stdout.strip() if base.returncode == 0 else ""
+
+
+def _names_at(repo_root: Path, commit: str, tree: str) -> set[str]:
+    """Folder names directly under `tree` at `commit`."""
+    if not commit:
+        return set()
     probe = subprocess.run(
-        ["git", "-C", str(main_root), "ls-tree", "--name-only", "HEAD", "workstreams/"],
+        ["git", "-C", str(repo_root), "ls-tree", "--name-only", commit, tree.rstrip("/") + "/"],
         capture_output=True, text=True,
     )
     if probe.returncode:
         return set()
-    return {
-        Path(line).name for line in probe.stdout.splitlines()
-        if line.strip() and Path(line).name not in {"shared", "_archive", "README.md"}
-    }
+    return {Path(line).name for line in probe.stdout.splitlines() if line.strip()}
+
+
+def tracked_workstream_names(repo_root: Path, base: str | None = None) -> set[str]:
+    """Workstream slugs tracked at the branch base."""
+    base = branch_base(repo_root) if base is None else base
+    return _names_at(repo_root, base, "workstreams") - {"shared", "_archive", "README.md"}
+
+
+def tracked_archive_names(repo_root: Path, base: str | None = None) -> set[str]:
+    """Archive folder names tracked at the branch base."""
+    base = branch_base(repo_root) if base is None else base
+    return _names_at(repo_root, base, "workstreams/_archive")
+
+
+def unchanged_since(repo_root: Path, base: str, slug: str) -> bool:
+    """True when the worktree's workstreams/<slug> matches `base` exactly, so this
+    branch did not touch it. Files the branch made but never `git add`ed do not
+    count; such a folder has no tracked CONTEXT.md to land on main anyway."""
+    if not base:
+        return False
+    probe = subprocess.run(
+        ["git", "-C", str(repo_root), "diff", "--quiet", base, "--", f"workstreams/{slug}"],
+        capture_output=True, text=True,
+    )
+    return probe.returncode == 0
 
 
 def collect_metadata(repo_root: Path) -> tuple[list[dict[str, str]], list[str]]:
@@ -58,21 +93,47 @@ def collect_metadata(repo_root: Path) -> tuple[list[dict[str, str]], list[str]]:
     not drop their rows from the README that lands on main. The worktree's own view wins for every slug it has, so a branch
     that moves or edits a workstream still renders its intent. A slug that is
     tracked in git but absent from the worktree was deleted by the branch (a fold
-    or rename), so main's copy is not re-added either."""
+    or rename, rt-00000000021c), so main's copy is not re-added either.
+
+    Two more cases:
+    - An archive folder that exists only on main is always listed, even when an
+      active workstream shares its name. The example-tv close-out dropped the
+      untracked Nov 13 `_archive/example-sync` because a newer `example-sync` was
+      active in its worktree. Only an archive folder that is tracked at the
+      branch base and missing from the worktree (the branch un-archived it) is
+      left out.
+    - A tracked workstream that main's working tree has deleted without a
+      commit, and that this branch left untouched, follows main: the row is
+      dropped. The example-wifi close-out re-added example-scans that way, because
+      a worktree branches from HEAD and still holds the deleted files.
+    "Tracked" means at the branch base (merge-base with main), never main's
+    current HEAD, which moves while a task runs."""
     metadata = load_workstream_metadata(repo_root)
     archived = archived_workstream_names(repo_root)
     main_root = main_checkout(repo_root)
     if main_root.resolve() != repo_root.resolve():
         seen = {item["slug"] for item in metadata}
         archived_seen = set(archived)
-        deleted_by_branch = tracked_workstream_names(repo_root) - seen - archived_seen
+        main_items = load_workstream_metadata(main_root)
+        main_slugs = {item["slug"] for item in main_items}
+        base = branch_base(repo_root)
+        tracked = tracked_workstream_names(repo_root, base)
+        deleted_by_branch = tracked - seen - archived_seen
+        deleted_on_main = {
+            slug for slug in seen & tracked
+            if slug not in main_slugs and not (main_root / "workstreams" / slug).exists()
+            and unchanged_since(repo_root, base, slug)
+        }
+        if deleted_on_main:
+            metadata = [item for item in metadata if item["slug"] not in deleted_on_main]
         metadata.extend(
-            item for item in load_workstream_metadata(main_root)
+            item for item in main_items
             if item["slug"] not in seen and item["slug"] not in archived_seen
             and item["slug"] not in deleted_by_branch
         )
+        unarchived_by_branch = tracked_archive_names(repo_root, base) - archived_seen
         archived = sorted(
-            archived_seen | {name for name in archived_workstream_names(main_root) if name not in seen}
+            archived_seen | {name for name in archived_workstream_names(main_root) if name not in unarchived_by_branch}
         )
     return metadata, archived
 

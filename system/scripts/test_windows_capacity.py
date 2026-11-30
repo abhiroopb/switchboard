@@ -157,9 +157,10 @@ class MemoryAlertKindTests(unittest.TestCase):
 
 
 class CapacityNoticeStatusTests(unittest.TestCase):
-    """Commit at 88% is over commit_alert_pct 85 but under commit_hold_pct 92, so nothing
-    is held: capacity_tick sends the direct line as done, never blocked, and report-to-cos
-    never appends "Options missing (Options and Lean)". 97 zombies are far under the 50,000 alert."""
+    """capacity-20261115-0716: commit was 88%,
+    over commit_alert_pct 85 but under commit_hold_pct 92, so nothing was held, yet
+    capacity_tick sent the direct line as blocked and report-to-cos appended
+    "Options missing (Options and Lean)". The 97 zombies were far under the 50,000 alert."""
 
     # The notice's own numbers and text.
     NOTICE_MEMORY = {"commit_pct": 88.0, "commit_used_gb": 22.0, "commit_limit_gb": 25.0, "free_ram_gb": 2.0,
@@ -178,7 +179,7 @@ class CapacityNoticeStatusTests(unittest.TestCase):
         self.assertFalse(dispatch.capacity_launches_held(snap, CFG))
         self.assertEqual(dispatch.capacity_status(snap, CFG), "done")
         line = dispatch.capacity_text(snap, CFG)
-        self.assertIn("97 zombie processes; memory commit 88% of the limit", line)
+        self.assertIn("97 zombie processes (normal); memory commit 88% of the limit", line)
         self.assertIn("Launches are not held: commit is below the 92% hold", line)
         self.assertNotIn("New launches", line)
 

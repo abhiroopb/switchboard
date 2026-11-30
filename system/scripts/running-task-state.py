@@ -16,7 +16,7 @@ One row per task, about a dozen fields:
 
 Subcommands: start, queue, ack, heartbeat, update, show, list, find-request,
 report-delivered, report-unknown, report-attempted, report-not-delivered, report-unproven, report-alerted, summary, expire-leases,
-register-native, migrate. `phase` is derived on output, never stored.
+register-native, migrate, drop-queued. `phase` is derived on output, never stored.
 
 Retention: every write keeps all active rows, every terminal row whose report
 is not yet delivered, and the RETAINED_DELIVERED_ROWS most recently finished
@@ -287,7 +287,7 @@ ATTEMPT_SCOPED = (
     "tab_title", "stuck_at", "wedged_at", "wedged", "workspace_ref_healed_from", "report_no_destination_at",
     "resume_worktree", "resume_branch", "resume_from_attempt", "resume_session", "resume_reason", "session_fork_from",
     "usage_limit", "paused", "usage_limit_resumed_from", "network_stop", "network_resumes",
-    "launch_holds", "launch_hold_since", "launch_hold_reason", "launch_hold_told_at",
+    "launch_holds", "launch_hold_since", "launch_hold_reason", "launch_hold_told_at", "owner_answered_at",
 )
 
 
@@ -297,6 +297,73 @@ def clear_stall_marks(task: dict[str, Any]) -> None:
     running again. A later wedge is a new event and is flagged again."""
     for key in ("stale_since", "recovery_action", "wedged_at", "wedged"):
         task.pop(key, None)
+
+
+# Waiting on the owner: a live worker that parks for a
+# ruling (turn_wait.py, or a report-to-cos.sh --needs-ruling) gets `needs_ruling`, a
+# `needs_ruling_at` stamp and a "waiting on the owner: ..." summary. Until this fix
+# nothing ever cleared them: the switchboard port worker took the
+# owner's "go" by steer at about 4:35 PM PT and kept working, yet the digest and the
+# ledger listed it as waiting on the owner for hours, and the Obsidian note-link
+# worker's later done report was read back as a ruling because the
+# flag stuck. The wait ends on the first evidence the worker is running again:
+#   - a delivered steer (dispatch.py steer, or a queued steer delivered later);
+#   - a heartbeat at least OWNER_WAIT_GRACE after the wait was stamped (heartbeats
+#     come only from a running turn; the turn that parked sends its last one before
+#     turn_wait.py writes the wait, so the grace only absorbs slow clocks);
+#   - a new report without --needs-ruling: a terminal one, or the worker's own
+#     progress report (its thread id on an active row).
+OWNER_WAIT_PREFIX = "waiting on the owner"
+OWNER_WAIT_GRACE = timedelta(seconds=int(os.environ.get("SWITCHBOARD_OWNER_WAIT_GRACE_SECONDS") or 120))
+OWNER_WAIT_RESUMED = {
+    "steer": "running again: the owner's answer reached the worker",
+    "heartbeat": "running again after waiting on the owner",
+    "report": "running again after waiting on the owner",
+}
+
+
+def owner_wait_marked(task: dict[str, Any]) -> bool:
+    return bool(task.get("needs_ruling")) or str(task.get("summary") or "").strip().lower().startswith(OWNER_WAIT_PREFIX)
+
+
+def end_owner_wait(task: dict[str, Any], *, by: str, stamp: str, summary: bool = True) -> bool:
+    """Clear a live row's waiting-on-the-owner state in place; True when it changed.
+
+    Drops `needs_ruling` and its stamp, and replaces a "waiting on the owner: ..."
+    summary (the parked ask) with a running line unless `summary` is False (the
+    caller writes its own). Leaves `worker_questions` alone: an open ask-cos.sh
+    question keeps its own to-do until it is answered. Records when and why in
+    `owner_wait_ended_at` / `owner_wait_ended_by`, which owner_action_capture.py
+    reads to close the parked ask's to-do."""
+    if task.get("status") not in {"routing", "active"} or not owner_wait_marked(task):
+        return False
+    task.pop("needs_ruling", None)
+    task.pop("needs_ruling_at", None)
+    if summary and str(task.get("summary") or "").strip().lower().startswith(OWNER_WAIT_PREFIX):
+        task["summary"] = OWNER_WAIT_RESUMED.get(by, OWNER_WAIT_RESUMED["heartbeat"])
+    task.update(owner_wait_ended_at=stamp, owner_wait_ended_by=by, updated_at=stamp)
+    return True
+
+
+def heartbeat_ends_owner_wait(task: dict[str, Any], beat: datetime) -> bool:
+    """A heartbeat proves a running turn. It ends the wait once it comes OWNER_WAIT_GRACE
+    after `needs_ruling_at`. A row parked before that stamp existed has no start time,
+    so it resumes only on a heartbeat after an answer on record (an answered worker
+    question or a delivered queued steer)."""
+    if not owner_wait_marked(task):
+        return False
+    since = parse_iso(task.get("needs_ruling_at"))
+    answered = parse_iso(task.get("owner_answered_at"))
+    if since is not None:
+        # A steer delivered just before the park wrote the wait (or any time after) is the
+        # answer, so the next heartbeat ends the wait without the grace.
+        if answered is not None and answered >= since - OWNER_WAIT_GRACE and beat >= answered:
+            return True
+        return beat - since >= OWNER_WAIT_GRACE
+    answers = [parse_iso(q.get("answered_at")) for q in task.get("worker_questions") or []
+               if isinstance(q, dict) and q.get("answered")]
+    answers += [parse_iso(s.get("delivered_at")) for s in task.get("pending_steers") or [] if isinstance(s, dict)]
+    return any(a is not None and a <= beat for a in answers)
 
 
 def begin_attempt(task: dict[str, Any], *, status: str, summary: str) -> dict[str, Any]:
@@ -429,8 +496,11 @@ def command_heartbeat(args: argparse.Namespace) -> int:
             return task, {"_stale_attempt": True}
         if task.get("thread_id") and args.thread_id and task["thread_id"] != args.thread_id:
             return task, {"_fenced_executor": True}
-        task["heartbeat_at"] = now_iso()
+        stamp = now_iso()
+        task["heartbeat_at"] = stamp
         clear_stall_marks(task)
+        if heartbeat_ends_owner_wait(task, parse_iso(stamp)):
+            end_owner_wait(task, by="heartbeat", stamp=stamp)
         return task, {}
 
     task, flags = locked_mutation(mutate)
@@ -491,8 +561,6 @@ def command_update(args: argparse.Namespace) -> int:
             task["evidence"] = list(dict.fromkeys([*(task.get("evidence") or []), *args.evidence]))
         if args.urgent:
             task["urgent"] = True
-        if args.needs_ruling:
-            task["needs_ruling"] = True
         current = task.get("status")
         if current in TERMINAL_STATUSES and status in {"routing", "active"}:
             return task, {"_stale_attempt": True, "_late_active_report": True}
@@ -502,6 +570,18 @@ def command_update(args: argparse.Namespace) -> int:
             # A settled row is immutable through update: one report per task.
             # Only --replace (used by the land-on-main conflict path) may change it.
             return task, {"_duplicate_terminal": True}
+        if args.needs_ruling:
+            # After the early returns: a late or duplicate report never writes the flag onto
+            # a settled row, where report-to-cos.sh and the CoS Review feed would read it back.
+            if not task.get("needs_ruling") or not task.get("needs_ruling_at"):
+                task["needs_ruling_at"] = stamp   # a new wait; a repeat of the same one keeps its start
+            task["needs_ruling"] = True
+        if not args.needs_ruling and (status in TERMINAL_STATUSES
+                                      or (status == "active" and args.thread_id and args.thread_id == owner)):
+            # A new report without --needs-ruling supersedes the parked ask: the
+            # worker's final report, or its own progress line. A sweep notice
+            # (dispatch.notify, no thread id) leaves the wait alone.
+            end_owner_wait(task, by="report", stamp=stamp, summary=False)
         if status == "done" and task.get("branch") and not landed(task) and not getattr(args, "replace", False):
             # Done is derived from git: the branch has not landed on main, so the
             # report is kept as the summary and the task stays in progress.
@@ -555,6 +635,52 @@ def command_annotate(args: argparse.Namespace) -> int:
         print(f"error: no task matches {exc}", file=sys.stderr)
         return 2
     return out(task, **flags)
+
+
+# Fields a launch or a requeue-to-resume writes; a queued row carrying any of them has run, so
+# drop leaves it alone. begin_attempt clears the launch fields when the sweep requeues a row after
+# a usage limit, a network stop, or a dead worker, but the resume_* fields stay and point at the
+# old checkout and branch (code review).
+LAUNCH_MARKS = ("thread_id", "worker_id", "started_at", "launching_at", "launched_at", "worktree", "workspace_ref",
+                "resume_worktree", "resume_branch", "resume_from_attempt", "resume_session")
+
+
+def command_drop_queued(args: argparse.Namespace) -> int:
+    """Cancel a queued row that never started, for the owner's "drop" ruling.
+
+    `cos-ack.sh --rule <rt-id>:drop` used to retire only the CoS Review ask, so a
+    queued row stayed queued and later launched. The row is cancelled
+    only while it is `queued` on its first attempt with no launch mark (LAUNCH_MARKS).
+    No report is owed: the origin dropped it. Prints {"cancelled", "task_id", "status",
+    "reason"}. Exit 0 when the row was cancelled or is no longer in the ledger (a pruned
+    row has nothing to cancel); exit 3 when the row exists and was left unchanged, so
+    cos-ack shows the drop did not stop it."""
+    reason = " ".join(str(args.reason or "").split()) or "the owner: drop"
+    stamp = now_iso()
+
+    def kept(task_id: str, status: str, why: str) -> dict:
+        return {"cancelled": False, "task_id": task_id, "status": status, "reason": f"{why}; left unchanged"}
+
+    def mutate(payload):
+        task = find_task(payload, args.task_id)
+        if task is None:
+            return {"cancelled": False, "task_id": args.task_id, "status": "", "reason": "no ledger row"}
+        status = str(task.get("status") or "")
+        if status != "queued":
+            return kept(args.task_id, status, f"row is {status or 'unknown'}, not queued")
+        marks = [k for k in LAUNCH_MARKS if task.get(k)]
+        if int(task.get("attempt") or 1) > 1:
+            marks.append(f"attempt {task.get('attempt')}")
+        if marks:
+            return kept(args.task_id, status, f"queued row has run before ({', '.join(marks)})")
+        task.update(status="cancelled", summary=f"Dropped before it started ({reason}).", finished_at=stamp,
+                    updated_at=stamp, report_delivered=True, report_delivered_at=stamp,
+                    note="settled without send: dropped by its origin while queued", dropped_by=args.by or "cos")
+        return {"cancelled": True, "task_id": args.task_id, "status": "cancelled", "reason": reason}
+
+    result = locked_mutation(mutate)
+    print(json.dumps(result, ensure_ascii=False))
+    return 0 if result["cancelled"] or not result["status"] else 3
 
 
 def command_show(args: argparse.Namespace) -> int:
@@ -753,8 +879,9 @@ def claude_tail(task: dict[str, Any]) -> dict[str, Any] | None:
                     record = json.loads(line)
                 except ValueError:
                     continue
-                if record.get("type") not in {"user", "assistant"}:
-                    continue
+                if record.get("type") not in {"user", "assistant"} or record.get("isCompactSummary") \
+                        or record.get("isVisibleInTranscriptOnly"):
+                    continue   # a compaction summary is not work, and Claude also compacts while idle
                 last_at = max(filter(None, (last_at, parse_iso(record.get("timestamp")))), default=None)
                 if record.get("isSidechain"):
                     continue
@@ -767,13 +894,22 @@ def claude_tail(task: dict[str, Any]) -> dict[str, Any] | None:
     except (OSError, ValueError):   # ValueError: a multi-byte character caught mid-write
         return None
     try:
-        files = [path, *(f for f in (path.parent / session).rglob("*") if f.is_file())] \
-            if (path.parent / session).is_dir() else [path]
-        touched = datetime.fromtimestamp(max(f.stat().st_mtime for f in files), tz=timezone.utc)
-        last_at = max(filter(None, (last_at, touched)), default=None)
+        # Sub-agent transcripts and saved tool results only: the main transcript's own write
+        # time also moves on an idle compaction, and its records already carry their times.
+        files = [f for f in (path.parent / session).rglob("*") if f.is_file()] \
+            if (path.parent / session).is_dir() else []
+        if files:
+            touched = datetime.fromtimestamp(max(f.stat().st_mtime for f in files), tz=timezone.utc)
+            last_at = max(filter(None, (last_at, touched)), default=None)
     except (OSError, ValueError):
         pass
     return {"text": text, "last_at": last_at}
+
+
+def transcript_fresh(task: dict[str, Any], now: datetime) -> bool:
+    """The worker's Claude transcript (or its sub-agent and tool-result files) moved inside STALE_AFTER."""
+    last_at = (claude_tail(task) or {}).get("last_at")
+    return last_at is not None and now - last_at < STALE_AFTER
 
 
 def worker_live(task: dict[str, Any], agents: dict[str, dict[str, Any]], now: datetime) -> bool:
@@ -852,6 +988,19 @@ def command_expire_leases(args: argparse.Namespace) -> int:
             stamped = datetime.fromtimestamp(float(agent.get("state_ts") or 0), tz=timezone.utc) if agent.get("state_ts") else None
             running = bool(agent) and agent.get("state") not in {"", "Idle", "Needs input"} \
                 and stamped is not None and now - stamped < STALE_AFTER
+            # The transcript is life too: the Windows hook profile strips the heartbeat hook and
+            # wmux keeps no lifecycle stamp, so without it every working wmux worker read as stale
+            # 30 minutes in and a wedged mark outlived the worker's return.
+            if not (running or last is None or now - last < STALE_AFTER) and transcript_fresh(task, now):
+                # Life seen only in the transcript lifts the stale mark. A wedged mark is
+                # dispatch.py's to lift (wedge_lifted), because the origin heard the wedged
+                # line and hears the correction from there.
+                if task.get("stale_since"):
+                    task.pop("stale_since", None)
+                    if not task.get("wedged_at"):   # while wedged, recovery_action holds the wedged line
+                        task.pop("recovery_action", None)
+                    changed.append(task)
+                continue
             if running or last is None or now - last < STALE_AFTER:
                 if task.get("stale_since") or task.get("wedged_at"):
                     clear_stall_marks(task)
@@ -1001,6 +1150,13 @@ def main() -> int:
                              "the live-worker fence; the sanctioned override when an owner tab cancelled a row whose "
                              "worker was live and its work landed")
     update.set_defaults(func=command_update)
+
+    drop = sub.add_parser("drop-queued", help="cancel a queued row that never started (the owner's drop ruling, "
+                          "cos-ack.sh --rule <rt-id>:drop); any other row is left unchanged")
+    drop.add_argument("--task-id", required=True)
+    drop.add_argument("--by", default="cos")
+    drop.add_argument("--reason", default="")
+    drop.set_defaults(func=command_drop_queued)
 
     show = sub.add_parser("show")
     show.add_argument("--task-id", required=True)

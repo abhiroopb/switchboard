@@ -71,7 +71,7 @@ import uuid
 from contextlib import contextmanager, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
@@ -130,6 +130,8 @@ CLAUDE_MODE_FLAGS = {
 }
 CLAUDE_SESSION_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 CLAUDE_PROJECTS = Path(os.environ.get("CLAUDE_PROJECTS_DIR") or Path.home() / ".claude" / "projects")
+# Claude Code writes a background task's output to <temp>/claude/<hash>/<session>/tasks/<id>.output.
+CLAUDE_TASK_TEMP = Path(os.environ.get("CLAUDE_TASK_TEMP_DIR") or Path(os.environ.get("TEMP") or os.environ.get("TMPDIR") or "/tmp") / "claude")
 
 def _os_replace(src, dst):
     """os.replace, retried for up to 5 s on Windows while another process has dst open."""
@@ -799,6 +801,31 @@ def heal_live_refs(workspaces: list[dict[str, Any]], agents: dict[str, dict[str,
 # --- workstream choice ------------------------------------------------------------------
 
 EXPLICIT_WORKSTREAM = re.compile(r"\bWorkstream:\s*`?([a-z0-9][a-z0-9-]*)", re.IGNORECASE)
+# The whole token after "Workstream:"; EXPLICIT_WORKSTREAM stops at the first dot, so
+# "Workstream: docs.google.com/..." would otherwise scaffold "docs".
+DIRECTIVE_TOKEN = re.compile(r"\bWorkstream:\s*`?(\S+)", re.IGNORECASE)
+# The same web-address shapes new-workstream.py refuses in an explicit name (EXPLICIT_URL_SHAPES):
+# a scheme, www as a word, a dotted
+# domain, or ? = & / #. Slug-form words (slack-archives-cleanup, linear-app) are names.
+DIRECTIVE_URL_SHAPE = re.compile(r"https?://|(?<![a-z0-9])www(?![a-z0-9])|[a-z0-9-]\.[a-z]|[?=&/#]",
+                                 re.IGNORECASE)
+
+
+def directive_url_shape(prompt: str) -> str:
+    """The token after "Workstream:" when it is written as a URL or host
+    (https://..., docs.google.com/..., linear.app), or when EXPLICIT_WORKSTREAM
+    would cut it short (media_tracking, foo%20bar, foo@bar read as "media" or
+    "foo"), else "". Trailing sentence punctuation and backticks are not part
+    of the name."""
+    match = DIRECTIVE_TOKEN.search(prompt or "")
+    token = match.group(1).strip("`").rstrip("`.,;:!?)]'" + '"') if match else ""
+    if not token:
+        return ""
+    if DIRECTIVE_URL_SHAPE.search(token):
+        return token
+    # Compared at the same "Workstream:" so a later line never stands in for this one.
+    slug = EXPLICIT_WORKSTREAM.match(prompt, match.start())
+    return token if slug and slug.group(1).lower() != token.lower() else ""
 # router-context-pack.py evidence that names the owner (a match term, the slug or
 # display name written in the ask, a priority-channel route, the directive). Only
 # these make an existing workstream the owner. "shared topic terms: …" is lexical
@@ -870,6 +897,42 @@ def log_router_miss(prompt: str, chosen: str, kind: str) -> None:
 
 def workstream_exists(slug: str) -> bool:
     return bool(slug) and (REPO_ROOT / "workstreams" / slug / "CONTEXT.md").is_file()
+
+
+def workstream_archived(slug: str) -> bool:
+    """True when `slug` lives only in workstreams/_archive/ (exact or dated folder)."""
+    import workstream_archive
+    return bool(slug) and not slug.startswith("_") and workstream_archive.is_archived(REPO_ROOT, slug)
+
+
+def restore_archived(slug: str, why: str) -> bool:
+    """New work for an archived workstream goes back to that owner:
+    the folder is restored to workstreams/<slug> with status active, the README re-rendered,
+    and the move committed on main before any worktree is cut (workstream_archive.restore).
+    Live work never runs inside _archive/, and no duplicate is scaffolded beside it: a
+    `Workstream: example-list` dispatch had scaffolded a second workstreams/example-list
+    (07ac875, rt-00000000020b), and a steer on an archived row became "steer-example-list"
+   . True when `slug` is live afterwards."""
+    if workstream_exists(slug):
+        return True
+    if not workstream_archived(slug):
+        return False
+    if os.environ.get("SWITCHBOARD_TEST_SANDBOX") == "1" and REPO_ROOT.resolve() in {
+            SCRIPTS.parents[1].resolve(), main_checkout(SCRIPTS.parents[1]).resolve()}:
+        log(f"sandboxed run: archived workstream {slug} in this checkout is left in _archive")
+        return False
+    import workstream_archive
+    try:
+        # No landing lock here: like commit_scaffold, this runs inside dispatch.
+        out = workstream_archive.restore(REPO_ROOT, slug, commit=True, lock=False, why=why)
+    except workstream_archive.Refused as error:
+        log(f"archived workstream {slug} not restored: {error}")
+        return False
+    commit = out.get("commit") or {}
+    log(f"restored workstream {slug} from {out.get('from')} ({why}); "
+        + (f"committed on main as {commit.get('commit')}" if commit.get("committed")
+           else f"not committed: {commit.get('reason')}"))
+    return workstream_exists(slug)
 
 
 def strong_owner(candidate: dict[str, Any], cfg: dict[str, Any]) -> bool:
@@ -996,6 +1059,29 @@ def owner_from_links(prompt: str, cfg: dict[str, Any], exclude_task: str = "") -
     return {"titles": titles, "slug": "", "weak_match": weak, "candidates": candidates}
 
 
+def new_workstream_error(result: Any) -> str:
+    """The reason new-workstream.py gave for refusing, for the dispatch log:
+    its {"error"} JSON line, else the last "error:" line of stderr, else the
+    output's tail. The usage block argparse prints first never stands in for
+    the reason (rt-00000000020c logged only "usage: new-workstream.py ...")."""
+    out = (getattr(result, "stdout", "") or "").strip()
+    err = (getattr(result, "stderr", "") or "").strip()
+    try:
+        reason = str(json.loads(out.splitlines()[-1]).get("error") or "")
+    except (ValueError, IndexError, AttributeError):
+        reason = ""
+    if not reason:
+        errors = [line.strip() for line in err.splitlines() if "error:" in line]
+        reason = errors[-1] if errors else (err or out)[-200:]
+    return reason[:300] or f"exit {getattr(result, 'returncode', '?')}, no output"
+
+
+# Why new-workstream.py last refused a proposed name, by slug, so choose_workstream can say
+# so in the dispatch message instead of silently routing elsewhere (rt-00000000020d:
+# "Workstream: offline-media-app" was refused on "app" and the ask went to example-notes).
+NAME_REFUSALS: dict[str, str] = {}
+
+
 def create_workstream(prompt: str, slug: str = "", source_titles: list[str] | None = None) -> str:
     """Scaffold a workstream through new-workstream.py (CONTEXT.md, config.yaml
     with a picked emoji, inbox, README re-render) and return its slug, or "" when
@@ -1004,20 +1090,26 @@ def create_workstream(prompt: str, slug: str = "", source_titles: list[str] | No
     `source_titles` are linked-artifact titles owner_from_links already read:
     the name comes from them, and an empty list (the lookup failed) stops the
     script from fetching again."""
-    cmd = [sys.executable, str(SCRIPTS / "new-workstream.py"), prompt, "--json", "--no-inbox"]
+    if slug and workstream_archived(slug) and restore_archived(slug, "a scaffold would have duplicated it"):
+        return slug
+    cmd = [sys.executable, str(SCRIPTS / "new-workstream.py"), "--json", "--no-inbox"]
     if slug:
         cmd += ["--name", slug]
     elif source_titles:
         cmd += [f"--source-title={title}" for title in source_titles]
     elif source_titles is not None:
         cmd.append("--no-fetch")
-    scaffold = run(cmd, timeout=120)
+    # "--" ends the options: a prompt that opens with "-" is still the ask.
+    scaffold = run(cmd + ["--", prompt], timeout=120)
     try:
         payload = json.loads(scaffold.stdout.strip().splitlines()[-1])
         created = str(payload.get("slug") or "")
         quality = str(payload.get("name_quality") or "")
+        archived = bool(payload.get("archived"))
     except (ValueError, IndexError, AttributeError):
-        created, quality = "", ""
+        created, quality, archived = "", "", False
+    if archived and restore_archived(created, "the derived name is an archived workstream"):
+        return created
     if workstream_exists(created):
         how = ("proposed in the ask" if slug else f"named from the linked title {source_titles[0]!r}" if source_titles
                else "derived from the prompt")
@@ -1028,8 +1120,10 @@ def create_workstream(prompt: str, slug: str = "", source_titles: list[str] | No
             log(f"workstream {created} has a placeholder name ({quality}); rename it to a 1-3 word topic title")
         commit_scaffold(created, "scaffolded by dispatch.py for the ask")
         return created
-    detail = (getattr(scaffold, "stderr", "") or getattr(scaffold, "stdout", "") or "").strip()[:200]
-    log(f"new-workstream.py did not scaffold {slug or 'a workstream'}: {detail}")
+    reason = new_workstream_error(scaffold)
+    if slug:
+        NAME_REFUSALS[slug] = reason
+    log(f"new-workstream.py did not scaffold {slug or 'a workstream'}: {reason}")
     return ""
 
 
@@ -1041,22 +1135,24 @@ def plan_workstream(prompt: str, slug: str = "") -> dict[str, Any] | None:
     Returns {"slug", "name", "quality", "exists", "proposed"} or None when the
     name fails the naming rule (the caller falls through as create_workstream's
     "" does)."""
-    cmd = [sys.executable, str(SCRIPTS / "new-workstream.py"), prompt, "--json", "--dry-run", "--no-fetch"]
+    cmd = [sys.executable, str(SCRIPTS / "new-workstream.py"), "--json", "--dry-run", "--no-fetch"]
     if slug:
         cmd += ["--name", slug]
-    result = run(cmd, timeout=15)
+    result = run(cmd + ["--", prompt], timeout=15)
     try:
         payload = json.loads(result.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError, AttributeError):
         payload = {}
     planned = str(payload.get("slug") or "")
     if getattr(result, "returncode", 1) or not planned:
-        detail = (getattr(result, "stderr", "") or getattr(result, "stdout", "") or "").strip()[:200]
-        log(f"new-workstream.py --dry-run gave no workstream for {slug or 'the prompt'}: {detail}")
+        reason = new_workstream_error(result)
+        if slug:
+            NAME_REFUSALS[slug] = reason
+        log(f"new-workstream.py --dry-run gave no workstream for {slug or 'the prompt'}: {reason}")
         return None
     return {"slug": planned, "name": str(payload.get("name") or titleize(planned)),
             "quality": str(payload.get("name_quality") or ""), "exists": bool(payload.get("exists")),
-            "proposed": bool(slug)}
+            "proposed": bool(slug), **({"archived": True} if payload.get("archived") else {})}
 
 
 def materialize_pending_workstream(task: dict[str, Any]) -> dict[str, Any]:
@@ -1077,7 +1173,7 @@ def materialize_pending_workstream(task: dict[str, Any]) -> dict[str, Any]:
     prompt = task.get("prompt") or ""
     linked = None
     fresh = False   # scaffolded here from the ask or a title, before anyone read the content
-    if workstream_exists(slug):
+    if workstream_exists(slug) or restore_archived(slug, f"{task['id']} names it"):
         created = slug
     elif pending.get("proposed"):
         created = create_workstream(prompt, slug)
@@ -1099,7 +1195,8 @@ def materialize_pending_workstream(task: dict[str, Any]) -> dict[str, Any]:
             fresh = bool(created)
     if not created:
         created = str(config().get("default_workstream") or DEFAULTS["default_workstream"])
-        log(f"{task['id']}: scaffold of {slug} failed; routed to the default owner {created}")
+        why = NAME_REFUSALS.pop(slug, "") or "no reason given"
+        log(f"{task['id']}: scaffold of {slug} failed ({why}); routed to the default owner {created}")
     elif created != slug:
         how = (f"the linked source names {', '.join(linked['system']['identifiers'][:2])}, which it owns"
                if linked and linked.get("system")
@@ -1230,6 +1327,14 @@ def maintenance_misfile_warning(prompt: str, slug: str) -> str:
             f"switchboard-maintenance is only for switchboard, so name a topic workstream next time")
 
 
+STEER_PROMPT_RE = re.compile(r"^\s*Steer on rt-[0-9a-f]{6,}\b")
+
+
+def steer_prompt(prompt: str) -> bool:
+    """A continuation prompt _steer_terminal_row wrote ("Steer on rt-... (<slug>), continued ...")."""
+    return bool(STEER_PROMPT_RE.match(prompt or ""))
+
+
 def first_line_directive(prompt: str) -> str:
     """The slug of a `Workstream: <slug>` written as the prompt's first non-empty line, which is
     how CoS names an owner on purpose. Empty when the directive is elsewhere or absent."""
@@ -1242,6 +1347,22 @@ def first_line_directive(prompt: str) -> str:
 
 def choose_workstream(prompt: str, cfg: dict[str, Any], continuation_of: str | None = None,
                       defer_scaffold: bool = False) -> dict[str, Any]:
+    """Owner decision for one dispatch (see _choose_workstream). When the ask's
+    "Workstream: <slug>" line names a new workstream that new-workstream.py
+    refuses, the choice carries "directive_refused" {"slug", "reason"} and
+    owner_note puts it in the dispatch message, so the surface never routes
+    elsewhere in silence."""
+    refused: dict[str, str] = {}
+    choice = _choose_workstream(prompt, cfg, continuation_of, defer_scaffold, refused)
+    if refused and choice.get("slug") != refused["slug"]:
+        log(f"Workstream: {refused['slug']} was refused ({refused['reason']}); "
+            f"routed to {choice['slug']} ({choice.get('reason')})")
+        choice["directive_refused"] = dict(refused)
+    return choice
+
+
+def _choose_workstream(prompt: str, cfg: dict[str, Any], continuation_of: str | None,
+                       defer_scaffold: bool, refused: dict[str, str]) -> dict[str, Any]:
     """Owner decision for one dispatch, with its reason so the surface can tell the owner.
 
     1. an explicit "Workstream: <slug>" in the prompt wins outright; a slug that
@@ -1283,24 +1404,41 @@ def choose_workstream(prompt: str, cfg: dict[str, Any], continuation_of: str | N
         plan = plan_workstream(prompt, slug)
         if plan is None:
             return "", None
+        if plan.get("archived") and restore_archived(plan["slug"], "the planned name is an archived workstream"):
+            return plan["slug"], None
         return plan["slug"], (None if plan["exists"] else plan)
 
     match = EXPLICIT_WORKSTREAM.search(prompt)
     directed = match.group(1).lower() if match else ""
     if workstream_exists(directed):
         return {"slug": directed, "reason": "directive", "created": False, "weak_match": None}
-    # A continuation of a misfiled task goes where CoS names it: a first-line `Workstream:
+    # Only a first-line directive restores: a quoted handoff further down never brings one back.
+    if directed and first_line_directive(prompt) == directed and restore_archived(directed, "a dispatch names it"):
+        return {"slug": directed, "reason": "directive", "created": False, "weak_match": None, "restored": True}
+    # A Workstream: line written as a URL is refused before any scaffold or continuation
+    # scaffold, and the dispatch message says so.
+    if directed and (url := directive_url_shape(prompt)):
+        refused.update(slug=directed, reason=f"{url!r} is a URL, not a workstream name"
+                       if DIRECTIVE_URL_SHAPE.search(url) else
+                       f"{url!r} is not a kebab-case workstream name (it would be cut to {directed!r})")
+    # A continuation of a misfiled task goes where CoS names it (the owner,
+    # asking again why workers still spawn as Switchboard Maintenance): a first-line `Workstream:
     # <new-slug>` creates that topic workstream instead of inheriting the parent's. A slug
     # mentioned further down (a quoted parent prompt) still inherits.
     named = first_line_directive(prompt) if continuation_of else ""
-    if named and named == directed and named not in RESERVED_WORKSTREAM_SLUGS and not named.startswith("_"):
+    if named and named == directed and not refused and named not in RESERVED_WORKSTREAM_SLUGS \
+            and not named.startswith("_"):
         created, pending = new_owner(named)
         if created:
             return {"slug": created, "reason": "directive-created", "created": True, "weak_match": None, "pending": pending}
+        refused.update(slug=named, reason=NAME_REFUSALS.pop(named, "") or "the scaffold failed")
     if continuation_of:
         parent = ledger.find_task(ledger.load_payload(), continuation_of) or {}
-        if workstream_exists(str(parent.get("workstream") or "")):
-            return {"slug": str(parent["workstream"]), "reason": "continuation", "created": False, "weak_match": None}
+        inherited = str(parent.get("workstream") or "")
+        if workstream_exists(inherited):
+            return {"slug": inherited, "reason": "continuation", "created": False, "weak_match": None}
+        if restore_archived(inherited, f"a continuation of {continuation_of}"):
+            return {"slug": inherited, "reason": "continuation", "created": False, "weak_match": None, "restored": True}
     if system_routine(prompt):
         owner = str(cfg.get("system_routine_workstream") or "")
         if not workstream_exists(owner):
@@ -1308,10 +1446,16 @@ def choose_workstream(prompt: str, cfg: dict[str, Any], continuation_of: str | N
         log(f"system routine routed to {owner} (ranking skipped): {prompt.strip()[:60]!r}")
         log_router_miss(prompt, owner, "system-routine")
         return {"slug": owner, "reason": "system-routine", "created": False, "weak_match": None}
-    if directed and directed not in RESERVED_WORKSTREAM_SLUGS and not directed.startswith("_"):
-        created, pending = new_owner(directed)
-        if created:
-            return {"slug": created, "reason": "directive-created", "created": True, "weak_match": None, "pending": pending}
+    # A quoted directive naming an archived slug neither restores it nor scaffolds a twin:
+    # the ask is ranked like any other.
+    if directed and directed not in RESERVED_WORKSTREAM_SLUGS and not directed.startswith("_") \
+            and not workstream_archived(directed):
+        if not refused:
+            created, pending = new_owner(directed)
+            if created:
+                return {"slug": created, "reason": "directive-created", "created": True, "weak_match": None,
+                        "pending": pending}
+            refused.update(slug=directed, reason=NAME_REFUSALS.pop(directed, "") or "the scaffold failed")
     result = run([sys.executable, str(SCRIPTS / "router-context-pack.py"), prompt], timeout=60)
     try:
         pack = json.loads(result.stdout)
@@ -1341,6 +1485,13 @@ def choose_workstream(prompt: str, cfg: dict[str, Any], continuation_of: str | N
             f"({next(e for e in close['evidence'] if str(e).startswith(CLOSEST_EVIDENCE))})")
         log_router_miss(prompt, str(close["slug"]), "closest-owner")
         return {"slug": str(close["slug"]), "reason": "closest-owner", "created": False, "weak_match": None}
+    if steer_prompt(prompt):
+        # A steer continuation names its owner through its parent row, never through its
+        # text: "Steer on rt-... (example-list), continued because ..." became the new
+        # workstream steer-example-list when the parent's folder was archived.
+        log(f"steer continuation with no live or archived owner; default owner {cfg['default_workstream']} "
+            f"(no workstream is named from steer text)")
+        return {"slug": str(cfg["default_workstream"]), "reason": "default", "created": False, "weak_match": weak}
     created, pending = new_owner(source_titles=(linked or {}).get("titles"))
     if created:
         # Only an owner that shares the new name's words is worth offering as the fold target.
@@ -1353,9 +1504,21 @@ def choose_workstream(prompt: str, cfg: dict[str, Any], continuation_of: str | N
 def owner_note(choice: dict[str, Any]) -> str:
     """Suffix for the dispatch message when the owner was created, so the surface's
     verbatim reply asks the owner in the same turn (keep it, or fold it into the closest
-    existing owner). A misfile warning (maintenance_misfile_warning) rides along on any choice."""
+    existing owner). A misfile warning (maintenance_misfile_warning) rides along on any choice.
+    A refused "Workstream:" line leads the note, so the owner hears it was not used."""
+    refused = choice.get("directive_refused") or {}
+    if refused:
+        return (f"; the Workstream: {refused['slug']} line was refused ({refused['reason']}), so the ask went to "
+                f"{choice['slug']} instead; the owner: rename it and re-dispatch, or keep {choice['slug']}"
+                f"{_owner_note(choice)}")
+    return _owner_note(choice)
+
+
+def _owner_note(choice: dict[str, Any]) -> str:
     if choice.get("warning"):
         return f"; {choice['warning']}"
+    if choice.get("restored"):
+        return f" (restored {choice['slug']} from workstreams/_archive, status active)"
     if not choice.get("created"):
         return ""
     pending = choice.get("pending") or {}
@@ -2472,7 +2635,7 @@ def record_closeout(task: dict[str, Any], status: str, result: str, thread_id: s
     already names the task under that heading is left alone. Returns what was
     done; never raises for a missing workstream directory."""
     slug = str(task.get("workstream") or "")
-    path = root / "workstreams" / slug / "CONTEXT.md"
+    path = root / owner_tabs.workstream_context_rel(root, slug)
     if not slug or not path.parent.is_dir():
         return {"recorded": False, "reason": f"no workstream directory for {slug or '(none)'}"}
     text = path.read_text(encoding="utf-8") if path.is_file() else f"# {owner_title(slug)}\n"
@@ -2504,7 +2667,7 @@ def record_on_main(task: dict[str, Any], status: str = "", result: str = "", thr
         return {"recorded": False, "reason": f"status {status or '(none)'} is not recorded"}
     if owner_tabs.sandbox_reaching_main(REPO_ROOT):
         return {"recorded": False, "reason": "sandboxed run; main is not written"}
-    rel = f"workstreams/{task.get('workstream')}/CONTEXT.md"
+    rel = owner_tabs.workstream_context_rel(REPO_ROOT, str(task.get("workstream") or ""))
     # Dirty only with switchboard's own earlier uncommitted close-out or card counts as
     # clean, so this commit carries those lines too (owner_tabs.is_own_write).
     # A file that differs from HEAD only in line endings is clean too (owner_tabs._dirty).
@@ -2536,10 +2699,15 @@ DECISION_HEADING = "## the owner decisions"
 
 def record_decision(task: dict[str, Any], text: str, root: Path, by: str = "owner") -> dict[str, Any]:
     """Append ``- <date> · `<task>` · <by>: <text>`` under DECISION_HEADING at the end of
-    root/workstreams/<slug>/CONTEXT.md. Idempotent per (task, text). Never raises for a
-    missing workstream directory."""
+    root/workstreams/<slug>/CONTEXT.md, or of the archived CONTEXT.md when the workstream
+    was archived (owner_tabs.workstream_context_rel, as the close-out writers do). A
+    record-only note on an archived workstream's row once made a stub
+    workstreams/example-tv/CONTEXT.md beside _archive/example-tv, because gitignored
+    leftovers kept the old folder alive (cad1669, rt-00000000020e). Idempotent per
+    (task, text). Never raises for a missing workstream directory, and never creates one."""
     slug = str(task.get("workstream") or "")
-    path = root / "workstreams" / slug / "CONTEXT.md"
+    rel = owner_tabs.workstream_context_rel(root, slug)
+    path = root / rel
     if not slug or not path.parent.is_dir():
         return {"recorded": False, "reason": f"no workstream directory for {slug or '(none)'}"}
     text = re.sub(r"\s+", " ", text).strip()
@@ -2549,13 +2717,13 @@ def record_decision(task: dict[str, Any], text: str, root: Path, by: str = "owne
     body = path.read_text(encoding="utf-8") if path.is_file() else f"# {owner_title(slug)}\n"
     head, sep, tail = body.partition(f"\n{DECISION_HEADING}\n")
     if sep and f"`{task['id']}` · {by}: {text}" in tail:
-        return {"recorded": False, "path": str(path), "reason": "already recorded", "line": line}
+        return {"recorded": False, "path": str(path), "rel": rel, "reason": "already recorded", "line": line}
     if sep:
         body = head + sep + tail.rstrip("\n") + "\n" + line + "\n"
     else:
         body = body.rstrip("\n") + f"\n\n{DECISION_HEADING}\n{line}\n"
     path.write_text(body, encoding="utf-8", newline="")  # LF: owner_tabs._dirty
-    return {"recorded": True, "path": str(path), "line": line}
+    return {"recorded": True, "path": str(path), "rel": rel, "line": line}
 
 
 def command_decide(args: argparse.Namespace) -> int:
@@ -2589,7 +2757,8 @@ def record_ruling(task: dict[str, Any], text: str, by: str) -> tuple[bool, dict[
         ledger_out = json.loads((proc.stdout or "").strip().splitlines()[-1])
     except (ValueError, IndexError):
         ledger_out = {"error": (proc.stderr or proc.stdout).strip()[:300]}
-    rel = f"workstreams/{task.get('workstream')}/CONTEXT.md"
+    # The archived CONTEXT.md when the workstream was archived: the path record_decision writes.
+    rel = owner_tabs.workstream_context_rel(REPO_ROOT, str(task.get("workstream") or ""))
     if owner_tabs.sandbox_reaching_main(REPO_ROOT):
         context: dict[str, Any] = {"recorded": False, "reason": "sandboxed run; main is not written"}
     else:
@@ -3296,7 +3465,8 @@ def launch_prompt(task: dict[str, Any], worktree: Path, worker_id: str) -> str:
         f"then keep working on that default; it records the question on your ledger row and delivers one [WORKER QUESTION] line "
         f"to CoS without clobbering a draft. The owner's answer arrives in this thread as a steer; adjust when it lands, and say "
         f"in your report which default you used for any question still unanswered.",
-        "Parked turns reach CoS on their own: when a turn ends waiting on the owner (a question, a pick, "
+        "Parked turns reach CoS on their own (a worker's hand-sent heads-up to "
+        "CoS once failed with \"No workspace or surface matches that target\"): when a turn ends waiting on the owner (a question, a pick, "
         "an approval), the Stop hook runs system/scripts/turn_wait.py, which sends CoS one needs-ruling callback with your final "
         "text verbatim, once per ask; your row stays active. Do not hand-send a heads-up to CoS. If you must message CoS mid-task, "
         "resolve its ref with `python3 system/scripts/owner_tabs.py cos-target` and send with `python3 system/scripts/owner_tabs.py "
@@ -3334,6 +3504,9 @@ def launch_prompt(task: dict[str, Any], worktree: Path, worker_id: str) -> str:
         "--title '<what they are>' --workstream <slug> [--group 'Option A'] --image <path>::'<label>' [--caveat '...'] "
         "[--text '<label>::<verbatim copy>'] (or --spec <json>), which writes a self-contained offline HTML page under "
         "workstreams/<slug>/assets/compare/ and prints its link, for example [Compare 6 images](file:///...html). "
+        "Build also writes an Obsidian compare note beside the page (same name, .md, the images embedded), and the owner "
+        "opens that note in Obsidian: main_link names its obsidian:// pointer; put link in your report (the copy that exists now), and "
+        "report-to-cos.sh turns a compare-page link into that pointer when your branch lands; never write a 127.0.0.1 link. "
         "This holds for options, variants, before and after, screenshots, and even a single image. Open the HTML page itself, never "
         "hand the owner a folder link or ask them to click: pass "
         "--open to build, or run python3 system/scripts/image_compare.py open <path> for any local HTML review page, which opens "
@@ -4451,6 +4624,7 @@ def command_dispatch(args: argparse.Namespace) -> int:
         if not_started["worker_tab"] and (ws := workspace_by_ref(not_started["workspace_ref"])):
             cmux_close(not_started["workspace_ref"], str(ws.get("id") or ""), f"{task_id} never started")  # the empty tab the launcher typed nothing into
     pinned = args.workstream or (existing or {}).get("workstream")
+    restored = bool(pinned) and not workstream_exists(str(pinned)) and restore_archived(str(pinned), "--workstream names it")
     # The async ack writes only the ledger: a new workstream is
     # planned here and scaffolded by the launcher, so no workstreams/ file changes
     # (and no diff) show under the CoS tool call.
@@ -4461,7 +4635,8 @@ def command_dispatch(args: argparse.Namespace) -> int:
         # continuation's parent, so no continuation_of here.
         choice = choose_workstream(f"Workstream: {args.workstream}\n{prompt}", cfg, None, defer_scaffold=defer)
     elif pinned:
-        choice = {"slug": pinned, "reason": "pinned", "created": False, "weak_match": None}
+        choice = {"slug": pinned, "reason": "pinned", "created": False, "weak_match": None,
+                  **({"restored": True} if restored else {})}
     else:
         choice = choose_workstream(prompt, cfg, args.continuation_of, defer_scaffold=defer)
     slug = str(choice["slug"])
@@ -4469,6 +4644,10 @@ def command_dispatch(args: argparse.Namespace) -> int:
     pending_name = str((pending or {}).get("name") or "")
     owner = {"slug": slug, "reason": choice["reason"], "created": choice["created"], "weak_match": choice["weak_match"],
              **({"name": pending_name, "scaffold": "launcher"} if pending else {})}
+    if choice.get("directive_refused"):
+        owner["directive_refused"] = choice["directive_refused"]
+        print(f"Workstream: {choice['directive_refused']['slug']} refused: {choice['directive_refused']['reason']}",
+              file=sys.stderr)
     if choice["reason"] in ("directive", "pinned") and (misfile := maintenance_misfile_warning(prompt, slug)):
         # Warn, never block: the surface sees it in `message` and names a topic owner next time.
         log(f"{task_id}: {misfile}")
@@ -4542,9 +4721,7 @@ def command_dispatch(args: argparse.Namespace) -> int:
     elif (memory_hold := commit_hold_reason(cfg, live=len(workers))):
         reason = f"waiting on memory because {memory_hold}"
     elif workers and at_capacity(len(workers), cfg, memory={}):
-        oldest = min(workers, key=lambda t: t.get("created_at") or "")
-        reason = (f"waiting on {task_name(oldest)} because {len(workers)} workers are already running "
-                  f"(dispatch.{'max_workers_windows' if _on_windows() and int(cfg.get('max_workers_windows') or 0) > 0 else 'max_workers'} {worker_cap(cfg)})")
+        reason = capacity_reason(workers, cfg)
     elif worker_cap(cfg) is not None and (ahead := queued_ahead(task, payload, cfg)):
         # A slot is free but an older queued row is first in line: this row
         # queues behind it and a release starts it now. With no cap nothing queues on
@@ -4945,6 +5122,10 @@ def cmux_agent_message(target: str, text: str, sender: str, timeout: float = 45.
 # terminal row still takes a continuation. A steer still queued after
 # dispatch.steer_queue_timeout_minutes sends the origin one urgent callback.
 
+# Terminal for the ledger, but resumable on the same row: a queued steer waits for them.
+STEER_HOLD_STATUSES = {"deferred", "blocked"}
+
+
 def steer_not_started(row: dict[str, Any]) -> bool:
     """The worker has not acked its task: routing or queued, or active (a launched row)
     with no started_at and no heartbeat. A steer for it waits in the row's queue."""
@@ -5043,6 +5224,25 @@ def deliver_row_steers(task_id: str, cfg: dict[str, Any]) -> dict[str, list[dict
     slug = str(row.get("workstream") or "")
     name = steer_worker_name(slug)
     status = str(row.get("status") or "")
+    if status in STEER_HOLD_STATUSES:
+        # Deferred and blocked rows come back on the same row (a redispatch, or the ack's
+        # --reopen), so their queue is held for that worker, never dropped. Dropping it lost
+        # a CoS scope steer on rt-00000000020f when CoS deferred the row.
+        # CoS hears once that the steer is held.
+        unreported = [e for e in queue if not e.get("held_reported_at")]
+        if unreported:
+            quoted = " | ".join(" ".join(str(e.get("text") or "").split())[:200] for e in unreported)
+            line = (f"{task_lead(task_id, slug)} {len(unreported)} queued steer(s) for the {name} worker ({task_id}) "
+                    f"are held: the row is {status}, and they go to its worker when the task resumes. Nothing was "
+                    f"spawned. Queued text: {quoted}")
+            told = tell_cos_direct(line)
+            log(f"{task_id}: {len(unreported)} queued steer(s) held, row {status} (CoS told: {told.get('ok')})")
+            for entry in unreported:
+                mark_steer(task_id, entry["id"], held_reported_at=ledger.now_iso(), held_status=status,
+                           origin_told=bool(told.get("ok")))
+        out["waiting"].extend({"task_id": task_id, "steer_id": e["id"], "status": status, "started": False, "held": True}
+                              for e in queue)
+        return out
     if status in ledger.TERMINAL_STATUSES:
         # The row ended (a failed launch, a cancel) before its worker read the queue. Its
         # tab is gone, so the steers are reported, never sent to a dead thread and never
@@ -5095,6 +5295,11 @@ def deliver_row_steers(task_id: str, cfg: dict[str, Any]) -> dict[str, list[dict
                            delivered_to=thread_id)
                 via = "origin native message"
             log(f"{task_id}: queued steer {entry['id']} delivered by {via}")
+            if via == "cmux agent message":
+                # Only a sure delivery to the worker itself. A timed-out one may not have
+                # arrived, and on Amp the origin still has to forward the text: both wait
+                # for the worker's next heartbeat.
+                end_owner_wait_on_steer(task_id)
             out["delivered"].append({"task_id": task_id, "steer_id": entry["id"], "via": via})
             remaining.remove(entry)
     minutes = steer_queue_timeout(cfg)
@@ -5209,6 +5414,28 @@ def mark_worker_question_answered(task_id: str, answer: str) -> None:
         pass
 
 
+def end_owner_wait_on_steer(task_id: str) -> bool:
+    """A steer that reached a live worker ends its waiting-on-the-owner state: the
+    `needs_ruling` flag and the parked "waiting on the owner: ..." summary go, so the
+    digest and CoS Review show the worker running again (rt-000000000210:
+    the switchboard port worker took the owner's "go" and kept working, yet read as
+    waiting on the owner for hours). The rule itself is ledger.end_owner_wait."""
+    stamp = ledger.now_iso()
+
+    def mutate(payload):
+        row = ledger.find_task(payload, task_id)
+        if row is None or row.get("status") not in {"routing", "active"}:
+            return None
+        # The answer's time stays on the row: a steer that lands as the turn ends, before
+        # turn_wait.py writes the wait, still ends it at the next heartbeat.
+        row["owner_answered_at"] = stamp
+        return dict(row) if ledger.end_owner_wait(row, by="steer", stamp=stamp) else None
+    try:
+        return bool(ledger.locked_mutation(mutate))
+    except Exception:  # noqa: BLE001  (bookkeeping never blocks a steer)
+        return False
+
+
 def note_owner_action_steer(task_id: str, text: str) -> None:
     """A steer answers the owner's open ruling to-do on this task (action items live
     on the to-do list). Detached; bookkeeping never blocks a steer."""
@@ -5264,6 +5491,7 @@ def command_steer(args: argparse.Namespace) -> int:
             if sent.get("ok"):
                 log(f"steer on {args.task_id} delivered to {decision['workspace_ref']} by cmux agent message {sent.get('id')}")
                 mark_worker_question_answered(args.task_id, text)
+                end_owner_wait_on_steer(args.task_id)
                 note_owner_action_steer(args.task_id, text)
                 print(json.dumps({"status": "delivered", "delivered": True, "task_id": args.task_id, "workstream": slug,
                                   "steer": decision, "thread_id": decision["thread_id"],
@@ -5465,6 +5693,57 @@ def command_release(args: argparse.Namespace) -> int:
         return release_queued(config())
 
 
+def queue_pause_hold(task: dict[str, Any]) -> str | None:
+    """The account-wide pauses that hold a queued row in release_queued(), as its
+    `waiting_on` text, or None. flag_stuck_routes() reads the same answer, so a row
+    release holds on purpose is never called stuck (rt-000000000210 a1:
+    queued 37 min behind capacity and then the usage limit, flagged stuck at 6:13 PM
+    PT the moment a slot freed while the limit still held it)."""
+    limited = usage_limit_until()
+    if limited is not None and str(task.get("agent") or agent_kind()) == "claude":
+        # A Claude worker launched now would stop on its first turn (rt-000000000211 and
+        # rt-000000000212 launched into the limit at 1:18 AM PT).
+        return f"usage limit until {usage_limits.pacific(limited)}"
+    quiet = [] if limits_disabled() else (usage_limit_stamp().get("quiet_waiting") or [])
+    if quiet and task.get("id") not in quiet:
+        # A paused quiet-window task (a history rewrite) resumes only with no other worker live;
+        # a fresh launch would starve it.
+        return f"quiet window for {', '.join(quiet)}"
+    return None
+
+
+def capacity_reason(workers: list[dict[str, Any]], cfg: dict[str, Any]) -> str:
+    """"waiting on <task> because N workers are already running (cap)" naming the oldest
+    live worker, the same words a fresh dispatch queues with."""
+    oldest = min(workers, key=lambda t: t.get("created_at") or "") if workers else None
+    key = 'max_workers_windows' if _on_windows() and int(cfg.get('max_workers_windows') or 0) > 0 else 'max_workers'
+    lead = f"waiting on {task_name(oldest)} because " if oldest else "waiting because "
+    return f"{lead}{len(workers)} workers are already running (dispatch.{key} {worker_cap(cfg)})"
+
+
+def refresh_queue_summary(task_id: str, reason: str) -> bool:
+    """Keep a queued row's "waiting on ..." line true on every release pass. The line was
+    written once at dispatch, so the example-notes key update read "waiting on rt-000000000213"
+    long after that task finished and other rows had taken the slots: CoS saw
+    a free slot and a stale blocker and force-redispatched it. Only the summary changes;
+    updated_at stays, because the stuck and orphan rules judge from it."""
+    if not reason:
+        return False
+
+    def mutate(payload):
+        row = ledger.find_task(payload, task_id)
+        if row is None or row.get("status") != "queued" or row.get("summary") == reason:
+            return False
+        row["summary"] = reason
+        return True
+
+    try:
+        return bool(ledger.locked_mutation(mutate))
+    except Exception as error:  # noqa: BLE001  (bookkeeping never blocks a release)
+        log(f"{task_id}: queue summary not refreshed ({error})")
+        return False
+
+
 def release_queued(cfg: dict[str, Any]) -> int:
     started, held, superseded = [], [], []
     pass_memory: dict[str, Any] | None = None
@@ -5483,6 +5762,7 @@ def release_queued(cfg: dict[str, Any]) -> int:
         dep = unmet_dependency(task, payload)
         if dep is not None:
             held.append({"task_id": task["id"], "waiting_on": dep["id"]})
+            refresh_queue_summary(task["id"], f"waiting on {task_name(dep)} because this task depends on it")
             continue
         failed = failed_dependency(task, payload)
         if failed:
@@ -5501,25 +5781,25 @@ def release_queued(cfg: dict[str, Any]) -> int:
             ledger.locked_mutation(stamp_prerequisite)
             notify(task["id"], f"blocked: prerequisite {failed_dep} did not finish", status="blocked")
             continue
-        limited = usage_limit_until()
-        if limited is not None and str(task.get("agent") or agent_kind()) == "claude":
-            # A Claude worker launched now would stop on its first turn.
-            held.append({"task_id": task["id"], "waiting_on": f"usage limit until {usage_limits.pacific(limited)}"})
-            continue
-        quiet = [] if limits_disabled() else (usage_limit_stamp().get("quiet_waiting") or [])
-        if quiet and task["id"] not in quiet:
-            # A paused quiet-window task (a history rewrite) resumes only with no other worker live;
-            # a fresh launch would starve it.
-            held.append({"task_id": task["id"], "waiting_on": f"quiet window for {', '.join(quiet)}"})
+        paused = queue_pause_hold(task)
+        if paused is not None:
+            held.append({"task_id": task["id"], "waiting_on": paused})
+            refresh_queue_summary(task["id"], f"waiting on the {paused}")
             continue
         dated = launch_hold(task, cfg, at)
         if dated is not None:
             held.append({"task_id": task["id"], "waiting_on": launch_hold_text(dated)})
+            refresh_queue_summary(task["id"], f"{launch_hold_text(dated)}; it starts on its own after that")
             continue
         if pass_memory is None:
             pass_memory = live_memory(cfg) or {}   # one reading (and at most one spawn probe) per pass
-        if at_capacity(len(live_workers(payload)), cfg, memory=pass_memory):
-            held.append({"task_id": task["id"], "waiting_on": "capacity"})
+        workers = live_workers(payload)
+        if at_capacity(len(workers), cfg, memory=pass_memory):
+            cap = worker_cap(cfg)
+            memory_hold = "" if cap is not None and len(workers) >= cap else commit_hold_reason(cfg, pass_memory, live=len(workers))
+            held.append({"task_id": task["id"], "waiting_on": "memory" if memory_hold else "capacity"})
+            refresh_queue_summary(task["id"], f"waiting on memory because {memory_hold}" if memory_hold
+                                  else capacity_reason(workers, cfg))
             continue
         try:
             row = launch(task, cfg)
@@ -5947,6 +6227,10 @@ def reap_all(cfg: dict[str, Any], only: str | None = None) -> dict[str, Any]:
         # record-then-close pass the first time its tab is found.
         ws = worker_tab_for(task, workspaces)
         if task.get("reaped_at") and ws is None:
+            # Reaped earlier with its commits kept: once a continuation lands that work, the
+            # kept checkout goes too (landed_heir).
+            if task.get("worktree_preserved") and task.get("worktree_holds") == "commits" and landed_heir(task):
+                settle_checkout(task)
             continue
         ref = str((ws or {}).get("ref") or task.get("workspace_ref") or "")
         if ws is None and not ref.startswith("workspace:"):
@@ -5977,7 +6261,10 @@ def reap_all(cfg: dict[str, Any], only: str | None = None) -> dict[str, Any]:
         # failed) stays open with its worktree until `dispatch.py finish
         # --task-id` lands it; a cancelled row is the origin's call and closes
         # anyway (its worktree is preserved by settle_checkout, never deleted).
-        if ws is not None and task.get("status") != "cancelled" and "commits" in unlanded_work(task):
+        # A branch whose work a landed continuation carried forward (landed_heir) is not waiting
+        # on anyone: the tab closes and settle_checkout drops the superseded commits.
+        if ws is not None and task.get("status") != "cancelled" and "commits" in unlanded_work(task) \
+                and landed_heir(task) is None:
             skipped.append({"task_id": task["id"], "reason": f"branch {task.get('branch')} has not landed on main"}); continue
         agent = agents.get(task.get("thread_id") or "") or {}
         if ws is not None and agent.get("state") not in IDLE_STATES and (ws.get("id") or "") == agent.get("workspace_id") \
@@ -6045,11 +6332,57 @@ def report_carrier(task: dict[str, Any]) -> str | None:
     return "waiter" if report_waiter_pid(task["id"]) is not None else "loop"
 
 
+def landed_heir(task: dict[str, Any], payload: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """The done continuation that carried this row's work onto main, or None.
+
+    Why: the Galaxy Tab worker rt-000000000214 failed with a
+    commit its branch never landed; its continuation rt-000000000215 redid that work and
+    landed it as its own commit (moving device snapshots to a gitignored folder). Reap saw
+    the old branch's commit as "not landed on main", so the tab, the worktree, and a commit
+    holding a private identifier stayed forever. A continuation exists to take the work
+    over, so once it is done and its own landed commit is on main, the old branch's commits
+    are superseded. Uncommitted edits are never covered: those still park (drop_worktree).
+    Kill switch SWITCHBOARD_REAP_SUPERSEDED=off."""
+    if os.environ.get("SWITCHBOARD_REAP_SUPERSEDED", "").strip().lower() in {"off", "0", "false", "no"}:
+        return None
+    if task.get("status") not in ledger.TERMINAL_STATUSES:
+        return None
+    heir = continuation_heir(task, payload if payload is not None else ledger.load_payload())
+    if not heir or heir.get("status") != "done":
+        return None
+    landed = str(heir.get("landed_commit") or "")
+    if not landed or not on_main(landed):
+        return None
+    return heir
+
+
 def settle_checkout(task: dict[str, Any]) -> dict[str, Any]:
     """Mark a terminal row reaped. Its worktree and branch are dropped only when
-    main already has everything they hold; otherwise they stay for a human or a
-    follow-up task and the row records where ("worktree_preserved")."""
+    main already has everything they hold, or when the only thing they hold is
+    commits a landed continuation superseded (landed_heir); otherwise they stay
+    for a human or a follow-up task and the row records where ("worktree_preserved")."""
     held = unlanded_work(task) if task.get("branch") else ""
+    heir = landed_heir(task) if held == "commits" else None
+    if heir is not None:
+        tip = git("rev-parse", "--verify", "-q", f"refs/heads/{task['branch']}", check=False).stdout.strip()
+        log(f"{task['id']}: branch {task['branch']} ({tip[:12] or '?'}) superseded by {heir['id']}, landed as "
+            f"{heir.get('landed_commit')}; dropping its checkout")
+        parked = drop_worktree(task)
+        stamp = {"reaped_at": ledger.now_iso(), "superseded_branch": task["branch"], "superseded_branch_tip": tip,
+                 "superseded_by_landed": heir["id"]}
+        if parked is not None:
+            stamp.update(worktree_preserved=parked.as_posix(), worktree_holds="uncommitted edits")
+
+        def mutate(payload: dict[str, Any], tid: str = task["id"]) -> None:
+            row = ledger.find_task(payload, tid)
+            if row is None:
+                return
+            if parked is None:   # an earlier reap's "kept" record no longer holds
+                row.pop("worktree_preserved", None)
+                row.pop("worktree_holds", None)
+            row.update(**stamp)
+        ledger.locked_mutation(mutate)
+        return {k: v for k, v in stamp.items() if k != "reaped_at"}
     if held:
         stamp = {"reaped_at": ledger.now_iso(), "worktree_preserved": task.get("worktree") or worktree_path(task["id"]).as_posix(),
                  "worktree_holds": held}
@@ -6303,12 +6636,22 @@ def claude_transcript_tail(session_id: str) -> dict[str, Any] | None:
     {"text", "at" (datetime|None), "stop_reason", "last_role", "last_at"}, or
     None when the transcript is missing or unreadable (the same "not available"
     answer the Amp export readers give). The file exists only after the first
-    turn; a worker that has not answered yet reads as unavailable."""
+    turn; a worker that has not answered yet reads as unavailable.
+
+    A compaction summary is not a turn: Claude Code writes it as a user record
+    (isCompactSummary / isVisibleInTranscriptOnly), also while the session sits
+    idle ("Compacted while idle"). Read as the last record, it made a worker
+    parked at an empty prompt look mid-turn for good, and the sweep flagged the
+    Example Notes worker wedged.
+
+    "activity_at" is the newest sign of work in the file: main-thread and
+    sub-agent records and background-task queue events (a task notification
+    lands as a queue-operation record first)."""
     path = claude_transcript_path(session_id)
     if path is None:
         return None
     last_assistant: dict[str, Any] | None = None
-    last_role, last_at = "", None
+    last_role, last_at, activity_at = "", None, None
     try:
         with path.open(encoding="utf-8") as handle:
             for line in handle:
@@ -6319,12 +6662,22 @@ def claude_transcript_tail(session_id: str) -> dict[str, Any] | None:
                     record = json.loads(line)
                 except ValueError:
                     continue
-                if record.get("type") not in {"user", "assistant"} or record.get("isSidechain"):
+                if record.get("isCompactSummary") or record.get("isVisibleInTranscriptOnly"):
+                    continue
+                kind = record.get("type")
+                # A queued input counts once the main loop takes it (dequeue or remove); an
+                # enqueue is only someone typing at the worker, such as a steer into a hung turn.
+                taken = kind == "queue-operation" and record.get("operation") in {"dequeue", "remove"}
+                if kind in {"user", "assistant"} or taken:
+                    stamp = ledger.parse_iso(record.get("timestamp"))
+                    if stamp and (activity_at is None or stamp > activity_at):
+                        activity_at = stamp
+                if kind not in {"user", "assistant"} or record.get("isSidechain"):
                     continue
                 last_role, last_at = str(record["type"]), ledger.parse_iso(record.get("timestamp")) or last_at
                 if record["type"] == "assistant":
                     last_assistant = record
-    except OSError:
+    except (OSError, ValueError):   # ValueError: a multi-byte character caught mid-append
         return None
     if last_assistant is None:
         return None
@@ -6336,7 +6689,47 @@ def claude_transcript_tail(session_id: str) -> dict[str, Any] | None:
         text = "\n".join(str(part.get("text") or "") for part in (content or [])
                          if isinstance(part, dict) and part.get("type") == "text")
     return {"text": text.strip(), "at": ledger.parse_iso(last_assistant.get("timestamp")),
-            "stop_reason": str(message.get("stop_reason") or ""), "last_role": last_role, "last_at": last_at}
+            "stop_reason": str(message.get("stop_reason") or ""), "last_role": last_role, "last_at": last_at,
+            "activity_at": activity_at}
+
+
+def _newest_mtime(paths: Iterable[Path]) -> datetime | None:
+    newest = None
+    for item in paths:
+        try:
+            if item.is_file():
+                stamp = item.stat().st_mtime
+                newest = stamp if newest is None or stamp > newest else newest
+        except OSError:
+            continue
+    return datetime.fromtimestamp(newest, tz=timezone.utc) if newest is not None else None
+
+
+def claude_liveness(session_id: str) -> dict[str, Any] | None:
+    """What a Claude worker's own files say about it, read once:
+    {"idle_since": when its last turn ended, or None while a turn is in flight,
+     "activity_at": the newest sign of work}, or None with no transcript.
+
+    The task-liveness heartbeat is one per tool result only where the plugin's
+    heartbeat hook runs; the Windows hook profile strips it (wmux runs its own
+    hooks), and wmux keeps no cmux lifecycle stamp, so there the transcript is
+    the only witness. Work counts wherever it shows: transcript records, the
+    session folder Claude writes sub-agent transcripts and saved tool results
+    into, and background-task output files under the Claude temp folder."""
+    tail = claude_transcript_tail(session_id)
+    if tail is None:
+        return None
+    idle = None
+    if tail["last_role"] == "assistant" and tail["stop_reason"] != TOOL_PENDING_STOP:
+        idle = tail["at"]
+    path = claude_transcript_path(session_id)
+    stamps = [tail.get("activity_at"), tail.get("last_at")]
+    if path is not None and (path.parent / session_id).is_dir():
+        stamps.append(_newest_mtime((path.parent / session_id).rglob("*")))
+    if CLAUDE_TASK_TEMP.is_dir():
+        stamps.append(_newest_mtime(CLAUDE_TASK_TEMP.glob(f"*/{session_id}/tasks/*")))
+    seen = [s for s in stamps if s is not None]
+    return {"idle_since": idle, "activity_at": max(seen) if seen else None}
 
 
 def thread_idle_since(thread_id: str) -> datetime | None:
@@ -6397,13 +6790,17 @@ def thread_last_activity(thread_id: str) -> datetime | None:
 
 
 def quiet_local_signals(task: dict[str, Any], agent: dict[str, Any], threshold: timedelta,
-                        at: datetime) -> tuple[datetime, datetime | None] | None:
-    """(heartbeat, cmux stamp or None) when both local signals have been silent
-    for `threshold`, else None. An Idle or Needs input stamp is the idle nudge's
-    case (worker_idle_since), never a wedge."""
+                        at: datetime, activity_at: datetime | None = None) -> tuple[datetime, datetime | None] | None:
+    """(last tool activity, cmux stamp or None) when both local signals have been
+    silent for `threshold`, else None. An Idle or Needs input stamp is the idle
+    nudge's case (worker_idle_since), never a wedge. `activity_at` is work the
+    worker's own files show (claude_liveness), which stands in for the heartbeat
+    where no heartbeat hook runs."""
     if str(agent.get("state") or "") in IDLE_STATES and agent.get("state_ts"):
         return None
     beat = ledger.parse_iso(task.get("heartbeat_at")) or ledger.parse_iso(task.get("started_at"))
+    if activity_at is not None and (beat is None or activity_at > beat):
+        beat = activity_at
     if beat is None or at - beat < threshold:
         return None
     stamped = datetime.fromtimestamp(agent["state_ts"], tz=timezone.utc) if agent.get("state_ts") else None
@@ -6413,7 +6810,8 @@ def quiet_local_signals(task: dict[str, Any], agent: dict[str, Any], threshold: 
 
 
 def wedged_reason(task: dict[str, Any], agent: dict[str, Any], thread_at: datetime | None, threshold: timedelta,
-                  at: datetime | None = None, screen: str = "") -> str | None:
+                  at: datetime | None = None, screen: str = "", activity_at: datetime | None = None,
+                  idle_since: datetime | None = None) -> str | None:
     """One line saying why `task` is wedged, or None while any signal shows
     progress inside `threshold`. Pure; the sweep passes the live readings.
 
@@ -6426,9 +6824,20 @@ def wedged_reason(task: dict[str, Any], agent: dict[str, Any], thread_at: dateti
 
     `screen` is what the tab shows (usage_limits.screen_evidence), when the caller
     could read it: the line then names it instead of guessing "likely stuck on a
-    tool call" when the worker is in fact stopped on, say, a DNS error)."""
+    tool call" (three workers flagged that way sat on a DNS error).
+
+    Wedged means stuck inside a turn. `idle_since` (a turn that ended, read from
+    the worker's own transcript) is never a wedge: the worker is parked at its
+    prompt, on the owner or a background timer, which the idle nudge and the
+    owner-wait marks own. `activity_at` (claude_liveness) counts as a tool
+    result, so a worker whose only witness is its transcript (wmux: no heartbeat
+    hook, no cmux stamp) reads as working while it works (2026-11-28,
+    rt-000000000216: Example Notes flagged wedged while parked on the owner's
+    Allow click, the label still up an hour after it resumed)."""
     at = at or now()
-    quiet = quiet_local_signals(task, agent, threshold, at)
+    if idle_since is not None:
+        return None
+    quiet = quiet_local_signals(task, agent, threshold, at, activity_at)
     if quiet is None:
         return None
     beat, stamped = quiet
@@ -6464,7 +6873,30 @@ def agentless_skip(what: str, listing_empty: bool = False) -> str:
     return f"the session store lists no agents while {live} row(s) are live (store outage); not judging {what}"
 
 
-def flag_wedged_workers(cfg: dict[str, Any], last_activity: Any = None) -> dict[str, Any]:
+def wedge_lifted(task: dict[str, Any], agent: dict[str, Any], live: dict[str, Any] | None,
+                 thread_at: datetime | None) -> str | None:
+    """Why a row the sweep flagged wedged is no longer wedged, or None while it
+    still is. Pure. Any progress after the flag lifts it: work in the worker's
+    own files, a newer thread message, or a fresh busy cmux stamp; so does a
+    turn that ended (parked at the prompt is idle, not wedged). A heartbeat
+    lifts it too, in running-task-state.py (clear_stall_marks)."""
+    since = ledger.parse_iso((task.get("wedged") or {}).get("since")) or ledger.parse_iso(task.get("wedged_at"))
+    if since is None:
+        return None
+    live = live or {}
+    if live.get("idle_since") is not None:
+        return "its turn ended, so it is parked at its prompt, not stuck"
+    if live.get("activity_at") and live["activity_at"] > since:
+        return "it is making tool calls again"
+    if thread_at and thread_at > since:
+        return "its thread moved again"
+    stamped = datetime.fromtimestamp(agent["state_ts"], tz=timezone.utc) if agent.get("state_ts") else None
+    if stamped and stamped > since and str(agent.get("state") or "") not in IDLE_STATES:
+        return f"cmux says {agent.get('state')} again"
+    return None
+
+
+def flag_wedged_workers(cfg: dict[str, Any], last_activity: Any = None, liveness: Any = None) -> dict[str, Any]:
     """Sweep step: an `active` row whose worker has made no observable progress
     for `dispatch.wedged_hours` is stamped `wedged`, given a `recovery_action`
     (so cos_review_feed.stall_of shows it as Stalled under Needs you), and its
@@ -6476,7 +6908,14 @@ def flag_wedged_workers(cfg: dict[str, Any], last_activity: Any = None) -> dict[
     answers None (busy screen) and nudge_idle never fires; this flag is what
     turns stale_since and recovery_action into a CoS line. A row in a landing-conflict window is left to that window. Skipped
     entirely when cmux lists no agents (store outage, same guard as
-    fail_abandoned_rows)."""
+    fail_abandoned_rows).
+
+    A Claude worker is judged on its own files too (claude_liveness): its turn
+    ended means idle, never wedged, and transcript, sub-agent or background-task
+    writes count as tool results. A row waiting on the owner (needs_ruling) is
+    skipped. A flagged row whose worker shows life again is unflagged and its
+    origin told once (wedge_lifted, lift_wedge). A wedge only labels the row and
+    sends one line: nothing restarts, re-dispatches or closes on it."""
     try:
         hours = float(cfg.get("wedged_hours") or 0)
     except (TypeError, ValueError):
@@ -6488,25 +6927,49 @@ def flag_wedged_workers(cfg: dict[str, Any], last_activity: Any = None) -> dict[
         return {"wedged": [], "skipped": agentless_skip("liveness")}
     threshold = timedelta(hours=hours)
     last_activity = last_activity or thread_last_activity
-    wedged = []
+    liveness = liveness or claude_liveness
+    wedged, lifted = [], []
     for task in ledger.load_payload()["tasks"]:
-        if task.get("status") != "active" or task.get("wedged_at") or not task.get("thread_id"):
+        if task.get("status") != "active" or not task.get("thread_id"):
             continue
+        thread_id = str(task["thread_id"])
+        agent = agents.get(thread_id) or {}
+        # A Claude worker's own files: one local read, no server call. Amp threads keep
+        # the cmux stamp for idle and the export for progress.
+        claude = bool(CLAUDE_SESSION_ID.match(thread_id))
+        if task.get("wedged_at"):
+            live = liveness(thread_id) if claude else None
+            why = wedge_lifted(task, agent, live, None if claude else last_activity(thread_id))
+            if why:
+                lifted.append(lift_wedge(task, why))
+            continue
+        live = None
+        if task.get("needs_ruling"):
+            # Parked on the owner's ruling: waiting, not stuck. Work after the ask means it resumed
+            # some way the owner-wait marks missed (wmux has no heartbeat), so it is judged again.
+            live = (liveness(thread_id) if claude else None) or {}
+            asked = ledger.parse_iso(task.get("needs_ruling_at"))
+            if asked is None or live.get("activity_at") is None or live["activity_at"] <= asked:
+                continue
         if task.get("usage_limit"):
             continue   # silent by design until the usage limit resets (handle_limits)
         if network_owned(task):
             continue   # waiting for the API to answer: handle_network_stops resumes it
         if (task.get("landing") or {}).get("state") == "conflict":
             continue
-        agent = agents.get(str(task["thread_id"])) or {}
         if quiet_local_signals(task, agent, threshold, now()) is None:
             continue   # cheap signals first; the thread export is one server call per candidate
-        thread_at = last_activity(str(task["thread_id"]))
-        if wedged_reason(task, agent, thread_at, threshold) is None:
+        if live is None:
+            live = (liveness(thread_id) if claude else None) or {}
+        activity_at, idle_since = live.get("activity_at"), live.get("idle_since")
+        if idle_since is not None or quiet_local_signals(task, agent, threshold, now(), activity_at) is None:
+            continue   # idle at its prompt, or its files show work inside the window
+        thread_at = last_activity(thread_id)
+        if wedged_reason(task, agent, thread_at, threshold, activity_at=activity_at, idle_since=idle_since) is None:
             continue
         ref = str(task.get("workspace_ref") or "")
         screen = usage_limits.screen_evidence(read_tab_screen(ref)) if ref.startswith("workspace:") else ""
-        reason = wedged_reason(task, agent, thread_at, threshold, screen=screen)
+        reason = wedged_reason(task, agent, thread_at, threshold, screen=screen, activity_at=activity_at, idle_since=idle_since)
         line = (f"wedged: {reason} (thread {task['thread_id']}, {ref or 'no worker tab'}, attempt {task.get('attempt_id')}). "
                 f"Not re-dispatched by the sweep; check the tab, or re-dispatch with "
                 f"router-dispatch.sh --task-id {task['id']} --force-redispatch")
@@ -6525,7 +6988,34 @@ def flag_wedged_workers(cfg: dict[str, Any], last_activity: Any = None) -> dict[
         log(f"{task['id']}: {line[:160]} (origin told: {result.get('delivered')})")
         wedged.append({"task_id": task["id"], "thread_id": task["thread_id"], "reason": line,
                        "origin_told": bool(result.get("delivered"))})
-    return {"wedged": wedged}
+    return {"wedged": wedged, "lifted": [item for item in lifted if item]}
+
+
+def lift_wedge(task: dict[str, Any], why: str) -> dict[str, Any] | None:
+    """Drop the sweep's wedged marks from a row whose worker shows life again, and
+    tell the origin once, since it heard the wedged line. Fenced to the attempt
+    and the very mark the sweep read, so a newer flag or attempt is left alone."""
+    mark = task.get("wedged_at")
+
+    def clear(p, tid=task["id"], attempt_id=task.get("attempt_id")):
+        row = ledger.find_task(p, tid)
+        if row is None or row.get("status") != "active" or row.get("attempt_id") != attempt_id \
+                or row.get("wedged_at") != mark:
+            return None
+        reason = (row.get("wedged") or {}).get("reason")
+        for key in ("wedged_at", "wedged"):
+            row.pop(key, None)
+        if row.get("recovery_action") == reason:
+            row.pop("recovery_action", None)
+        row["updated_at"] = ledger.now_iso()
+        return dict(row)
+
+    if not ledger.locked_mutation(clear):
+        return None
+    line = f"no longer wedged: {why}. The earlier wedged notice for this attempt no longer applies."
+    result = notify(task["id"], line, status="active")
+    log(f"{task['id']}: {line} (origin told: {result.get('delivered')})")
+    return {"task_id": task["id"], "why": why, "origin_told": bool(result.get("delivered"))}
 
 
 def idle_owner_candidates(workspaces: list[dict[str, Any]], payload: dict[str, Any], agents: dict[str, dict[str, Any]],
@@ -6980,7 +7470,19 @@ def stuck_route_age(task: dict[str, Any]) -> timedelta | None:
     return now() - max(stamps) if stamps else None
 
 
-def flag_stuck_routes(cfg: dict[str, Any]) -> dict[str, Any]:
+def released_held_ids(release_stdout: str) -> list[str]:
+    """Task ids a `dispatch.py release` pass held, from its last JSON line; [] when unreadable."""
+    for line in reversed((release_stdout or "").strip().splitlines()):
+        try:
+            data = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(data, dict):
+            return [str(h.get("task_id")) for h in data.get("held") or [] if isinstance(h, dict) and h.get("task_id")]
+    return []
+
+
+def flag_stuck_routes(cfg: dict[str, Any], held: Iterable[str] | None = None) -> dict[str, Any]:
     """Sweep step: a row still `routing` or `queued`
     after `dispatch.stuck_routing_minutes` with no live Amp thread and no Amp
     session in its worker tab is marked blocked with a `stuck:` reason, and its
@@ -6993,7 +7495,8 @@ def flag_stuck_routes(cfg: dict[str, Any]) -> dict[str, Any]:
 
     Left alone: a row younger than the threshold; a launcher's fresh claim
     (launching_at under 5 min); a queued row held by a prerequisite or by a
-    positive worker cap (release owns those); a tab that runs an Amp session
+    positive worker cap, by the usage limit or a quiet window (release owns those),
+    or named in `held`, the ids this sweep's release pass just held; a tab that runs an Amp session
     the ledger has not bound yet (a binding problem, not a stuck launch). Skipped
     entirely when cmux lists no agents at all (store outage, same guard as
     fail_abandoned_rows)."""
@@ -7014,6 +7517,7 @@ def flag_stuck_routes(cfg: dict[str, Any]) -> dict[str, Any]:
     cap = worker_cap(cfg)
     live_count = len(live_workers(payload)) if cap is not None else 0
     memory_held: bool | None = None
+    held_ids = set(held or ())
     for task in payload["tasks"]:
         status = str(task.get("status") or "")
         if status not in {"routing", "queued"} or task.get("stuck_at"):
@@ -7028,6 +7532,10 @@ def flag_stuck_routes(cfg: dict[str, Any]) -> dict[str, Any]:
         if age is None or age < threshold:
             continue
         if status == "queued":
+            if task["id"] in held_ids:
+                continue   # this sweep's release pass held it on purpose (capacity, memory, limit, ...)
+            if queue_pause_hold(task) is not None:
+                continue   # the usage limit or a quiet window; release_queued starts it once that lifts
             if task.get("launch_hold_since"):
                 continue   # release retries it each sweep; report_launch_holds tells the origin
             if unmet_dependency(task, payload) is not None:
@@ -7722,7 +8230,8 @@ def command_sweep(args: argparse.Namespace) -> int:
     reports_superseded = settle_superseded_reports()
     prerequisites_followed = follow_replaced_prerequisites()   # before release: a row put back is queued for this very pass
     release = run([sys.executable, str(SCRIPTS / "dispatch.py"), "release"], timeout=600).stdout.strip()
-    stuck = flag_stuck_routes(cfg)        # after release: a queued row it could launch is launching, not stuck
+    # after release: a queued row it could launch is launching, and one it held is waiting, not stuck
+    stuck = flag_stuck_routes(cfg, held=released_held_ids(release))
     holds_told = report_launch_holds(cfg)
     settled = settle_unknown_reports()
     conflict_windows = expire_conflict_windows(cfg)   # before reap: a lapsed window's row is terminal for this very pass
@@ -7731,7 +8240,11 @@ def command_sweep(args: argparse.Namespace) -> int:
     receipts = reconcile_receipts(ledger.load_payload())
     permission_prompts = relay_permission_prompts()   # before nudge_idle: a relayed prompt needs no generic line
     nudged = nudge_idle(cfg)
-    wedged = flag_wedged_workers(cfg)   # after nudge_idle: an idle worker is nudged, a busy-looking silent one is flagged
+    try:   # after nudge_idle: an idle worker is nudged, a busy-looking silent one is flagged
+        wedged = flag_wedged_workers(cfg)
+    except Exception as error:  # noqa: BLE001  (a transcript read must never stop the sweep)
+        log(f"wedge check failed: {error}")
+        wedged = {"wedged": [], "error": str(error)}
     strays = flag_stray_writes()
     idle_owners = close_idle_owners(cfg)
     steers = deliver_queued_steers(cfg=cfg)   # backstop for the ack/heartbeat spawn; reports overdue queued steers
@@ -7795,9 +8308,32 @@ SENSITIVE_PREFIXES = ("local", "people", "notes/sensitive", "notes/chrome-tabs",
 # The one negated pattern in .gitignore under `system/state/**`. The to-do list,
 # its archive and its backups live only on this machine (.gitignore).
 SENSITIVE_TRACKED_ALLOWED = re.compile(r"^system/state/README\.md$")
-# Folders whose ignored files must never be committed: a tracked file under one of them that .gitignore
-# ignores was forced in, and is refused. Empty by default; list confidential folders here.
-CONFIDENTIAL_IGNORED_PREFIXES: tuple[str, ...] = ()
+# Private sessions: session folders whose content must stay on this machine.
+# .gitignore ignores them (minus any practice runs it re-includes), so a tracked file there that
+# .gitignore ignores was forced in, and is refused. The folders come from the tracked config
+# system/config/private-sessions.json ("protected_paths"), read next to this code so a worktree
+# tests its own copy; SWITCHBOARD_PRIVATE_SESSIONS_CONFIG overrides it. A missing file or an empty list
+# means no private sessions, and every git call below is skipped: an empty pathspec would mean
+# every path in the repo.
+PRIVATE_SESSIONS_CONFIG = Path(os.environ.get("SWITCHBOARD_PRIVATE_SESSIONS_CONFIG")
+                               or SCRIPTS.parents[1] / "system" / "config" / "private-sessions.json")
+
+
+def private_session_prefixes(path: Path = PRIVATE_SESSIONS_CONFIG) -> tuple[str, ...]:
+    """The protected session folders from the config: repo-relative, no leading slash, no "..". Empty on any error."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8")).get("protected_paths") or []
+    except (OSError, ValueError, AttributeError):
+        return ()
+    found = []
+    for item in raw if isinstance(raw, list) else []:
+        rel = str(item or "").strip().replace("\\", "/").strip("/")
+        if rel and rel != "." and ".." not in rel.split("/") and not re.match(r"^[A-Za-z]:", rel):
+            found.append(rel)
+    return tuple(dict.fromkeys(found))
+
+
+CONFIDENTIAL_IGNORED_PREFIXES = private_session_prefixes()
 
 
 def tracked_confidential_paths() -> list[str]:
@@ -8355,7 +8891,7 @@ def memory_snapshot(vm_stat_text: str | None = None, swapusage_text: str | None 
     speculative pages only; compressor_gb is "Pages occupied by compressor",
     the memory macOS has already squeezed before it swaps. Inactive pages are
     not counted anywhere: they made the line report plenty of free RAM while swap
-    was high. sysctl is called by absolute path because the command-center launchd
+    was high (swap pressure review rt-000000000217). sysctl is called by absolute path because the command-center launchd
     PATH has no /usr/sbin, which left every swap field null from the loop. A
     field that cannot be read is None rather than 0 so a broken probe never
     reads as "no memory left".
@@ -8518,17 +9054,24 @@ def capacity_status(snap: dict[str, Any], cfg: dict[str, Any] | None = None) -> 
     return "blocked" if capacity_launches_held(snap, cfg) else "done"
 
 
+ZOMBIE_NORMAL_MAX = 1000
+
+
 def capacity_text(snap: dict[str, Any], cfg: dict[str, Any] | None = None) -> str:
     cap = snap.get("worker_cap")
     if snap.get("commit_pct") is not None:   # Windows: commit and zombies stand in for compressor and swap
         z = snap.get("zombie_processes")
+        # About 100 is the floor on this laptop: services and System hold handles to exited processes.
+        # Read as "climbing" from 91 to 100, so the line says so.
+        normal = z is not None and z < ZOMBIE_NORMAL_MAX
         return (f"capacity: {snap['workers']} worker(s) live{'' if cap is None else f' (cap {cap})'}, "
                 f"commit {_gb(snap.get('commit_used_gb'))} of {_gb(snap.get('commit_limit_gb'))} "
                 f"({snap['commit_pct']:.0f}%"
                 + ("" if snap.get("commit_ceiling_pct") is None else
                    f"; can grow to {_gb(snap.get('commit_ceiling_gb'))}, {snap['commit_ceiling_pct']:.0f}% of that")
                 + f"), {_gb(snap.get('free_ram_gb'))} RAM free, "
-                f"{'?' if z is None else f'{int(z):,}'} zombie processes; {'; '.join(snap['reasons'])}. "
+                f"{'?' if z is None else f'{int(z):,}'} zombie processes{' (normal)' if normal else ''}; "
+                f"{'; '.join(snap['reasons'])}. "
                 f"{capacity_hold_sentence(snap, cfg)}")
     # Compressor beside swap reads as pressure; "RAM free" (free + inactive)
     # can show plenty of headroom while swap is high.

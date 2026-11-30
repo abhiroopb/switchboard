@@ -21,6 +21,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { exec } from 'node:child_process'
+import { heartbeat, type HeartbeatKind } from './heartbeat-gate'
+import { phonePushAudit } from './phone-push-gate'
 
 type EventKind = 'pre-tool-use' | 'post-tool-use' | 'user-prompt-submit' | 'stop' | 'session-start'
 
@@ -33,6 +35,8 @@ const SWITCHBOARD_REPO = process.env.SWITCHBOARD_REPO ?? process.env.SWITCHBOARD
 const AMP_PLUGINS_DIR = process.env.SWITCHBOARD_AMP_PLUGINS_DIR ?? `${SWITCHBOARD_REPO}/system/amp-plugins`
 const CONFIG_PATH = process.env.SWITCHBOARD_PLUGIN_CONFIG ?? `${HOME}/.claude/switchboard-plugin-config.json`
 const BRIDGE = 'switchboard-bridge'
+const HEARTBEAT_SCRIPT = resolve(import.meta.dir, 'cmux-heartbeat.py')
+const WORKER_CLOSED_SCRIPT = resolve(import.meta.dir, 'worker-closed.py')
 
 /** Which Amp plugins run for each Amp event. Amp usage telemetry plugins stay out. amp-mem is replaced by claude-mem. goal-loop is native /goal in Claude. */
 const PLUGINS_BY_AMP_EVENT: Record<string, string[]> = {
@@ -358,6 +362,33 @@ export function recordPermissionAsk(sessionId: string, toolName: string, toolInp
   }
 }
 
+/**
+ * PreToolUse tools the bridge sees only for the heartbeat and the finished-worker guard (hooks.json lists them
+ * in the bridge matcher); no plugin loads for them. The second row are tools that act or send without Bash
+ * (PowerShell, a published page, a message to another session, a scheduled or remote run), so a finished
+ * worker cannot use them either.
+ */
+export const HEARTBEAT_ONLY_PRE_TOOLS = new Set(['Monitor', 'TaskOutput', 'BashOutput', 'Task', 'Agent', 'WebFetch', 'WebSearch',
+  'PowerShell', 'Artifact', 'ArtifactData', 'ArtifactComments', 'SendMessage', 'SendToProject', 'Workflow', 'CronCreate',
+  'RemoteTrigger', 'PushNotification'])
+
+type WorkerClosedFn = (kind: string, input: Record<string, unknown>, config: Record<string, unknown>, repo: string, script: string) => Record<string, unknown> | null
+
+/** The gate, loaded on demand: a plugin copy refreshed file by file (sync-claude-plugin.py copies amp-bridge.ts
+ * before worker-closed-gate.ts) must not stop every hook while the second file is missing. */
+async function loadWorkerClosed(): Promise<WorkerClosedFn> {
+  try {
+    return (await import('./worker-closed-gate')).workerClosed as WorkerClosedFn
+  } catch (e) {
+    process.stderr.write(`[${BRIDGE}] worker-closed gate unavailable: ${(e as Error).message}\n`)
+    return () => null
+  }
+}
+
+export function heartbeatOnly(kind: string, toolName: string): boolean {
+  return kind === 'pre-tool-use' && HEARTBEAT_ONLY_PRE_TOOLS.has(toolName)
+}
+
 function emit(obj: Record<string, unknown>) {
   process.stdout.write(JSON.stringify(obj) + '\n')
 }
@@ -373,11 +404,32 @@ async function main() {
   process.env.SWITCHBOARD_CLAUDE_BRIDGE = '1'
   let input: ClaudeHookInput = {}
   try { input = JSON.parse((await readStdin()) || '{}') } catch { input = {} }
+  const config = readConfig()
+
+  // The cmux / wmux heartbeat runs here, beside the plugins, instead of as its own hook on
+  // every tool call: it starts cmux-heartbeat.py only when a send is due,
+  // at most once per 90 s per session. Every exit below waits for it, bounded at 4.5 s.
+  const beat = heartbeat(kind as HeartbeatKind, input as Record<string, unknown>, config, HEARTBEAT_SCRIPT)
+  const exitAfterBeat = async () => { await beat; process.exit(0) }
+
+  // Finished-worker guard (hooks/worker-closed-gate.ts): a worker tab whose own row is terminal
+  // runs only read-only tools and its own report retry. It starts worker-closed.py only for such a
+  // row, and it runs before the fast paths, so a subagent or a Monitor in a closed tab stops too.
+  // On user-prompt-submit it records a prompt the owner typed, which lifts the block. It has its own kill
+  // switch ({"worker-closed.disabled": true}); switchboard-bridge.disabled turns off the plugins, not this guard.
+  if (process.env.SWITCHBOARD_WORKER_TASK_ID && (kind === 'pre-tool-use' || kind === 'user-prompt-submit')) {
+    const workerClosed = await loadWorkerClosed()
+    const closed = workerClosed(kind, input as Record<string, unknown>, config, SWITCHBOARD_REPO, WORKER_CLOSED_SCRIPT)
+    if (closed) { emit(closed); return exitAfterBeat() }
+  }
+  // Waiting and long-running tools reach the PreToolUse bridge only for the heartbeat, so a worker
+  // parked in Monitor or a subagent keeps its cmux ⚡. No guardrail ever ran
+  // on them before, so no plugin loads.
+  if (heartbeatOnly(kind, String(input.tool_name ?? ''))) return exitAfterBeat()
 
   const sessionId = String(input.session_id ?? 'claude-session')
   const cwd = String(input.cwd ?? process.cwd())
-  const config = readConfig()
-  if (config[`${BRIDGE}.disabled`] === true) process.exit(0)
+  if (config[`${BRIDGE}.disabled`] === true) return exitAfterBeat()
 
   const amp = new BridgeAmp(config, sessionId, cwd)
   const loaded = await loadPlugins(amp, PLUGINS_BY_AMP_EVENT[ampEvent] ?? [])
@@ -388,9 +440,10 @@ async function main() {
   const thread = { id: sessionId, title: amp.activeThread.current.title }
   const handlers = amp.handlers.filter(h => h.event === ampEvent)
 
-  const finish = (output?: Record<string, unknown>) => {
+  const finish = async (output?: Record<string, unknown>) => {
     for (const d of amp.disposers) { try { d() } catch { /* ignore */ } }
     if (output) emit(output)
+    await beat
     // Plugins may leave intervals or detached children behind; a hook must exit.
     process.exit(0)
   }
@@ -484,7 +537,12 @@ async function main() {
     for (const h of handlers) {
       try { await h.fn(event, ctx) } catch (e) { if (!(e instanceof ConfirmRequested)) process.stderr.write(`[${BRIDGE}] handler error: ${(e as Error).stack ?? e}\n`) }
     }
-    return finish(amp.notices.length ? { systemMessage: amp.notices.join('\n') } : undefined)
+    // CoS phone push: settle a pending cue; an ignored cue gets one Stop block that repeats it.
+    const push = phonePushAudit(SWITCHBOARD_REPO, input as Record<string, unknown>, config)
+    const out: Record<string, unknown> = {}
+    if (amp.notices.length) out.systemMessage = amp.notices.join('\n')
+    if (push.block) { out.decision = 'block'; out.reason = push.block }
+    return finish(Object.keys(out).length ? out : undefined)
   }
 
   // session-start

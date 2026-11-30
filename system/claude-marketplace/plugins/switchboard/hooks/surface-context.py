@@ -43,8 +43,14 @@ pane for its tab (cached per session), and session-start writes CMUX_WORKSPACE_I
 CLAUDE_ENV_FILE for every non-worker wmux session, so its Bash calls (cos-phase0.sh,
 ask-cos.sh) find their tab.
 
+Phone push (the owner's ruling q1 (b)): on a CoS user-prompt-submit, a callback line
+goes through system/scripts/cos_phone_push.py, which may add one cue telling CoS to call
+PushNotification (owner asks and finished reports, laptop idle 5 minutes, never 10 PM to 7 AM PT,
+one push per 10 minutes). The bridge Stop step (hooks/phone-push-gate.ts) checks the cue was acted on.
+
 Kill switch: ~/.claude/switchboard-plugin-config.json {"surface-context.disabled": true};
-{"cos-autobind.disabled": true} turns off the first-prompt binding alone.
+{"cos-autobind.disabled": true} turns off the first-prompt binding alone;
+{"phone-push.disabled": true} turns off the phone push cue alone.
 Never writes stdout except the hook JSON; never fails the hook (exit 0 always).
 """
 
@@ -76,6 +82,7 @@ SURFACES = {
 # Claude caps hook-injected context near 10,000 characters and swaps anything
 # longer for a file pointer; stay well under it (test_surface_context.py).
 CARD_LIMIT = 9500
+CONTEXT_LIMIT = 9900   # the whole UserPromptSubmit context, card and phone push cue together
 CLOSED_STATUSES = {"done", "closed", "complete", "completed", "cancelled", "resolved", "archived"}
 
 
@@ -364,6 +371,8 @@ def main() -> int:
         export_env(role)
         if session_id:
             mark_delivered(session_id, role, why, str(event.get("source") or "startup"))
+        if role == "cos":
+            phone_push_session_start(session_id)
         emit("SessionStart", render_card(role))
     elif kind == "user-prompt-submit":
         # No session id: no marker to share with other id-less sessions, so the full card.
@@ -373,8 +382,81 @@ def main() -> int:
             if session_id:
                 mark_delivered(session_id, role, why, "user-prompt-submit")
             text = render_card(role)
-        emit("UserPromptSubmit", f"{bound_context}\n\n{text}" if bound_context else text)
+        push = phone_push_cue(str(event.get("prompt") or ""), session_id) if role == "cos" else ""
+        outbox = cos_outbox_text() if role == "cos" else ""
+        parts = [part for part in (outbox, push, bound_context, text) if part]
+        if push and len("\n\n".join(parts)) > CONTEXT_LIMIT:
+            # The full card fills the hook context; the Stop check repeats a cue that never reached CoS.
+            parts = parts[1:]
+        emit("UserPromptSubmit", "\n\n".join(parts))
     return 0
+
+
+def cos_outbox_text() -> str:
+    """CoS only: callbacks that could not be typed into CoS (system/scripts/cos_outbox.py), shown
+    on whatever prompt reaches CoS next. One directory check when nothing is parked."""
+    folder = Path(os.environ.get("SWITCHBOARD_COS_OUTBOX_DIR") or REPO_ROOT / ".state" / "cos-outbox")
+    if not folder.is_dir() or not any(folder.glob("*.json")):
+        return ""
+    outbox = scripts_module("cos_outbox")
+    try:
+        return outbox.context_text(REPO_ROOT) if outbox is not None else ""
+    except Exception as error:  # never breaks the prompt
+        print(f"surface-context: cos outbox: {error}", file=sys.stderr)
+        return ""
+
+
+def phone_push_session_start(session_id: str) -> None:
+    """CoS only: a CoS that came up without the presence-check override (wmux's restore types a
+    bare `claude --resume`) starts restart-cos.sh, which restarts it onto the same session once
+    it is idle (cos_phone_push.session_start, rt-000000000207). Same kill switches as the cue."""
+    try:
+        if json.loads(CONFIG_PATH.read_text(encoding="utf-8")).get("phone-push.disabled"):
+            return
+    except (OSError, ValueError, AttributeError):
+        pass
+    push = scripts_module("cos_phone_push")
+    if push is None or not hasattr(push, "session_start"):
+        return
+    try:
+        push.session_start(session_id, REPO_ROOT)
+    except Exception as error:  # never breaks the session start
+        print(f"surface-context: phone push session start: {error}", file=sys.stderr)
+
+
+def owed_lines_file() -> Path:
+    override = os.environ.get("SWITCHBOARD_PHONE_PUSH_STATE_DIR")
+    return (Path(override) if override else REPO_ROOT / ".state" / "phone-push") / "owed-lines.json"
+
+
+def phone_push_cue(prompt: str, session_id: str) -> str:
+    """CoS only: the cue to push this callback to the owner's phone, or "" (system/scripts/cos_phone_push.py).
+    A callback that needs the owner, or a finished report, while the laptop is idle. Kill switch
+    {"phone-push.disabled": true}; the script's own is SWITCHBOARD_PHONE_PUSH=off."""
+    try:
+        if json.loads(CONFIG_PATH.read_text(encoding="utf-8")).get("phone-push.disabled"):
+            return ""
+    except (OSError, ValueError, AttributeError):
+        pass
+    if not prompt.lstrip().startswith("["):
+        # The owner typing: never a push. A miss line a Stop block could not show still
+        # reaches the owner here (one file check, the module loads only when one is owed).
+        if not owed_lines_file().exists():
+            return ""
+        push = scripts_module("cos_phone_push")
+        try:
+            return push.owed_text(REPO_ROOT) if push is not None and hasattr(push, "owed_text") else ""
+        except Exception as error:
+            print(f"surface-context: phone push owed line: {error}", file=sys.stderr)
+            return ""
+    push = scripts_module("cos_phone_push")
+    if push is None:
+        return ""
+    try:
+        return push.cue(prompt, session_id, REPO_ROOT)
+    except Exception as error:  # a push decision never breaks the prompt
+        print(f"surface-context: phone push: {error}", file=sys.stderr)
+        return ""
 
 
 if __name__ == "__main__":

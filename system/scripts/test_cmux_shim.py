@@ -77,7 +77,7 @@ elif verb == "read-screen":
         typed = composer.get("typed", "")
         parked = composer.get("parked", "")     # a real draft whose cursor sits at its start
         shown = typed + parked or draft or composer.get("suggestion", "") or hint
-        lines = composer.get("scrollback", []) + [rule, "❯ " + shown, rule, "  ? for shortcuts"]
+        lines = composer.get("scrollback", []) + [rule, composer.get("mark", "❯") + " " + shown, rule, "  ? for shortcuts"]
         reply = {"text": "\n".join(lines), "lines": 1}
         if composer.get("cursor", True):
             # wmux reports the cell cursor: after typed text, right after "❯ " otherwise.

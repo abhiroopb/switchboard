@@ -103,6 +103,129 @@ class FilterTests(unittest.TestCase):
         self.assertEqual(out["img.png"], b"\x89PNG\0Zorblax")
 
 
+NAMES = (
+    "# invented names\n"
+    "name (?<![A-Z])ZORBO_KIT_ZORBO(?![A-Z_]) => WIDGET_CLI\n"
+    "name (?<![A-Z])ZORBO_KIT(?![a-z]) => WIDGET\n"
+    "name_in tests/case.py (?<![a-z])Zorbo-Kit(?![a-z]) => WIDGET\n"
+    "name (?<![A-Za-z])(?:Zorbo Kit|zorbo-kit|zorbo_kit)(?![a-z]) => widget\n"
+    "skip third/\n"
+)
+
+
+class NamesTests(unittest.TestCase):
+    def test_rules_parse_and_bad_lines_fail(self) -> None:
+        names = bt.parse_names(NAMES, "n")
+        self.assertEqual(len(names.rules), 4)
+        self.assertEqual(names.rules[2][0], "tests/case.py")
+        self.assertEqual(names.skip, ["third/"])
+        for bad in ("rename a => b\n", "name (unclosed => x\n", "name_in onlyglob\n", "name no arrow\n"):
+            with self.assertRaises(bt.NamesError, msg=bad):
+                bt.parse_names(bad, "n")
+
+    def test_paths_and_text_are_renamed_once(self) -> None:
+        names = bt.parse_names(NAMES, "n")
+        tree = {
+            "zorbo-kit/run.sh": b'export ZORBO_KIT_HOME="$HOME/.zorbo-kit"\nexec "${ZORBO_KIT_ZORBO:-zorbo-kit}" go\n',
+            "docs/a.md": b"Zorbo Kit runs here. zorbo_kitchen stays.\n",
+            "tests/case.py": b"PATH = 'C:/Zorbo-Kit'\n",
+            "other/case.py": b"PATH = 'C:/Zorbo-Kit'\n",
+            "third/lib.md": b"zorbo-kit upstream text\n",
+            "img/zorbo-kit.png": b"\x89PNG\0zorbo-kit",
+        }
+        out = bt.apply_names(tree, names)
+        self.assertEqual(out["widget/run.sh"], b'export WIDGET_HOME="$HOME/.widget"\nexec "${WIDGET_CLI:-widget}" go\n')
+        self.assertEqual(out["docs/a.md"], b"widget runs here. zorbo_kitchen stays.\n")
+        self.assertEqual(out["tests/case.py"], b"PATH = 'C:/WIDGET'\n", "a scoped rule wins in its own file")
+        self.assertEqual(out["other/case.py"], b"PATH = 'C:/Zorbo-Kit'\n", "and nowhere else")
+        self.assertEqual(out["third/lib.md"], b"zorbo-kit upstream text\n", "skipped text keeps its words")
+        self.assertEqual(out["img/widget.png"], b"\x89PNG\0zorbo-kit", "binary content is never rewritten")
+        self.assertEqual(bt.apply_names(out, names), out, "a second pass changes nothing")
+        self.assertEqual(names.globs(["zorbo-kit/", "keep/"]), ["zorbo-kit/", "keep/", "widget/"])
+
+    def test_two_paths_on_one_name_stop(self) -> None:
+        names = bt.parse_names(NAMES, "n")
+        with self.assertRaises(bt.NamesError):
+            bt.apply_names({"zorbo-kit.md": b"a", "zorbo_kit.md": b"b"}, names)
+        with self.assertRaises(bt.NamesError, msg="a case-only clash collides on Windows and macOS"):
+            bt.apply_names({"ZORBO_KIT/a": b"a", "zorbo_kit/a": b"b"}, bt.parse_names(NAMES + "name ZORBO_KIT => WIDGET\n", "n"))
+
+    def test_wildcard_globs_that_name_the_old_name_are_refused_where_they_decide_ours(self) -> None:
+        names = bt.parse_names(NAMES, "n")
+        self.assertEqual(names.globs(["tools/zorbo-kit*"]), ["tools/zorbo-kit*", "tools/widget*"])
+        with self.assertRaises(bt.NamesError):
+            names.globs(["tools/zorbo-kit*"], strict=True)
+        self.assertEqual(names.globs(["tools/zorbo-kit.sh"], strict=True), ["tools/zorbo-kit.sh", "tools/widget.sh"])
+
+    def test_forbid_lines_report_leftovers_without_the_text(self) -> None:
+        names = bt.parse_names(NAMES + "forbid (?i)zorbo.?kit\n", "n")
+        out = bt.apply_names({"a.md": b"ZorboKit stays\n", "b.md": b"zorbo-kit goes\n", "third/c.md": b"zorbo-kit\n"}, names)
+        self.assertEqual(names.leftovers(out), [{"file": "a.md", "kind": "old name left", "count": 1}])
+
+    def test_deny_terms_that_name_the_old_name_still_catch_the_renamed_text(self) -> None:
+        names = bt.parse_names(NAMES, "n")
+        terms = bt.renamed_terms([("A", __import__("re").compile(r"(?i)zorbo-kit curl")), ("B", __import__("re").compile("quux"))], names)
+        self.assertEqual([(c, rx.pattern) for c, rx in terms],
+                         [("A", "(?i)zorbo-kit curl"), ("B", "quux"), ("A", "(?i)widget curl")])
+
+    def test_the_identifier_gate_finds_a_listed_value_on_its_line_and_skips_clean_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pid = bt._load_module("switchboard_private_identifiers", bt.SCRIPTS / "private_identifiers.py")
+            pid.add_values(root, "account", ["4400 1234 5678"])  # invented
+            tree = {"clean.md": b"nothing here\nat all\n", "leak.md": b"line one\nacct 4400-1234-5678 here\n",
+                    "split.md": b"acct 4400 1234\n5678\n"}
+            status, hits = bt.identifier_hits(tree, root)
+            self.assertEqual(status, "checked")
+            self.assertEqual([h["file"] for h in hits], ["leak.md"], "a value split across lines is not a line hit")
+
+    def test_deny_allow_excuses_only_a_renamed_term_inside_its_span(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "deny.txt").write_text("kit A (?i)zorbo-kit agent\n", encoding="utf-8")
+            names = bt.parse_names(NAMES + "deny_allow (?i)widget AGENTS\\.md\n", "n")
+            tree = {"a.md": b"See the widget AGENTS.md file.\n", "b.md": b"run widget agent-tools now\n",
+                    "c.md": b"zorbo-kit agent-tools\n"}
+            hits = bt.deny_hits(tree, [root / "deny.txt"], [], set(), root, names=names)
+            self.assertEqual(sorted(h["file"] for h in hits), ["b.md", "c.md"])
+
+    def test_a_gate_with_a_missing_names_file_fails_closed_and_checks_leftovers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            deny = root / "deny.txt"
+            deny.write_text("kit A (?i)quuxcorp\n", encoding="utf-8")
+            cfg = {"tiers": {"t": {"gates": ["deny"], "deny_lists": [str(deny)], "names": str(root / "absent.rules")}}}
+            result = bt.run_gates({"a.md": b"fine\n"}, "t", cfg, bt.Rules(), root)
+            self.assertFalse(result["passed"])
+            self.assertEqual(result["gates"]["config"]["status"], "error")
+            (root / "n.rules").write_text(NAMES + "forbid (?i)zorbo.?kit\n", encoding="utf-8")
+            cfg["tiers"]["t"]["names"] = str(root / "n.rules")
+            result = bt.run_gates({"a.md": b"a hand edit says ZorboKit\n"}, "t", cfg, bt.Rules(), root)
+            self.assertFalse(result["passed"], "a leftover old name stops a plain gate run too")
+            self.assertEqual(result["gates"]["names"]["status"], "hit")
+
+    def test_the_shipped_rules_rename_every_form_once(self) -> None:
+        path = HERE / "public-names.rules"
+        if not path.is_file():
+            self.skipTest("the names file stays with the working checkout")
+        names = bt.parse_names(path.read_text(encoding="utf-8"), str(path))
+        old = "".join(chr(c) for c in (112, 109))  # the first half of the working name, kept out of this file's text
+        cases = {
+            f"{old.upper()}_OS_ROOT": "SWITCHBOARD_ROOT", f"{old.upper()}_OS_{old.upper()}OS": "SWITCHBOARD_CLI",
+            f"{old.upper()}_OS_{old.upper()}OS_BIN": "SWITCHBOARD_CLI_BIN", f"{old.upper()}OS_SHIM_TRACE": "SWITCHBOARD_SHIM_TRACE",
+            f"{old}-os-guardrails.ts": "switchboard-guardrails.ts", f"test_{old}_os_trash.py": "test_switchboard_trash.py",
+            f"~/.{old}-os-kit/x": "~/.switchboard-kit/x", f"{old}os mail show": "switchboard mail show",
+            f"{old.upper()} OS keeps it": "switchboard keeps it", f"{old.title()}Os{old[0].upper()}": "Switchboard" + old[0].upper(),
+            f"/\\b{old}os\\s+drive/": "/\\bswitchboard\\s+drive/", f"x\\n{old.upper()}_OS_GATE=on": "x\\nSWITCHBOARD_GATE=on",
+            "routines/" + "mega" + "desk/": "routines/switchboard/", "Mega" + "desk": "switchboard",
+            "first/topmost": "first/topmost",
+        }
+        for src, want in cases.items():
+            self.assertEqual(names.text("a.md", src), want, src)
+            self.assertEqual(names.text("a.md", want), want, f"idempotent: {want}")
+            self.assertEqual(names.leftovers({"a.md": want.encode()}), [], want)
+
+
 class MergeTests(unittest.TestCase):
     def test_merge_cases(self) -> None:
         base = {"same.txt": b"1\n", "edited-upstream.txt": b"a\nb\nc\nd\ne\n", "both.txt": b"a\nb\nc\nd\ne\n",
@@ -372,6 +495,71 @@ class BuildTests(unittest.TestCase):
     def test_the_commit_message_is_gated(self) -> None:
         self.assertEqual(self.build("--commit", "--message", "made for QuuxCorp"), 1)
         self.assertFalse((self.out / ".git").exists())
+
+    def use_names(self) -> None:
+        (self.tmp / "names.rules").write_text(NAMES, encoding="utf-8")
+        cfg = json.loads(self.cfg.read_text(encoding="utf-8"))
+        cfg["tiers"]["public"]["names"] = str(self.tmp / "names.rules")
+        self.cfg.write_text(json.dumps(cfg), encoding="utf-8")
+
+    def test_a_build_gives_the_public_name_and_keeps_hand_edits(self) -> None:
+        write(self.src, {"zorbo-kit/core.py": "HOME = 'ZORBO_KIT_HOME'\n\n\n\nb = 2\n"})
+        git(self.src, "add", "-A")
+        git(self.src, "commit", "-qm", "named")
+        self.use_names()
+        self.assertEqual(self.build("--commit"), 0)
+        self.assertFalse((self.out / "zorbo-kit").exists())
+        core = self.out / "widget" / "core.py"
+        self.assertEqual(core.read_text(encoding="utf-8"), "HOME = 'WIDGET_HOME'\n\n\n\nb = 2\n")
+        manifest = json.loads((self.out / bt.MANIFEST).read_text(encoding="utf-8"))
+        self.assertIn("widget/core.py", manifest["files"])
+        core.write_text("HOME = 'WIDGET_HOME'  # hand\n\n\n\nb = 2\n", encoding="utf-8")
+        git(self.out, "commit", "-qam", "hand edit")
+        (self.src / "zorbo-kit" / "core.py").write_text("HOME = 'ZORBO_KIT_HOME'\n\n\n\nb = 3\n", encoding="utf-8")
+        git(self.src, "commit", "-qam", "two")
+        self.assertEqual(self.build("--commit"), 0)
+        self.assertEqual(core.read_text(encoding="utf-8"), "HOME = 'WIDGET_HOME'  # hand\n\n\n\nb = 3\n")
+
+    def test_names_renames_the_published_tree_without_the_source(self) -> None:
+        write(self.src, {"zorbo-kit/core.py": "HOME = 'ZORBO_KIT_HOME'\n"})
+        git(self.src, "add", "-A")
+        git(self.src, "commit", "-qm", "named")
+        self.assertEqual(self.build("--commit"), 0)
+        (self.out / "hand.md").write_text("Zorbo Kit, edited by hand\n", encoding="utf-8")
+        git(self.out, "add", "hand.md")
+        git(self.out, "commit", "-qm", "hand file")
+        stamp = (self.out / "KIT_VERSION").read_bytes()
+        self.use_names()
+        names = ["--config", str(self.cfg), "names", "--tier", "public", "--out", str(self.out),
+                 "--owner-root", str(self.src)]
+        self.assertEqual(bt.main([*names, "--write-to", str(self.out / "x")]), 2, "never inside the clone")
+        self.assertEqual(bt.main([*names, "--write-to", str(self.src)]), 2, "never the checkout")
+        full = self.tmp / "full"
+        write(full, {"keep.txt": "mine\n"})
+        self.assertEqual(bt.main([*names, "--write-to", str(full)]), 2, "never a folder that holds anything")
+        self.assertEqual((full / "keep.txt").read_text(encoding="utf-8"), "mine\n")
+        self.assertEqual(bt.main([*names, "--no-gate"]), 2, "a skipped gate never reaches the clone")
+        scratch = self.tmp / "scratch"
+        self.assertEqual(bt.main([*names, "--write-to", str(scratch), "--no-gate"]), 0)
+        self.assertTrue((scratch / "widget" / "core.py").is_file())
+        (self.out / "hand.md").write_text("dirty\n", encoding="utf-8")
+        self.assertEqual(bt.main(names), 2, "a dirty clone is never renamed")
+        git(self.out, "checkout", "--", "hand.md")
+        override = self.tmp / "override"
+        write(override, {"README.md": "# Public readme for Zorbo Kit\n"})
+        self.assertEqual(bt.main([*names, "--override", str(override), "--commit"]), 0)
+        self.assertEqual((self.out / "widget" / "core.py").read_text(encoding="utf-8"), "HOME = 'WIDGET_HOME'\n")
+        self.assertEqual((self.out / "hand.md").read_text(encoding="utf-8"), "widget, edited by hand\n")
+        self.assertEqual((self.out / "README.md").read_text(encoding="utf-8"), "# Public readme for widget\n")
+        self.assertEqual((self.out / "KIT_VERSION").read_bytes(), stamp, "no source change, so no new stamp")
+        import hashlib
+        manifest = json.loads((self.out / bt.MANIFEST).read_text(encoding="utf-8"))
+        self.assertEqual(sorted(manifest["files"]), sorted(p for p in git(self.out, "ls-files").splitlines() if p != bt.MANIFEST))
+        for rel, meta in manifest["files"].items():
+            self.assertEqual(hashlib.sha256((self.out / rel).read_bytes()).hexdigest(), meta["sha256"], rel)
+        self.assertEqual(manifest["files"]["README.md"]["source"], "overlay")
+        self.assertEqual(git(self.out, "log", "-1", "--format=%an"), "Neutral")
+        self.assertEqual(git(self.out, "status", "--porcelain"), "")
 
     def test_guard_rails_on_paths(self) -> None:
         self.assertEqual(self.build("--keep-failed", str(self.out / "inside")), 2)

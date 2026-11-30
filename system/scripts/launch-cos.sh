@@ -177,6 +177,15 @@ if (( if_missing )); then
     (( at_logon )) && restore_wait="${COS_RESTORE_WAIT_SECONDS:-90}"
     if wait_for "$restore_wait" cos_kept; then
         say "kept: CoS is already live in $KEPT_REF (a resumed CoS keeps the Remote Control it had)"
+        # wmux's restore typed a bare `claude --resume <id>`: Remote Control comes back, the
+        # presence-check override does not.
+        # restart-cos.sh --if-bare restarts that CoS onto its same session with the launch env
+        # once it is idle, and leaves a switchboard launch alone. The phone-push hook covers a wmux
+        # restart without a sign-in. Skipped by SWITCHBOARD_COS_RESTART=off.
+        if (( at_logon )) && [[ "${LAUNCH_COS_NO_HEAL:-0}" != 1 ]]; then
+            bash "$CODE_ROOT/system/scripts/restart-cos.sh" --if-bare --when-idle "${COS_HEAL_WAIT_SECONDS:-1800}" \
+                --reason "sign-in task" || say "restart-cos.sh exited $? (see .state/phone-push/restart-cos.jsonl)"
+        fi
         exit 0
     fi
     if ! tabs_ready; then

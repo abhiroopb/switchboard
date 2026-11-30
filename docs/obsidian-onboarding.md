@@ -1,6 +1,8 @@
 ---
 title: Obsidian onboarding for switchboard
+date: 2026-09-06
 status: active
+workstream: switchboard-maintenance
 ---
 
 # Obsidian onboarding for switchboard
@@ -22,7 +24,7 @@ What Obsidian is for: reading and commenting on the notes switchboard writes. Th
 
 The vault ships with `.obsidian/app.json`, `appearance.json`, `core-plugins.json`, `daily-notes.json`, `templates.json`, and `bookmarks.json`. Window layout (`workspace.json`) is per machine and ignored by git.
 
-On Windows, `system/windows/register-obsidian-notes.ps1` (run by `install-all.sh`) makes a `.md` opened from Explorer or a `file://` link open in the vault that holds it. Obsidian's installer maps `.md` to `Obsidian.exe "%1"`, which opens nothing for a note already inside a vault (Obsidian 1.15.0). Use Ctrl where this page says ⌘. The wmux terminal only makes `http(s)` links clickable, so under wmux the "Open in Obsidian" link is `http://127.0.0.1:7472/n/<id>`, answered by `system/scripts/mux/note-links.py`: click it (Ctrl+click when the pane's program has the mouse) and the note opens in the Obsidian app, which comes to the front unless you press a key or click elsewhere first, while the wmux browser panel shows a small "Opened in Obsidian" page. An `obsidian://` link there is plain text. The same note also opens from Amp (through `AMP_EDITOR`), from Explorer, or with `python3 -c "import os; os.startfile(r'<path to note>')"`.
+On Windows, `system/windows/register-obsidian-notes.ps1` (run by `install-all.sh`) makes a `.md` opened from Explorer or a `file://` link open in the vault that holds it. Obsidian's installer maps `.md` to `Obsidian.exe "%1"`, which opens nothing for a note already inside a vault (Obsidian 1.15.0). Use Ctrl where this page says ⌘. The wmux terminal only makes `http(s)` links clickable, so under wmux the "Open in Obsidian" link is `http://obsidian.localhost:7472/n/<id>` (browsers resolve every `*.localhost` name to this machine), answered by `system/scripts/mux/note-links.py`: click it (Ctrl+click when the pane's program has the mouse) and the note opens in the Obsidian app, which comes to the front unless you press a key or click elsewhere first. wmux sends the click to a browser in the workspace, so the bridge keeps a hidden "link catcher" tab behind the CoS terminal: the click loads there and nothing opens in wmux (`SWITCHBOARD_NOTE_LINK_CATCHER=off` turns it off). An `obsidian://` link there is plain text. The same note also opens from Amp (through `AMP_EDITOR`), from Explorer, or with `python3 -c "import os; os.startfile(r'<path to note>')"`.
 
 ## Navigate and search
 

@@ -18,6 +18,7 @@ import time
 import unittest
 
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from pathlib import Path
 
 # Never open a browser from a test (report-to-cos.sh opens linked compare pages).
@@ -139,7 +140,8 @@ class Harness(unittest.TestCase):
 
 
 class SandboxedTestLedger(Harness):
-    """A test fixture must never reach the real CoS. A run whose
+    """A test fixture reached the real CoS (a line read
+    "[Switchboard Maintenance · rt-bbbb00000001] done: finished: raced"). A run whose
     ledger is not main's sandboxes itself even when the caller forgot to, so
     every mux call it makes carries SWITCHBOARD_TEST_SANDBOX=1 and fails closed
     unless it hits an explicit stub. Wrong impls: trust the caller to set the
@@ -772,6 +774,12 @@ class StaleDigestAlarm(Harness):
         self.digest_state.write_text(json.dumps({
             "version": 1, "last_posted_at": "2026-10-02T22:00:00Z",   # Friday 15:00 PT
             "last_status": "deferred", "deferred_reason": "busy", "deferred_streak": 40}))
+        # Only loop time counts: these tests check at sparse times, so they
+        # treat any gap up to 4 days as a running loop and seed a check at the post.
+        self.env["DIGEST_STALE_MAX_TICK_GAP_MINUTES"] = str(4 * 24 * 60)
+        self.ticks = self.tmp / "loop-ticks.log"           # never the live tick file
+        self.env["DIGEST_STALE_TICKS_FILE"] = str(self.ticks)
+        self.alarm.write_text(json.dumps({"checked_at": "2026-10-02T22:00:00Z"}))
 
     def check(self, now: str, pending: str = '["auto-push-1","auto-push-2"]') -> dict:
         # A python script, not printf: MSYS printf mangles the JSON's embedded quotes on
@@ -816,6 +824,63 @@ class StaleDigestAlarm(Harness):
         self.assertTrue(out["sent"])
         self.assertEqual(len(self.calls_made()), 2)
         self.assertIn("digest-stale-20261006", self.calls_made()[1])
+
+    def test_days_the_laptop_slept_are_not_counted(self) -> None:
+        # the digest posted Fri Nov 13 17:30 PT, the
+        # laptop slept Sun 18:19 PT to Fri Nov 20 11:24 PT, and the alarm called it 4.4,
+        # then 5.0, working days stale although no tick ran Mon to Thu. Wrong impl: wall
+        # working time since the post alarms on the first tick after the wake.
+        self.env["DIGEST_STALE_MAX_TICK_GAP_MINUTES"] = "45"
+        self.digest_state.write_text(json.dumps({"version": 1, "last_posted_at": "2026-11-14T01:30:44Z",
+                                                 "last_status": "deferred", "deferred_reason": "draft"}))
+        self.alarm.write_text(json.dumps({"checked_at": "2026-11-14T01:40:00Z"}))   # the 17:40 PT tick
+        out = self.check("2026-11-20T11:30:00-08:00")   # first tick after the wake
+        self.assertFalse(out["stale"], out)
+        self.assertEqual(out["working_minutes_since_post"], 0)
+        self.assertGreaterEqual(out["skipped_working_minutes"], 4 * 600)
+        for minute in range(40, 60 * 7 + 1, 10):       # awake ticks to 18:00 PT
+            stamp = datetime(2026, 11, 20, 11, 30, tzinfo=ZoneInfo("America/Los_Angeles")) + timedelta(minutes=minute - 30)
+            out = self.check(stamp.isoformat())
+        self.assertFalse(out["stale"], out)
+        self.assertEqual(out["working_minutes_since_post"], 6 * 60 + 30)   # 11:30 to 18:00 PT
+        self.assertEqual(self.calls_made(), [])
+        # The awake total survives the weekend and the next working day trips it.
+        out = self.check("2026-11-23T08:00:00-08:00")    # Monday, after a weekend gap
+        self.assertFalse(out["stale"], out)
+        for minute in range(10, 4 * 60 + 10, 10):
+            stamp = datetime(2026, 11, 23, 8, 0, tzinfo=ZoneInfo("America/Los_Angeles")) + timedelta(minutes=minute)
+            out = self.check(stamp.isoformat())
+        self.assertTrue(out["stale"], out)             # 6.5 h Fri + 4 h Mon > 10 h
+        calls = self.calls_made()
+        self.assertEqual(len(calls), 1, calls)
+        self.assertIn("working hours while the laptop was asleep or the loop was stopped", calls[0])
+        self.assertIn("the CoS message box holds text that was never sent", calls[0])
+
+    def test_ticks_that_fail_before_the_check_still_count(self) -> None:
+        # Review must-fix: a render failure returns before this check, so
+        # checks alone would read a broken loop as a sleeping laptop and hide the outage.
+        self.env["DIGEST_STALE_MAX_TICK_GAP_MINUTES"] = "45"
+        self.digest_state.write_text(json.dumps({"version": 1, "last_posted_at": "2026-11-16T16:00:00Z"}))
+        self.alarm.write_text(json.dumps({"checked_at": "2026-11-16T16:00:00Z"}))   # Mon 08:00 PT
+        start = datetime(2026, 11, 16, 16, 0, tzinfo=timezone.utc)
+        self.ticks.write_text("".join((start + timedelta(minutes=m)).strftime("%Y%m%dT%H%M%SZ") + "\n"
+                                      for m in range(10, 11 * 60, 10)) + "20261001T000000Z\n", encoding="utf-8")
+        out = self.check("2026-11-16T18:30:00-08:00")    # the first check that ran all day
+        self.assertEqual(out["skipped_working_minutes"], 0, out)
+        self.assertEqual(out["working_minutes_since_post"], 600)
+        self.assertTrue(out["stale"] is False)           # exactly one working day is not more than one
+        self.assertNotIn("20261001T000000Z", self.ticks.read_text(encoding="utf-8"))   # trimmed
+        self.ticks.write_text("")
+        out = self.check("2026-11-17T08:30:00-08:00")    # no tick overnight, then the morning
+        self.assertGreater(out["skipped_working_minutes"], 0)
+        self.assertEqual(out["working_minutes_since_post"], 600)
+
+    def test_a_new_post_restarts_the_awake_count(self) -> None:
+        self.check("2026-10-05T16:00:00-07:00")
+        self.digest_state.write_text(json.dumps({"version": 1, "last_posted_at": "2026-10-05T23:05:00Z"}))
+        out = self.check("2026-10-05T16:10:00-07:00")
+        self.assertEqual(out["working_minutes_since_post"], 5)
+        self.assertEqual(out["skipped_working_minutes"], 0)
 
     def test_nothing_pending_or_recent_post_means_no_alarm(self) -> None:
         # Wrong impl: alarms on staleness alone, or counts raw undelivered rows
@@ -1251,6 +1316,59 @@ class ClosedCos(Harness):
         note = self.row("rt-00000000005f")["report_alert_note"]
         self.assertIn("waiting on CoS", note)
         self.assertNotIn("box", note)
+
+
+class OutboxParking(Harness):
+    """rt-000000000209: while CoS refused typed lines, finished reports never
+    counted as delivered, so reap kept three maintenance tabs open until CoS marked them by
+    hand. A refused CoS report now waits in the CoS outbox; once the CoS prompt hook shows it
+    the row is delivered and reap proceeds. Wrong impls: park nothing; let the hook show a
+    report that a later pass also types; park into the live outbox from a test run."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.box = self.tmp / "box"
+        self.env.update({"SWITCHBOARD_COS_OUTBOX_DIR": str(self.box), "SWITCHBOARD_PHONE_PUSH_STATE_DIR": str(self.tmp / "pp"),
+                         "SWITCHBOARD_PHONE_PUSH_NO_TIMER": "1"})
+
+    def hook_text(self) -> str:
+        code = "import sys; sys.path.insert(0, sys.argv[1]); import cos_outbox; print(cos_outbox.context_text())"
+        out = subprocess.run([sys.executable, "-c", code, str(SCRIPTS)], env=self.env, capture_output=True, text=True,
+                             check=True)
+        return out.stdout
+
+    def test_refused_report_is_parked_and_the_hook_showing_it_delivers_it(self) -> None:
+        self.seed("rt-obox00000001")
+        self.busy()
+        first = self.report("--task-id", "rt-obox00000001", "--origin", "cos", "--status", "done", "--delivery", "direct",
+                            summary="finished: parked")
+        self.assertEqual(first["delivery_outcome"], "deferred")
+        self.assertTrue((self.box / "report-rt-obox00000001.json").exists())
+        self.assertIs(self.row("rt-obox00000001")["report_delivered"], False)
+        self.assertIn("finished: parked", self.hook_text())
+        self.assertTrue(self.row("rt-obox00000001")["report_delivered"], "shown by the hook: reap may close the tab")
+        self.idle()
+        self.report("--task-id", "rt-obox00000001", "--origin", "cos", "--status", "done", "--delivery", "direct",
+                    summary="finished: parked")
+        self.assertEqual(self.sent(), [], "a report the hook showed is never typed as well")
+
+    def test_a_later_pass_types_it_and_the_parked_copy_goes(self) -> None:
+        self.seed("rt-obox00000002")
+        self.busy()
+        self.report("--task-id", "rt-obox00000002", "--origin", "cos", "--status", "done", "--delivery", "direct")
+        self.assertTrue((self.box / "report-rt-obox00000002.json").exists())
+        self.idle()
+        self.report("--task-id", "rt-obox00000002", "--origin", "cos", "--status", "done", "--delivery", "direct")
+        self.assertEqual(len(self.sent()), 1)
+        self.assertEqual(list(self.box.glob("report-rt-obox00000002*")), [])
+        self.assertEqual(self.hook_text().strip(), "")
+
+    def test_a_sandboxed_run_without_its_own_outbox_parks_nothing(self) -> None:
+        self.env.pop("SWITCHBOARD_COS_OUTBOX_DIR")
+        self.seed("rt-obox00000003")
+        self.busy()
+        self.report("--task-id", "rt-obox00000003", "--origin", "cos", "--status", "done", "--delivery", "direct")
+        self.assertFalse((REPO_ROOT / ".state" / "cos-outbox" / "report-rt-obox00000003.json").exists())
 
 
 if __name__ == "__main__":

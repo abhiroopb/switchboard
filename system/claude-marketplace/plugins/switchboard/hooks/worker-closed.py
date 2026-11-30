@@ -30,7 +30,8 @@ when the worker's own row is terminal, so a live worker starts no extra program 
 (on Windows every hook costs several program starts).
 
 The report retry allow list: the script must be `<root>/system/scripts/report-to-cos.sh` (or
-`running-task-state.py show`) under a trusted root (SWITCHBOARD_REPO, SWITCHBOARD_ROOT, SWITCHBOARD_WORKTREE), with
+`running-task-state.py show`) under a trusted root (SWITCHBOARD_REPO, SWITCHBOARD_ROOT, SWITCHBOARD_WORKTREE, or the main
+checkout that owns SWITCHBOARD_WORKTREE, read from its `.git` file), with
 exactly one `--task-id` naming this task. A double-quoted Windows path
 (`bash "C:\\…\\system\\scripts\\report-to-cos.sh" …`) is read literally by bash and passes;
 a backslash elsewhere, `$`, backticks, `;`, `||`, redirection, braces, parentheses and globs
@@ -148,10 +149,37 @@ def _norm(path: str) -> str:
     return path.lower()
 
 
+def main_checkout_of(worktree: str) -> str:
+    """The main checkout that owns a git worktree, read from the worktree's `.git` file
+    (`gitdir: <main>/.git/worktrees/<name>`), or "" when it is not one. Workers run main's
+    report-to-cos.sh, and a Mac worker's hooks get no SWITCHBOARD_ROOT (macOS exports it only into a
+    surface session's Bash calls; Windows sets it as a user variable), so this names main for them."""
+    try:
+        text = (Path(worktree) / ".git").read_text(encoding="utf-8").strip()
+    except (OSError, ValueError):
+        return ""
+    if not text.startswith("gitdir:"):
+        return ""
+    gitdir = Path(text[len("gitdir:"):].strip())
+    if not gitdir.is_absolute():
+        gitdir = Path(os.path.normpath(Path(worktree) / gitdir))
+    if gitdir.parent.name != "worktrees" or gitdir.parent.parent.name != ".git":
+        return ""
+    main = gitdir.parent.parent.parent
+    return str(main) if (main / ".git").is_dir() else ""
+
+
 def trusted_roots() -> set[str]:
-    """The checkouts whose system/scripts a finished worker may run: the repo the hook was started for and the
-    worker's own worktree, never a folder a message names."""
-    return {_norm(v) for v in (os.environ.get(k) for k in ("SWITCHBOARD_REPO", "SWITCHBOARD_ROOT", "SWITCHBOARD_WORKTREE")) if v}
+    """The checkouts whose system/scripts a finished worker may run: the repo the hook was started for, the
+    worker's own worktree and the main checkout that owns it, never a folder a message names."""
+    roots = {_norm(v) for v in (os.environ.get(k) for k in ("SWITCHBOARD_REPO", "SWITCHBOARD_ROOT", "SWITCHBOARD_WORKTREE")) if v}
+    worktree = os.environ.get("SWITCHBOARD_WORKTREE") or ""
+    main = main_checkout_of(worktree) if worktree else ""
+    if main:
+        roots.add(_norm(main))
+        # git records main's real path; a worker may call it through a symlinked folder, or the reverse.
+        roots.add(_norm(os.path.realpath(main)))
+    return roots
 
 
 def allowed_bash(command: str, task_id: str = "", cwd: str = "") -> bool:

@@ -27,7 +27,11 @@ Behavior:
     otherwise the name is the workstream-<8hex> placeholder. A name is 1-3
     words and reads as the title of the workstream (for example "Acme Bake
     Sale"). An explicit
-    --name is validated against the same rule. --source-title passes a title
+    --name is validated against the same word rule, but is refused as a URL
+    only for what a web address has: a scheme, www, a dotted domain, or
+    ? = & / #. No name holds
+    a word on the blocked-word list (BLOCKED_WORD_FILES): an explicit name
+    is refused, a derived name drops the word. --source-title passes a title
     the caller already resolved (dispatch.py), so nothing is fetched twice.
   - Picks a unique, topic-relevant emoji via pick-workstream-emoji.py.
   - Creates workstreams/<slug>/ with inbox/, sources/, CONTEXT.md, config.yaml.
@@ -252,6 +256,37 @@ URL_FRAGMENTS = {
     "design", "file", "notion", "so", "airtable", "tbl", "rec", "viw",
     "tab", "gid", "usp", "sharing", "t", "p", "s",
 }
+# Real topic words that a URL can also leave behind; "sharing" named photo-sharing.
+TOPIC_SAFE_FRAGMENTS = {"design", "file", "tab", "sharing"}
+# A name derived from free text drops product names (URL_FRAGMENTS): there "a Slack DM" or
+# "a Google Doc" names the carrier, not the topic. An explicit name keeps them.
+#
+# An explicit name (--name, a "Workstream: <slug>" line) is refused as a URL only for what a
+# web address has. The owner, after slack-archives-cleanup and docs-view-redesign
+# were refused on slug-form heuristics: "I dont think they should fail, a web address has .com
+# or www". So a raw explicit name fails only on a scheme (http:// or https://), "www" as a
+# word, a dotted domain (a dot followed by a letter, as in .com, .ai, .so, .app), or a URL
+# query or path character (? = & / #). Slug-form words never fail it: slack-archives-cleanup,
+# docs-view-redesign, docs-google, github-pull, linear-app, and notion-so are names. That
+# also refuses CI/CD pipeline and Claude.ai rollout, which passed before this ruling.
+EXPLICIT_URL_SHAPES = (
+    ("a URL scheme", re.compile(r"https?://", re.IGNORECASE)),
+    ("the word www", re.compile(r"(?<![a-z0-9])www(?![a-z0-9])", re.IGNORECASE)),
+    ("a dotted domain", re.compile(r"[a-z0-9-]\.[a-z]", re.IGNORECASE)),
+    ("a URL query or path character", re.compile(r"[?=&/#]")),
+)
+
+# Words no workstream name may hold, matched as whole words in the slug (the owner,
+# employer names stay out of workstream names). The tracked list ships with
+# the kit and holds only generic entries; words specific to one owner go in the gitignored
+# local list. Both are read, one word per line, "#" starts a comment. An explicit name that
+# holds one is refused with the word named; a name derived from free text drops the word.
+BLOCKED_WORD_FILES = (
+    REPO_ROOT / "system" / "config" / "workstream-blocked-words.txt",
+    REPO_ROOT / "local" / "workstream-blocked-words.txt",
+)
+# Tests point this at their own list (paths separated by os.pathsep); "" reads no list.
+BLOCKED_WORDS_ENV = "SWITCHBOARD_WORKSTREAM_BLOCKED_WORDS_FILES"
 URL_RE = link_titles.URL_RE
 # Words a source title can end with that describe the artifact, not the topic.
 TITLE_TAIL = {"guide", "doc", "document", "draft", "notes", "template", "v2",
@@ -316,14 +351,15 @@ def _display_word(original: str, lower: str) -> str:
 
 def topic_words(text: str) -> list[tuple[str, str]]:
     """Return (original, lower) word pairs that can carry the subject of the
-    ask: stopwords, verbs, and digits are dropped (URLs were stripped before);
-    derive_name decides whether generic artifact nouns stay."""
+    ask: stopwords, verbs, digits, and blocked words are dropped (URLs were
+    stripped before); derive_name decides whether generic artifact nouns stay."""
     originals = [re.sub(r"['\u2019]s$", "", o) for o in re.findall(r"[A-Za-z0-9][A-Za-z0-9'\u2019&]*", text)]
     pairs = [(re.sub(r"['\u2019]", "", o), re.sub(r"['\u2019]", "", o).lower()) for o in originals]
     kept: list[tuple[str, str]] = []
     seen: set[str] = set()
+    blocked = blocked_words()
     for o, w in pairs:
-        if not w or w in STOPWORDS or w in VERBS or w.isdigit() or w in seen:
+        if not w or w in STOPWORDS or w in VERBS or w.isdigit() or holds_blocked_word(w, blocked) or w in seen:
             continue
         seen.add(w)
         kept.append((o, w))
@@ -416,17 +452,74 @@ def slug_from_name(name: str, max_len: int = MAX_SLUG_LEN) -> str:
     return _truncate_slug(slug, max_len).strip("-")
 
 
-def validate_slug(slug: str) -> tuple[bool, str]:
-    """Is this slug a 1-3 word topic title? Returns (ok, reason)."""
+def blocked_words() -> set[str]:
+    """The words no workstream name may hold (see BLOCKED_WORD_FILES), lowercase.
+    A missing list is empty; read on each call so an edit takes effect at once."""
+    env = os.environ.get(BLOCKED_WORDS_ENV)
+    paths = [Path(p) for p in env.split(os.pathsep) if p] if env is not None else list(BLOCKED_WORD_FILES)
+    words: set[str] = set()
+    for path in paths:
+        try:
+            # utf-8-sig: a byte-order mark (PowerShell's utf8) must not hide the first word.
+            lines = path.read_text(encoding="utf-8-sig").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            word = line.split("#", 1)[0].strip().lower()
+            if word:
+                words.add(word)
+    return words
+
+
+def blocked_hits(parts: list[str]) -> list[str]:
+    """The slug words that are on the blocked-word list, in order."""
+    blocked = blocked_words()
+    return [part for part in parts if part in blocked] if blocked else []
+
+
+def holds_blocked_word(word: str, blocked: set[str]) -> bool:
+    """Is any slug part of one ask word ("Acmecorp&Co" is acmecorp and co) blocked?"""
+    return bool(blocked) and any(part in blocked for part in re.split(r"[^a-z0-9]+", word.lower()))
+
+
+def url_fragment_hits(parts: list[str]) -> list[str]:
+    """The slug words that show a derived name was built from a URL or hostname:
+    every URL_FRAGMENTS word counts (except TOPIC_SAFE_FRAGMENTS), so "a Slack DM"
+    never names the work. An explicit name skips this (raw_url_shape)."""
+    hits: list[str] = []
+    for part in parts:
+        if re.fullmatch(r"p\d{6,}", part):
+            hits.append(part)
+        elif part in URL_FRAGMENTS and part not in TOPIC_SAFE_FRAGMENTS:
+            hits.append(part)
+    return hits
+
+
+def raw_url_shape(text: str) -> str:
+    """What makes a raw explicit name a web address ("a URL scheme", "the word www",
+    "a dotted domain", "a URL query or path character"), or "" for a name."""
+    for what, pattern in EXPLICIT_URL_SHAPES:
+        if pattern.search(text or ""):
+            return what
+    return ""
+
+
+def validate_slug(slug: str, explicit: bool = False) -> tuple[bool, str]:
+    """Is this slug a 1-3 word topic title? Returns (ok, reason). `explicit`
+    is a name the owner or CoS gave (--name), checked for URL shapes on its raw
+    text by kebab_name instead of for URL words here."""
     if not slug or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", slug):
         return False, "slug must be lowercase kebab-case"
     parts = slug.split("-")
     if PLACEHOLDER_SLUG_RE.fullmatch(slug):
         return True, "ok"
+    # The blocked word is named first, so shortening a long name never meets a second refusal.
+    blocked = blocked_hits(parts)
+    if blocked:
+        return False, f"contains a blocked word ({', '.join(blocked)}); workstream names never hold it"
     if len(parts) > MAX_NAME_WORDS:
         return False, f"{len(parts)} words; a workstream name is 1-{MAX_NAME_WORDS} words"
-    # Real topic words that a URL can also leave behind ("sharing" in file-sharing).
-    hits = [p for p in parts if p in URL_FRAGMENTS and p not in {"design", "file", "tab", "sharing"} or re.fullmatch(r"p\d{6,}", p)]
+    hits = [] if explicit else url_fragment_hits(parts)
     if hits:
         return False, f"contains URL fragments ({', '.join(hits)})"
     if parts[0] in VERBS or parts[0] in {"can", "please", "help"}:
@@ -445,7 +538,8 @@ def clean_source_title(title: str) -> str:
     words = [w for w in re.findall(r"[A-Za-z0-9][A-Za-z0-9'&]*", text) if not w.isdigit()]
     while len(words) > 1 and words[-1].lower() in TITLE_TAIL:
         words.pop()
-    pairs = [(w, w.lower()) for w in words if w.lower() not in STOPWORDS]
+    blocked = blocked_words()
+    pairs = [(w, w.lower()) for w in words if w.lower() not in STOPWORDS and not holds_blocked_word(w, blocked)]
     if not pairs:
         return ""
     return name_from_words(pairs)
@@ -454,7 +548,8 @@ def clean_source_title(title: str) -> str:
 def capitalized_run(text: str) -> str:
     """The longest capitalized run in free text, as a 1-3 word name."""
     run = link_titles.capitalized_run(text)
-    pairs = [(w, w.lower()) for w in run.split() if w.lower() not in STOPWORDS]
+    blocked = blocked_words()
+    pairs = [(w, w.lower()) for w in run.split() if w.lower() not in STOPWORDS and not holds_blocked_word(w, blocked)]
     return name_from_words(pairs)
 
 
@@ -546,9 +641,14 @@ def kebab_name(text: str, max_len: int = MAX_SLUG_LEN) -> str:
     """Normalize an explicit --name to kebab-case and check it against the
     naming rule. Raises NameError_ with the reason when it fails, so the
     caller (dispatch.py's "Workstream: <slug>" directive) falls through
-    instead of scaffolding a prompt-derived or URL-derived folder."""
+    instead of scaffolding a prompt-derived or URL-derived folder. Only the
+    raw text's URL shapes refuse it as a URL (EXPLICIT_URL_SHAPES); its slug
+    words are never read as URL fragments."""
+    shape = raw_url_shape(text)
+    if shape:
+        raise NameError_(f"--name {text!r}: is a URL ({shape}), not a topic name")
     slug = slug_from_name(text) if text else ""
-    ok, reason = validate_slug(slug)
+    ok, reason = validate_slug(slug, explicit=True)
     if not ok:
         raise NameError_(f"--name {text!r}: {reason}")
     return slug
@@ -687,6 +787,17 @@ def emit(result: dict, human: str, json_only: bool) -> None:
         print(json.dumps(result))
 
 
+def name_refused(reason: str, as_json: bool) -> int:
+    """A name that breaks the naming rule: one error line on stderr, no usage
+    block, exit 2. Under --json the last stdout line is {"error": reason}, so
+    dispatch.py logs the reason. argparse's usage block used to come first
+    and the 200-character log kept only it."""
+    sys.stderr.write(f"new-workstream.py: error: {reason}\n")
+    if as_json:
+        print(json.dumps({"error": reason, "created": False}))
+    return 2
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("ask", help="The free-text ask that motivates the workstream")
@@ -716,12 +827,12 @@ def main() -> int:
         try:
             slug = kebab_name(args.name)
         except NameError_ as exc:
-            ap.error(str(exc))
+            return name_refused(str(exc), args.json)
         name, quality = title_from_slug(slug), "name"
     else:
         name, slug, quality = derive_name(ask, fetch=fetch, titles=[t for t in args.source_title if t.strip()] or None)
     if slug in RESERVED_SLUGS or slug.startswith("_"):
-        ap.error(f"reserved workstream slug: {slug}")
+        return name_refused(f"reserved workstream slug: {slug}", args.json)
     hits = tracked_findings(f"{name}\n{slug}")
     if hits:
         # The name and slug land in tracked paths; never let them carry the value.
@@ -729,6 +840,17 @@ def main() -> int:
         name, slug, quality = placeholder_name(ask)
 
     folder = WORKSTREAMS_DIR / slug
+    archived = WORKSTREAMS_DIR / "_archive" / slug
+    if not (folder / "CONTEXT.md").is_file() and (archived / "CONTEXT.md").is_file():
+        # An archived workstream is never scaffolded a second time beside its archive
+        # (example-list, 07ac875). dispatch.py restores it on "archived": true
+        # (workstream_archive.py restore); nothing is written here.
+        result = {"slug": slug, "name": read_existing_name(archived) or name, "name_quality": quality,
+                  "emoji": read_existing_emoji(archived), "path": str(archived), "created": False,
+                  "exists": False, "archived": True, **({"dry_run": True} if args.dry_run else {})}
+        emit(result, f"workstream '{slug}' is archived at workstreams/_archive/{slug}; restore it with "
+                     f"python3 system/scripts/workstream_archive.py restore {slug}", args.json)
+        return 0
     if args.dry_run:
         # dispatch.py's ack reports the workstream it will use or create
         # without touching workstreams/; the detached launcher scaffolds it.

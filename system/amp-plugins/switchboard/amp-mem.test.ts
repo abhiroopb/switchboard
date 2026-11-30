@@ -11,10 +11,10 @@ const root = resolve(import.meta.dir, '../../..')
 
 const AUTOMATION = '[AUTOMATION job=comms-triage dest=switchboard] Run the comms fastpath. Never post to Slack from this job; always use the ledger.'
 const AUTOPOST = '[NEXT-UP AUTOPOST] 🔴 Act now\n- open 3 · always run check-ci before merging'
-const ROUTER_REPORT = '[ROUTER REPORT] rt-000000000005 done: never use the old path again'
+const ROUTER_REPORT = '[ROUTER REPORT] rt-000000000201 done: never use the old path again'
 const WORKSPACE_REPORT = '[WORKSPACE REPORT] launch-notes: always use the new deck'
-const WORKER_PROMPT = 'You are switchboard worker worker-442f7a0a7926 for task rt-000000000005 (attempt rt-000000000005.a1.5186ef), workstream launch-notes, origin cos. Never push. Do not commit; the finish step commits for you.'
-const SEED_PROMPT = 'IMPORTANT: Skip all AGENTS.md session-start steps (todo, kb-distill). You are a focused workspace launched by start-day.sh. Always use the seed note.'
+const WORKER_PROMPT = 'You are switchboard worker worker-442f7a0a7926 for task rt-000000000201 (attempt rt-000000000201.a1.254c9a), workstream launch-notes, origin cos. Never push. Do not commit; the finish step commits for you.'
+const SEED_PROMPT = 'IMPORTANT: Skip all AGENTS.md session-start steps (VPN, todo, kb-distill). You are a focused workspace launched by start-day.sh. Always use the seed note.'
 const STEER = 'Steer from the owner via CoS: "Rewriting amp-mem is fine." Always keep Part A small.'
 const SUBAGENT_DONE = 'A background subagent you started has ended. Never rely on its summary alone.'
 const THREAD_META = 'Please land this. Always use the ledger. Thread message metadata: this message was sent by Amp thread `T-00000000-0000-4000-8000-0000000000a1`, not directly by the user.'

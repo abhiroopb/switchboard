@@ -9,11 +9,14 @@ ship without naming anyone. Runbook: system/kit/README.md.
     python3 system/kit/build_tier.py build --tier public --out <clone> [--source <repo>] [--commit]
     python3 system/kit/build_tier.py gate --tier public --tree <dir>
     python3 system/kit/build_tier.py push --tier public --out <clone>
+    python3 system/kit/build_tier.py names --tier public --out <clone> [--write-to <dir>] [--commit]
 
 How a build works (each step is pure until the last one writes into --out):
   1. Filter the source at the last built revision (base) and at the new one (theirs): tracked files,
      minus the tier's exclude globs, private workstream data and the owner-local excludes, plus
      owner-local folders mapped in (`include_local`), with the owner-local rewrites applied.
+     Then the tier's public name (`names:` in tiers.yaml) renames paths and text in base, theirs and ours
+     alike, so the merge below compares like with like and a hand edit survives a name change.
   2. Merge base -> theirs into the tier's last published tree (ours) per file, three ways. A hand edit
      made for the tier survives every later build. A conflict stops the build and names the file.
   3. Copy the tier overlay over the result (the tier's own README, license, docs).
@@ -176,6 +179,152 @@ def load_tier_rules(cfg: dict, tier: str, root: Path, repo: Path | None = None) 
     return rules
 
 
+# ---------------------------------------------------------------- public name
+
+class NamesError(ValueError):
+    pass
+
+
+@dataclass
+class Names:
+    """A tier's public name (tiers.yaml `names: <file>`). One rule per line, `#` comments, applied in order:
+
+      name <regex> => <text>                every path and every text file
+      name_in <glob> <regex> => <text>      text of files whose path (before renaming) matches <glob>
+      skip <glob>                           text never renamed here (the path still is)
+      forbid <regex>                        after renaming, any match in a path or in text outside `skip`
+                                            stops the build: a form of the old name no rule covered
+      deny_allow <regex>                    a deny term's renamed copy may match inside this span (public
+                                            prose its old form never reached); the term itself still applies
+
+    The rules run after the filter on base, theirs and ours alike, so they must be idempotent: their output
+    never matches them again. Two paths that would land on one name stop the build."""
+    rules: list[tuple[str | None, re.Pattern, str]] = field(default_factory=list)
+    skip: list[str] = field(default_factory=list)
+    forbid: list[re.Pattern] = field(default_factory=list)
+    deny_allow: list[re.Pattern] = field(default_factory=list)
+    source: str = ""
+
+    def path(self, rel: str) -> str:
+        for glob, rx, repl in self.rules:
+            if glob is None:
+                rel = rx.sub(repl, rel)
+        return rel
+
+    def text(self, rel: str, text: str) -> str:
+        for glob, rx, repl in self.rules:
+            if glob is None or matches(rel, [glob, self.path(glob)]):
+                text = rx.sub(repl, text)
+        return text
+
+    def pattern(self, rx: re.Pattern) -> re.Pattern:
+        """A deny regex written for source text, as it reads after renaming (the same pattern when unchanged)."""
+        new = self.text("", rx.pattern)
+        return rx if new == rx.pattern else re.compile(new, rx.flags)
+
+    def globs(self, globs: list[str] | None, strict: bool = False) -> list[str]:
+        """A glob list as written for source paths, plus the same globs under the public name. strict (the
+        excludes and keeps that decide what ours holds): a wildcard glob that names the old name would merge
+        every form of it under the new one, so it is refused."""
+        out = list(globs or [])
+        wide = []
+        for g in out:
+            g2 = self.path(g)
+            if g2 != g:
+                if strict and any(c in g for c in "*?["):
+                    raise NamesError(f"a wildcard glob names a renamed path; write it as exact paths: {g}")
+                wide.append(g2)
+        return out + wide
+
+    def allows(self, line: str, match: re.Match) -> bool:
+        """A renamed deny term's match that sits inside a deny_allow span of the line."""
+        return any(s.start() <= match.start() and match.end() <= s.end() for rx in self.deny_allow
+                   for s in rx.finditer(line))
+
+    def leftovers(self, tree: Tree) -> list[dict]:
+        """Every forbid match left after renaming, by file and count; never the matched text."""
+        hits = []
+        for rel, data in sorted(tree.items()):
+            n = sum(len(rx.findall(rel)) for rx in self.forbid)
+            if is_text(data) and not matches(rel, self.skip):
+                text = data.decode("utf-8")
+                n += sum(len(rx.findall(text)) for rx in self.forbid)
+            if n:
+                hits.append({"file": rel, "kind": "old name left", "count": n})
+        return hits
+
+
+def parse_names(text: str, source: str = "") -> Names:
+    names = Names(source=source)
+    for no, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        kind, _, rest = line.partition(" ")
+        rest = rest.strip()
+        try:
+            if kind in ("name", "name_in"):
+                glob = None
+                if kind == "name_in":
+                    glob, _, rest = rest.partition(" ")
+                parts = re.split(r"\s=>(?:\s|$)", rest.strip(), maxsplit=1)
+                if len(parts) != 2 or not parts[0] or (kind == "name_in" and not glob):
+                    want = "<glob> <regex> => <text>" if kind == "name_in" else "<regex> => <text>"
+                    raise NamesError(f"{source}:{no}: {kind} wants '{want}'")
+                names.rules.append((glob, re.compile(parts[0]), parts[1].strip()))
+            elif kind == "skip":
+                names.skip.append(rest)
+            elif kind == "forbid":
+                names.forbid.append(re.compile(rest))
+            elif kind == "deny_allow":
+                names.deny_allow.append(re.compile(rest))
+            else:
+                raise NamesError(f"{source}:{no}: unknown names rule {kind!r}")
+        except re.error as exc:
+            raise NamesError(f"{source}:{no}: bad regex: {exc}") from exc
+    return names
+
+
+def load_names(tier_cfg: dict, repo: Path | None = None) -> Names | None:
+    """The tier's names file, relative to the engine's own checkout. A configured file that is missing fails."""
+    rel = tier_cfg.get("names")
+    if not rel:
+        return None
+    path = (repo or HERE.parents[1]) / rel
+    if not path.is_file():
+        raise SystemExit(f"names file not found: {path}")
+    return parse_names(path.read_text(encoding="utf-8"), str(path))
+
+
+def names_for_gates(tier_cfg: dict) -> tuple[Names | None, str]:
+    """(names, error) for a gate run. A tier that sets `names:` and has no file fails closed, because its
+    deny terms and leftover checks would silently match nothing in a renamed tree."""
+    try:
+        return load_names(tier_cfg), ""
+    except SystemExit as exc:
+        return None, str(exc)
+    except NamesError as exc:
+        return None, f"names file unreadable: {exc}"
+
+
+def apply_names(tree: Tree, names: Names | None) -> Tree:
+    """Rename every path and the text of every text file. Binary content is never touched."""
+    if names is None:
+        return tree
+    out: Tree = {}
+    came_from: dict[str, str] = {}
+    for rel, data in sorted(tree.items()):
+        dest = names.path(rel)
+        key = dest.casefold()  # a case-only clash collides on Windows and macOS checkouts
+        if key in came_from:
+            raise NamesError(f"two paths would share the name {dest}: {came_from[key]} and {rel}")
+        came_from[key] = rel
+        if is_text(data) and not matches(rel, names.skip) and not matches(dest, names.skip):
+            data = names.text(rel, data.decode("utf-8")).encode("utf-8")
+        out[dest] = data
+    return out
+
+
 # ---------------------------------------------------------------- trees
 
 Tree = dict[str, bytes]
@@ -199,8 +348,10 @@ def is_text(data: bytes) -> bool:
 
 
 def git_tree(repo: Path, rev: str) -> Tree:
-    """Every tracked file at `rev`, read through git archive (no checkout, no hooks)."""
-    raw = subprocess.run(["git", "-C", str(repo), "archive", "--format=tar", rev], capture_output=True, check=True).stdout
+    """Every tracked file at `rev`, read through git archive (no checkout, no hooks). autocrlf is off so a
+    machine-wide setting never turns LF blobs into CRLF; the repo's own eol attributes still apply."""
+    raw = subprocess.run(["git", "-C", str(repo), "-c", "core.autocrlf=false", "archive", "--format=tar", rev],
+                         capture_output=True, check=True).stdout
     tree: Tree = {}
     with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
         for member in tar.getmembers():
@@ -390,8 +541,21 @@ def leak_module(root: Path | None = None):
     return _load_module("switchboard_check_profile_leaks", SCRIPTS / "check-profile-leaks.py")
 
 
+def renamed_terms(terms: list, names: Names | None) -> list:
+    """Deny terms written for source text, plus each term as it reads under the public name, so a term that
+    contains the old name still catches the renamed text."""
+    if names is None:
+        return list(terms)
+    out = list(terms)
+    for category, rx in terms:
+        new = names.pattern(rx)
+        if new is not rx:
+            out.append((category, new))
+    return out
+
+
 def deny_hits(tree: Tree, deny_lists: list[Path], extra: list[tuple[str, re.Pattern]], skip: set[str],
-              root: Path, skip_globs: list[str] | None = None) -> list[dict]:
+              root: Path, skip_globs: list[str] | None = None, names: Names | None = None) -> list[dict]:
     """Every deny-list hit in the tree: content rules and `path` rules. One hit per line."""
     leaks = leak_module(root)
     rules: list[tuple[str, re.Pattern]] = []
@@ -403,6 +567,13 @@ def deny_hits(tree: Tree, deny_lists: list[Path], extra: list[tuple[str, re.Patt
         paths += [p for p in deny.paths if p[0] not in skip]
         allow.append(deny)
     rules += [r for r in extra if r[0] not in skip]
+    original = {id(rx) for _, rx in rules}
+    rules = renamed_terms(rules, names)
+
+    def excused(rx: re.Pattern, line: str, m: re.Match) -> bool:
+        return names is not None and id(rx) not in original and names.allows(line, m)
+    if names is not None:  # a deny path glob only adds protection under its renamed form, wildcards included
+        paths += [(c, names.path(g)) for c, g in paths if names.path(g) != g]
     hits: list[dict] = []
     for rel, data in sorted(tree.items()):
         if skip_globs and matches(rel, skip_globs):
@@ -423,7 +594,8 @@ def deny_hits(tree: Tree, deny_lists: list[Path], extra: list[tuple[str, re.Patt
             continue
         for no, line in enumerate(text.splitlines(), 1):
             for category, rx in rules:
-                if any(not any(d.allowed(rel, line, m.group(0)) for d in allow) for m in rx.finditer(line)):
+                if any(not any(d.allowed(rel, line, m.group(0)) for d in allow) and not excused(rx, line, m)
+                       for m in rx.finditer(line)):
                     hits.append({"file": rel, "line": no, "category": category, "kind": "term"})
                     break
     return hits
@@ -445,6 +617,10 @@ def identifier_hits(tree: Tree, root: Path) -> tuple[str, list[dict]]:
         text = decode_for_scan(data)
         if text is None:
             text = data.decode("latin-1")
+        # The whole text first: every window of tokens inside one line is also a window of the whole text,
+        # so a clean whole text has no hit on any line. Lines are read only in a file that hits (half the time).
+        if not listed.kinds_in(text):
+            continue
         for line in text.splitlines():
             for kind in sorted(listed.kinds_in(line)):
                 hits.append({"file": rel, "kind": kind})
@@ -499,7 +675,15 @@ def run_gates(tree: Tree, tier: str, cfg: dict, rules: Rules, root: Path, meta: 
     gates = [g for g in configured if g in KNOWN_GATES and g not in SKIP_GATES]
     deny_lists = [root / p for p in tier_cfg.get("deny_lists") or []] + rules.deny_lists
     meta_tree = {"(commit metadata)": meta.encode("utf-8")} if meta else {}
-    drop_globs = list(tier_cfg.get("drop_on_hit") or []) + rules.drop_on_hit
+    names, names_error = names_for_gates(tier_cfg)
+    if names_error:
+        result["gates"].setdefault("config", {"status": "error", "hits": []})
+        result["gates"]["config"]["status"] = "error"
+        result["gates"]["config"]["hits"].append({"file": "(tiers.yaml)", "kind": "names file missing or unreadable"})
+        result["passed"] = False
+    wide = names.globs if names else (lambda g: list(g or []))  # globs are written for source paths
+    strict = (lambda g: names.globs(g, True)) if names else wide  # allow-lists never widen a wildcard
+    drop_globs = wide(list(tier_cfg.get("drop_on_hit") or []) + rules.drop_on_hit)
     if "deny" in gates:
         missing = [str(p) for p in deny_lists if not p.is_file()]
         if missing or not deny_lists:
@@ -508,7 +692,7 @@ def run_gates(tree: Tree, tier: str, cfg: dict, rules: Rules, root: Path, meta: 
             result["passed"] = False
         else:
             hits = deny_hits({**tree, **meta_tree}, deny_lists, rules.deny, rules.skip_categories, root,
-                             skip_globs=tier_cfg.get("deny_skip") or [])
+                             skip_globs=strict(tier_cfg.get("deny_skip")), names=names)
             dropped = sorted({h["file"] for h in hits if matches(h["file"], drop_globs)})
             for rel in dropped:
                 tree.pop(rel, None)
@@ -525,22 +709,25 @@ def run_gates(tree: Tree, tier: str, cfg: dict, rules: Rules, root: Path, meta: 
         result["passed"] &= ok
     if "public" in gates:
         scan = _load_module("switchboard_scan_public", HERE / "scan_public.py")
-        hits = scan.scan_tree({**tree, **meta_tree}, allow=tier_cfg.get("public_allow") or {})
+        allow = {kind: strict(globs) for kind, globs in (tier_cfg.get("public_allow") or {}).items()}
+        hits = scan.scan_tree({**tree, **meta_tree}, allow=allow)
         result["gates"]["public"] = {"status": "hit" if hits else "clean", "hits": hits}
         result["passed"] &= not hits
     if "secrets" in gates:
         config = tier_cfg.get("gitleaks_config")
         status, hits = gitleaks_hits(tree, (HERE.parents[1] / config) if config else None)
-        allowed = tier_cfg.get("secrets_allow") or []
+        allowed = strict(tier_cfg.get("secrets_allow"))
         hits = [h for h in hits if not matches(h["file"], allowed)]
         required = tier_cfg.get("secrets_required", False)
         result["gates"]["secrets"] = {"status": status if not hits else "hit", "hits": hits}
         result["passed"] &= not hits and status != "error" and not (required and status == "missing")
-    withhold_paths(result, tree, deny_lists, rules, root)
+    withhold_paths(result, tree, deny_lists, rules, root, names)
+    add_leftovers(result, tree, names)  # every gate run, gate and push included, checks for the old name
     return result
 
 
-def withhold_paths(result: dict, tree: Tree, deny_lists: list[Path], rules: Rules, root: Path) -> None:
+def withhold_paths(result: dict, tree: Tree, deny_lists: list[Path], rules: Rules, root: Path,
+                   names: Names | None = None) -> None:
     """A path that itself matches a deny rule, the identifier list or a detector is reported by number only."""
     flagged: set[str] = set()
     for rel in tree:
@@ -552,6 +739,7 @@ def withhold_paths(result: dict, tree: Tree, deny_lists: list[Path], rules: Rule
         lists = [leaks.load_deny_list(p) for p in deny_lists]
         rx_all = [rx for d in lists for c, rx in d.terms + d.kit if c not in rules.skip_categories]
         rx_all += [rx for c, rx in rules.deny if c not in rules.skip_categories]
+        rx_all = [rx for _, rx in renamed_terms([("", rx) for rx in rx_all], names)]
         flagged |= {rel for rel in tree if any(rx.search(rel) for rx in rx_all)}
     try:
         pid = _load_module("switchboard_private_identifiers", SCRIPTS / "private_identifiers.py")
@@ -574,21 +762,41 @@ def withhold_paths(result: dict, tree: Tree, deny_lists: list[Path], rules: Rule
 MANIFEST = ".switchboard-kit/source-manifest.json"
 
 
-def finalize(tree: Tree, tier_cfg: dict, source_rev: str, overlaid: list[str]) -> None:
+def pop_manifest(tree: Tree, names: Names | None) -> None:
+    tree.pop(MANIFEST, None)
+    if names:
+        tree.pop(names.path(MANIFEST), None)
+
+
+def add_leftovers(gates: dict, tree: Tree, names: Names | None) -> None:
+    """The names gate: a form of the old name that no rule renamed stops the build like any other hit."""
+    if names is None or not names.forbid:
+        return
+    hits = names.leftovers(tree)
+    gates["gates"]["names"] = {"status": "hit" if hits else "clean", "hits": hits}
+    gates["passed"] &= not hits
+
+
+def finalize(tree: Tree, tier_cfg: dict, source_rev: str, overlaid: list[str], names: Names | None = None,
+             stamp_version: bool = True) -> None:
     """Line endings, the version stamp, and the manifest install.py verifies before it renders."""
+    wide = names.globs if names else (lambda g: list(g or []))
     for rel, data in list(tree.items()):
-        if matches(rel, tier_cfg.get("crlf") or []) and is_text(data):
+        if matches(rel, wide(tier_cfg.get("crlf"))) and is_text(data):
             tree[rel] = data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
     stamp = tier_cfg.get("version_file")
-    if stamp:
+    if stamp and stamp_version:
         day = _dt.datetime.now().strftime("%Y-%m-%d")
         tree[stamp] = f"{tier_cfg.get('name') or 'build'} {source_rev[:7]} {day}\n".encode("utf-8")
     if tier_cfg.get("manifest"):
         import hashlib
+        manifest = names.path(MANIFEST) if names else MANIFEST
+        record = names.path(TIER_RECORD) if names else TIER_RECORD
         tree.pop(MANIFEST, None)
+        tree.pop(manifest, None)
         files = {rel: {"sha256": hashlib.sha256(data).hexdigest(), "source": "overlay" if rel in overlaid else "repo"}
-                 for rel, data in sorted(tree.items()) if rel != TIER_RECORD}
-        tree[MANIFEST] = (json.dumps({"count": len(files), "files": files}, indent=1) + "\n").encode("utf-8")
+                 for rel, data in sorted(tree.items()) if rel not in (TIER_RECORD, record)}
+        tree[manifest] = (json.dumps({"count": len(files), "files": files}, indent=1) + "\n").encode("utf-8")
 
 
 # ---------------------------------------------------------------- build
@@ -716,6 +924,7 @@ def build(args: argparse.Namespace) -> int:
     base_rev = args.base_rev or record.get("source_rev")
     local_root = owner_root(source) if tier_cfg.get("include_local") else None
 
+    names = load_names(tier_cfg)  # the public name: base, theirs, ours and overrides all get it after the filter
     theirs_raw = read_source(source, "WORKTREE" if args.rev == "WORKTREE" else new_rev)
     theirs = filter_tree(theirs_raw, tier_cfg, rules, local_root)
     base_cfg, base_rules = tier_cfg, rules
@@ -738,16 +947,35 @@ def build(args: argparse.Namespace) -> int:
     else:
         ours = dir_tree(out)
     ours.pop(TIER_RECORD, None)
-    ours = filter_tree(ours, {k: v for k, v in tier_cfg.items() if k not in ("include_local",)},
-                       Rules(exclude=rules.exclude, rewrites=base_rules.rewrites, scoped_rewrites=base_rules.scoped_rewrites,
-                             keep=rules.keep), None)  # ours came from the base rules: filter it the same way
+    ours_cfg = {k: v for k, v in tier_cfg.items() if k not in ("include_local",)}
+    if names:  # ours may already carry the public name: its excludes and keeps are matched under both names
+        try:
+            ours_cfg.update(exclude=names.globs(tier_cfg.get("exclude"), True), keep=names.globs(tier_cfg.get("keep"), True))
+            ours_ex, ours_keep = names.globs(rules.exclude, True), names.globs(rules.keep, True)
+        except NamesError as exc:
+            print(f"refusing: {exc}", file=sys.stderr)
+            return 2
+    else:
+        ours_ex, ours_keep = rules.exclude, rules.keep
+    ours = filter_tree(ours, ours_cfg,
+                       Rules(exclude=ours_ex, rewrites=base_rules.rewrites, scoped_rewrites=base_rules.scoped_rewrites,
+                             keep=ours_keep), None)  # ours came from the base rules: filter it the same way
+    try:
+        base, theirs, ours = apply_names(base, names), apply_names(theirs, names), apply_names(ours, names)
+    except NamesError as exc:
+        print(f"refusing: {exc}", file=sys.stderr)
+        return 2
+    if names:
+        ours.pop(names.path(TIER_RECORD), None)  # ours came from the base rules: filter it the same way
     seeded = []
-    for glob_ in args.seed or []:  # first build: paths the tier above never shipped but this tier keeps
+    widen = names.globs if names else (lambda g: list(g or []))
+    args.conflicts_tier = widen(args.conflicts_tier)
+    for glob_ in widen(args.seed):  # first build: paths the tier above never shipped but this tier keeps
         for rel, data in base.items():
             if rel not in ours and matches(rel, [glob_]):
                 ours[rel] = data
                 seeded.append(rel)
-    for glob_ in args.prefer_source or []:  # first build: the source's own copy wins over ours
+    for glob_ in widen(args.prefer_source):  # first build: the source's own copy wins over ours
         for rel in [r for r in set(base) | set(ours) if matches(r, [glob_])]:
             if rel in base:
                 ours[rel] = base[rel]
@@ -760,31 +988,41 @@ def build(args: argparse.Namespace) -> int:
     tree, rep = merge_trees(base, ours, theirs, args.conflicts, args.conflicts_tier)
     stage("merge")
     overrides = dir_tree(Path(args.override)) if args.override else {}
-    excluded = [rel for rel in overrides if matches(rel, list(tier_cfg.get("exclude") or []) + rules.exclude)
-                and not matches(rel, list(tier_cfg.get("keep") or []) + rules.keep)]
+    wide = names.globs if names else (lambda g: list(g or []))
+    excluded = [rel for rel in overrides if matches(rel, wide(list(tier_cfg.get("exclude") or []) + rules.exclude))
+                and not matches(rel, wide(list(tier_cfg.get("keep") or []) + rules.keep))]
     if excluded:
         print(f"refusing: {len(excluded)} override file(s) sit on paths this tier excludes", file=sys.stderr)
         return 2
     overrides = filter_tree(overrides, {"rewrite_skip": tier_cfg.get("rewrite_skip", ["system/vendor/"])},
                             Rules(rewrites=rules.rewrites, scoped_rewrites=rules.scoped_rewrites), None)  # the same rewrites, so a hand file cannot skip them
+    try:
+        overrides = apply_names(overrides, names)  # nor the public name
+    except NamesError as exc:
+        print(f"refusing: {exc}", file=sys.stderr)
+        return 2
     for rel, data in overrides.items():
         tree[rel] = data  # a hand resolution or edit for this build; later builds keep it through ours
         if rel in rep.conflicts:
             rep.conflicts.remove(rel)
             rep.clean.append(rel)
-    overlaid = apply_overlay(tree, theirs, tier_cfg.get("overlay") or [])
-    for rel in [r for r in tree if matches(r, tier_cfg.get("drop_after_overlay") or [])]:
+    overlaid = apply_overlay(tree, theirs, wide(tier_cfg.get("overlay")))
+    for rel in [r for r in tree if matches(r, wide(tier_cfg.get("drop_after_overlay")))]:
         tree.pop(rel)
     tree.pop(TIER_RECORD, None)
+    if names:
+        tree.pop(names.path(TIER_RECORD), None)
+    pop_manifest(tree, names)  # finalize writes it again; the adapter indexes never list it
     if tier_cfg.get("adapter_indexes"):
         _load_module("adapter_indexes", HERE / "adapter_indexes.py").regenerate(tree)
-    finalize(tree, tier_cfg, new_rev, overlaid)  # before the gates, so the stamp and manifest are gated too
+    finalize(tree, tier_cfg, new_rev, overlaid, names)  # before the gates, so the stamp and manifest are gated too
     message = args.message or f"{tier_cfg.get('name') or tier}: build from {new_rev[:7]}"
     author = tier_cfg.get("author") or {}
     meta = "\n".join([message, str(tier_cfg.get("name") or ""), str(author.get("name") or ""), str(author.get("email") or "")])
     gates = run_gates(tree, tier, cfg, rules, root, meta=meta)
+    add_leftovers(gates, tree, names)
     if gates["dropped"]:
-        finalize(tree, tier_cfg, new_rev, overlaid)  # a dropped file leaves the manifest too
+        finalize(tree, tier_cfg, new_rev, overlaid, names)  # a dropped file leaves the manifest too
     stage("gates")
     report = {"tier": tier, "source": str(source) if args.show_paths else source.name, "source_rev": new_rev,
               "base_rev": base_rev or ("bootstrap" if args.bootstrap_base else None), "files": len(tree),
@@ -819,10 +1057,27 @@ def sync_into(out: Path, tree: Tree) -> None:
         if ".git" in rel.parts:
             continue
         if path.is_file() and rel.as_posix() not in tree:
-            path.unlink()
+            _retry_locked(path.unlink)
         elif path.is_dir() and not any(path.iterdir()):
-            path.rmdir()
+            try:  # an empty folder git never tracks; a sync client may hold it open for a moment
+                _retry_locked(path.rmdir)
+            except OSError:
+                print(f"  left an empty folder another program holds open: {rel.as_posix()}", file=sys.stderr)
     write_tree(tree, out)
+
+
+def _retry_locked(action, tries: int = 6, wait: float = 2.0) -> None:
+    """Windows refuses to delete a path another process has open (a Dropbox-synced clone, for one).
+    Retry for about ten seconds, then let the error through."""
+    import time
+    for attempt in range(tries):
+        try:
+            action()
+            return
+        except PermissionError:
+            if attempt == tries - 1:
+                raise
+            time.sleep(wait)
 
 
 def commit(out: Path, tier_cfg: dict, message: str) -> int:
@@ -875,6 +1130,91 @@ def gate_cmd(args: argparse.Namespace) -> int:
         Path(args.report).write_text(json.dumps(report, indent=1), encoding="utf-8")
     summary(report)
     return 0 if gates["passed"] else 1
+
+
+def names_cmd(args: argparse.Namespace) -> int:
+    """Give the published tree (the clone's HEAD) the tier's public name with no source change: the same names
+    stage a build runs, then the adapter indexes, the manifest and the gates. --write-to writes the result to a
+    scratch folder instead of the clone; --commit commits it under the tier's author."""
+    cfg = load_config(Path(args.config) if args.config else None)
+    tier = str(args.tier)
+    tier_cfg = cfg["tiers"][tier]
+    names = load_names(tier_cfg)
+    if names is None:
+        print(f"refusing: tier {tier} has no names file", file=sys.stderr)
+        return 2
+    root = owner_root(Path(args.owner_root).resolve() if args.owner_root else Path.cwd())
+    rules = load_tier_rules(cfg, tier, root)
+    out = Path(args.out).resolve()
+    if not clone_head(out):
+        print(f"refusing: {out} has no commit to rename", file=sys.stderr)
+        return 2
+    if subprocess.run(["git", "-C", str(out), "status", "--porcelain"], capture_output=True, text=True).stdout.strip():
+        print(f"refusing: {out} has uncommitted changes; commit or remove them first", file=sys.stderr)
+        return 2
+    ours = git_tree(out, "HEAD")
+    old_manifest = ours.get(MANIFEST) or ours.get(names.path(MANIFEST)) or b"{}"
+    was_overlay = [rel for rel, meta in (json.loads(old_manifest).get("files") or {}).items() if meta.get("source") == "overlay"]
+    try:
+        tree = apply_names(ours, names)
+    except NamesError as exc:
+        print(f"refusing: {exc}", file=sys.stderr)
+        return 2
+    tree.pop(TIER_RECORD, None)
+    tree.pop(names.path(TIER_RECORD), None)
+    # Hand files for this pass (a README line no rule can word): the same exclude check and rewrites as a
+    # build's overrides, then the public name.
+    overrides = dir_tree(Path(args.override)) if args.override else {}
+    wide = names.globs
+    if [rel for rel in overrides if matches(rel, wide(list(tier_cfg.get("exclude") or []) + rules.exclude))
+            and not matches(rel, wide(list(tier_cfg.get("keep") or []) + rules.keep))]:
+        print("refusing: an override file sits on a path this tier excludes", file=sys.stderr)
+        return 2
+    overrides = filter_tree(overrides, {"rewrite_skip": tier_cfg.get("rewrite_skip", ["system/vendor/"])},
+                            Rules(rewrites=rules.rewrites, scoped_rewrites=rules.scoped_rewrites), None)
+    try:
+        overrides = apply_names(overrides, names)
+    except NamesError as exc:
+        print(f"refusing: {exc}", file=sys.stderr)
+        return 2
+    tree.update(overrides)
+    pop_manifest(tree, names)
+    if tier_cfg.get("adapter_indexes"):
+        _load_module("adapter_indexes", HERE / "adapter_indexes.py").regenerate(tree)
+    finalize(tree, tier_cfg, "-", [names.path(rel) for rel in was_overlay], names, stamp_version=False)
+    message = args.message or f"{tier_cfg.get('name') or tier}: rename to the public name"
+    author = tier_cfg.get("author") or {}
+    meta = "\n".join([message, str(tier_cfg.get("name") or ""), str(author.get("name") or ""), str(author.get("email") or "")])
+    tier_cfg["drop_on_hit"], rules.drop_on_hit = [], []  # a rename judges the whole tree; nothing is dropped
+    if args.no_gate and not args.write_to:
+        print("refusing: --no-gate is only for a --write-to scratch copy", file=sys.stderr)
+        return 2
+    if args.write_to:  # a scratch copy: a new or empty folder of its own, never one that holds anything
+        target = Path(args.write_to)
+        if (not safe_scratch(target, out, HERE.parents[1]) or not safe_scratch(target, out, root)
+                or (target.exists() and (not target.is_dir() or any(target.iterdir())))):
+            print("refusing: --write-to must be a new or empty folder outside the clone and the checkout", file=sys.stderr)
+            return 2
+    gates = {"passed": True, "dropped": [], "gates": {}} if args.no_gate else run_gates(tree, tier, cfg, rules, root, meta=meta)
+    add_leftovers(gates, tree, names)
+    renamed = sorted(rel for rel in ours if names.path(rel) != rel)
+    changed = sorted(rel for rel in tree if ours.get(rel) != tree[rel])
+    report = {"tier": tier, "result": "ok" if gates["passed"] else "gate-failed", "files": len(tree),
+              "source_rev": "-", "base_rev": "-", "seeded": 0, "overlay": len(was_overlay),
+              "merge": MergeReport().as_dict(), "gates": gates, "renamed_paths": len(renamed), "changed_files": len(changed),
+              "built_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")}
+    if args.report:
+        Path(args.report).write_text(json.dumps({**report, "renamed": {r: names.path(r) for r in renamed}}, indent=1),
+                                     encoding="utf-8")
+    summary(report)
+    print(f"  renamed {len(renamed)} paths, changed {len(changed)} files")
+    if args.write_to:
+        write_tree(tree, Path(args.write_to))
+        return 0 if gates["passed"] else 1
+    if not gates["passed"]:
+        return 1
+    sync_into(out, tree)
+    return commit(out, tier_cfg, message) if args.commit else 0
 
 
 def push_cmd(args: argparse.Namespace) -> int:
@@ -969,6 +1309,16 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--tree", required=True)
     g.add_argument("--owner-root")
     g.add_argument("--report")
+    n = sub.add_parser("names", help="give the published tree the tier's public name, with no source change")
+    n.add_argument("--tier", required=True)
+    n.add_argument("--out", required=True, help="the tier's clone")
+    n.add_argument("--write-to", help="write the renamed tree to this folder instead of the clone")
+    n.add_argument("--override", help="folder of hand-edited files that replace the renamed result")
+    n.add_argument("--no-gate", action="store_true", help="with --write-to only: a scratch copy for tests")
+    n.add_argument("--commit", action="store_true")
+    n.add_argument("--message")
+    n.add_argument("--owner-root")
+    n.add_argument("--report")
     p = sub.add_parser("push")
     p.add_argument("--tier", required=True)
     p.add_argument("--out", required=True)
@@ -976,7 +1326,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--skip-regate", action="store_true", help="tests only: skip the gates before the push")
     p.add_argument("--owner-root")
     args = ap.parse_args(argv)
-    return {"build": build, "gate": gate_cmd, "push": push_cmd}[args.cmd](args)
+    return {"build": build, "gate": gate_cmd, "names": names_cmd, "push": push_cmd}[args.cmd](args)
 
 
 if __name__ == "__main__":

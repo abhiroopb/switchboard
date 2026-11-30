@@ -1,9 +1,9 @@
 {
-  "description": "switchboard hooks. Every event runs the Amp plugin modules in system/amp-plugins through hooks/amp-bridge.ts (Bun). Kill switch: ~/.claude/switchboard-plugin-config.json {\"switchboard-bridge.disabled\": true} or per plugin {\"switchboard-guardrails.disabled\": true}. SessionStart and UserPromptSubmit also run hooks/surface-context.py, which injects the dispatch card into CoS and Launchpad sessions (kill switch {\"surface-context.disabled\": true}); on a session's first prompt of start of day, CoS, or chief of staff in a cmux or wmux pane it also registers that tab as CoS through system/scripts/cos_autobind.py (kill switch {\"cos-autobind.disabled\": true}). Notification (permission_prompt, elicitation_dialog) runs system/scripts/permission_relay.py notify, which sends a worker or owner tab's waiting prompt to the live CoS (kill switch {\"permission-relay.disabled\": true}). The blocking PreToolUse bridge step has a 10 s timeout (normal runs take about 0.2 s; a timed-out hook lets the tool run, so a hang costs at most 10 s). PreToolUse (every tool), UserPromptSubmit, and Stop also run hooks/cmux-heartbeat.py, which resends the PreToolUse that cmux 0.65.2 drops so the sidebar ⚡ stays lit on a working Claude tab (kill switch {\"cmux-heartbeat.disabled\": true}). PreToolUse on mcp__claude-in-chrome__* also runs hooks/claude-in-chrome-guard.py (system/scripts/claude_in_chrome_guard.py), which logs each Claude in Chrome call to .state/claude-in-chrome.jsonl and refuses scheduled jobs, workers with no signed-in brief line, bank and email hosts the owner did not name, browser-internal pages, and cookie or storage scripts (fails closed). PreToolUse and UserPromptSubmit also run hooks/worker-closed.py, which denies non-read-only tools in a worker tab whose task row is already terminal (no live row took the tab over, and the owner has not typed there since), so a finished worker cannot act on a late message (kill switch {\"worker-closed.disabled\": true}).",
+  "description": "switchboard hooks. Every event runs the Amp plugin modules in system/amp-plugins through hooks/amp-bridge.ts (Bun). Kill switch: ~/.claude/switchboard-plugin-config.json {\"switchboard-bridge.disabled\": true} or per plugin {\"switchboard-guardrails.disabled\": true}. SessionStart and UserPromptSubmit also run hooks/surface-context.py, which injects the dispatch card into CoS and Launchpad sessions (kill switch {\"surface-context.disabled\": true}); on a session's first prompt of start of day, CoS, or chief of staff in a cmux or wmux pane it also registers that tab as CoS through system/scripts/cos_autobind.py (kill switch {\"cos-autobind.disabled\": true}). Notification (permission_prompt, elicitation_dialog) runs system/scripts/permission_relay.py notify, which sends a worker or owner tab's waiting prompt to the live CoS (kill switch {\"permission-relay.disabled\": true}). The blocking PreToolUse bridge step has a 10 s timeout (normal runs take about 0.2 s; a timed-out hook lets the tool run, so a hang costs at most 10 s; rt-000000000206). The bridge also runs the cmux ⚡ heartbeat in-process (hooks/heartbeat-gate.ts): on PreToolUse, PostToolUse, UserPromptSubmit, and Stop it checks the heartbeat's stamp files and starts hooks/cmux-heartbeat.py only when a send is due, at most once per 90 s per session, so a throttled tool call starts no program for it; Monitor, TaskOutput, BashOutput, Task, Agent, WebFetch, and WebSearch reach the PreToolUse bridge only for the heartbeat, with no plugin loaded, so a long wait keeps its ⚡ (rt-000000000202; before, the heartbeat was its own hook on every tool call, four program starts each on Windows). Kill switch {\"cmux-heartbeat.disabled\": true}. The bridge also runs the finished-worker guard in-process (hooks/worker-closed-gate.ts): in a worker tab whose own ledger row is terminal it starts hooks/worker-closed.py, which denies every tool but read-only ones and the worker's own report-to-cos.sh retry (the bridge matcher also lists PowerShell, Artifact, SendMessage, Workflow, CronCreate, RemoteTrigger and PushNotification for this and the heartbeat alone, so they load no plugin) until a live row takes the tab over or the owner types there (a typed mux delivery does not count), so a finished worker cannot act on a late message; a live worker starts no program for it (kill switch {\"worker-closed.disabled\": true}). PreToolUse on mcp__claude-in-chrome__* also runs hooks/claude-in-chrome-guard.py (system/scripts/claude_in_chrome_guard.py), which logs each Claude in Chrome call to .state/claude-in-chrome.jsonl and refuses scheduled jobs, workers with no signed-in brief line, bank and email hosts the owner did not name, browser-internal pages, and cookie or storage scripts (the owner's ruling 2026-11-15, Claude in Chrome in the main Brave; fails closed).",
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Bash|Edit|MultiEdit|Write|NotebookEdit|mcp__.*",
+        "matcher": "Bash|Edit|MultiEdit|Write|NotebookEdit|mcp__.*|Monitor|TaskOutput|BashOutput|Task|Agent|WebFetch|WebSearch|PowerShell|Artifact|ArtifactData|ArtifactComments|SendMessage|SendToProject|Workflow|CronCreate|RemoteTrigger|PushNotification",
         "hooks": [
           {
             "type": "command",
@@ -19,24 +19,6 @@
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/claude-in-chrome-guard.py\"",
             "timeout": 10
-          }
-        ]
-      },
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/cmux-heartbeat.py\" pre-tool-use",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/worker-closed.py\" pre-tool-use",
-            "timeout": 5
           }
         ]
       }
@@ -65,16 +47,6 @@
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/surface-context.py\" user-prompt-submit",
             "timeout": 30
-          },
-          {
-            "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/cmux-heartbeat.py\" user-prompt-submit",
-            "timeout": 5
-          },
-          {
-            "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/worker-closed.py\" user-prompt-submit",
-            "timeout": 5
           }
         ]
       }
@@ -86,11 +58,6 @@
             "type": "command",
             "command": "bun \"${CLAUDE_PLUGIN_ROOT}/hooks/amp-bridge.ts\" stop",
             "timeout": 30
-          },
-          {
-            "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/cmux-heartbeat.py\" stop",
-            "timeout": 5
           }
         ]
       }

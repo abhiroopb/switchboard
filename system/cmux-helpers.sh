@@ -116,9 +116,24 @@ cos_remote_control_args() {  # <surface name>: " --remote-control CoS" or nothin
     cos_remote_control_enabled "${1:-}" || return 0
     printf ' --remote-control %q' "$COS_REMOTE_CONTROL_NAME"
 }
-cos_remote_control_env() {  # <surface name>: "SWITCHBOARD_COS_REMOTE_CONTROL_LAUNCH=1 " or nothing
+cos_remote_control_env() {  # <surface name>: "SWITCHBOARD_COS_REMOTE_CONTROL_LAUNCH=1 " (+ the push line) or nothing
     cos_remote_control_enabled "${1:-}" || return 0
     printf 'SWITCHBOARD_COS_REMOTE_CONTROL_LAUNCH=1 '
+    cos_phone_push_enabled && printf 'CLAUDE_CODE_DISABLE_NOTIFICATION_PRESENCE_CHECK=1 '
+    return 0
+}
+# CoS phone push: system/scripts/cos_phone_push.py
+# decides presence (laptop idle 5 minutes), so a CoS launch turns off Claude Code's own
+# 60-second check, which every typed callback trips. Only with Remote Control, where pushes
+# reach the phone. Undocumented env var, read from the Claude Code 2.1.325 binary.
+# Kill switch: SWITCHBOARD_PHONE_PUSH=off (local/machines/<MACHINE>.env).
+cos_phone_push_enabled() {
+    local switch="${SWITCHBOARD_PHONE_PUSH:-}"
+    declare -F switchboard_machine_value >/dev/null && switch="$(switchboard_machine_value SWITCHBOARD_PHONE_PUSH)"
+    case "$(printf '%s' "${switch:-on}" | tr '[:upper:]' '[:lower:]')" in
+        off|0|false|no) return 1 ;;
+    esac
+    return 0
 }
 
 agent_interactive_command() {  # <agent mode> [surface name]
@@ -132,6 +147,37 @@ agent_interactive_command() {  # <agent mode> [surface name]
             "$(cos_remote_control_args "$surface")"
     else
         printf '%s -m %s' "$AMP_CMD" "$(printf '%q' "$mode")"
+    fi
+}
+
+# The line restart-cos.sh types into CoS's own pane after `/exit` (rt-000000000207,
+# 2026-11-21): the same session, with the CoS launch env and --remote-control CoS. wmux's
+# restore types a bare `claude --resume <id>` and has no setting for env or flags, so a
+# restored CoS lost CLAUDE_CODE_DISABLE_NOTIFICATION_PRESENCE_CHECK and every push came back
+# "this terminal is active". No `cd`: the pane's shell is still in the directory the session
+# belongs to, and `claude --resume` finds sessions by directory. No `exec`: the pane keeps
+# its shell. <shell> is posix (bash, zsh) or pwsh (PowerShell, wmux's default pane shell).
+cos_restart_command() {  # <posix|pwsh> <session id> [agent mode]
+    local shell="${1:-posix}" session_id="${2:-}" mode="${3:-ultra}"
+    [[ -n "$session_id" ]] || return 1
+    local model effort settings env_part args
+    read -r model effort <<<"$(claude_mode_flags "$mode")"
+    settings="$(claude_tab_settings)"
+    env_part="$(cos_remote_control_env switchboard)"
+    args="$(cos_remote_control_args switchboard)"
+    if [[ "$shell" == pwsh ]]; then
+        command -v cygpath >/dev/null 2>&1 && settings="$(cygpath -m "$settings" 2>/dev/null || printf '%s' "$settings")"
+        local pairs="" pair q="'"
+        # PowerShell quoting for the name: bash %q would split "My CoS" into two arguments there.
+        [[ -n "$args" ]] && args=" --remote-control '${COS_REMOTE_CONTROL_NAME//$q/$q$q}'"
+        for pair in $env_part; do
+            pairs+="\$env:${pair%%=*}='${pair#*=}'; "
+        done
+        printf "%s%s --resume '%s' --dangerously-skip-permissions --model %s --effort %s --settings '%s'%s" \
+            "$pairs" "$CLAUDE_CMD" "$session_id" "$model" "$effort" "$settings" "$args"
+    else
+        printf '%s%s --resume %q --dangerously-skip-permissions --model %s --effort %s --settings %q%s' \
+            "$env_part" "$CLAUDE_CMD" "$session_id" "$model" "$effort" "$settings" "$args"
     fi
 }
 
@@ -196,7 +242,7 @@ _CMUX_HELPERS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SWITCHBOARD_DISPATCH_PY="${SWITCHBOARD_DISPATCH_PY:-$_CMUX_HELPERS_DIR/scripts/dispatch.py}"
 
 WORKSTREAM_LINK_SUMMARY_RULE="If the current workspace is a workstream and the user drops a link to a source artifact such as a Google Doc, Slack thread or channel, Markdown file, video, Figma, or web page, treat it as durable workstream input. For normal source artifacts, create or update a dated markdown summary note in the workstream folder instead of leaving the analysis only in chat or /tmp. For meeting artifacts, including Gemini meeting emails and meeting-note docs, save or update the canonical note under projects/*/meetings/ (or projects/_inbox/meetings/ when routing is unclear) and then add a short summary plus link in the workstream CONTEXT.md instead of writing a second meeting note into the workstream folder."
-WORKSTREAM_MEETING_NOTES_RULE="Before making recommendations, drafting documents, or replying on behalf of a workstream, check recent meeting context relevant to the workspace. Start with the Recent Meetings section in the workstream CONTEXT.md and any linked projects/*/meetings/ notes. If the linked note cites a Gemini Notes source, or if the owner mentions meeting notes, what was said, what changed, or asks for meeting context, open the linked Gemini note automatically before answering unless they explicitly asks to stay with the summarized note only."
+WORKSTREAM_MEETING_NOTES_RULE="Before making recommendations, drafting documents, or replying on behalf of a workstream, check recent meeting context relevant to the workspace. Start with the Recent Meetings section in the workstream CONTEXT.md and any linked projects/*/meetings/ notes. If the linked note cites a Gemini Notes source, or if the owner mentions meeting notes, what was said, what changed, or asks for meeting context, open the linked Gemini note automatically before answering unless the owner explicitly asks to stay with the summarized note only."
 WORKSTREAM_REVIEW_SURFACE_RULE="Review-surface contract: any deliverable the owner must review is a Markdown note inside the switchboard Obsidian vault (the repo root), written with the drafting-docs Markdown workflow: outputs/reviews/<YYYY-MM-DD>-<slug>.md for cross-cutting reviews or the owning workstream folder, with frontmatter and native relative links. Pass the note as --review-artifact <url> on emit-workspace-update.py, giving either the vault-relative path or its obsidian://open?vault=switchboard&file=<path> URI, and include the same pointer in the report-to-cos.sh summary; both boundaries reject a review deliverable whose note does not exist inside the vault and both store the obsidian:// link as the review pointer. Create a Google Doc (drafting-docs template workflow, never a blank Doc, targeted edits only on an existing Doc) or a hosted page only when the owner explicitly asks for that surface; existing collaborative Google Docs stay unchanged. Code diffs, logs, tests, raw sources, and internal-state Markdown are not review deliverables and are not blocked."
 WORKSTREAM_MODEL_ROUTING_RULE="Agent-mode routing: ultra is the default for every switchboard thread. high is used only when the owner explicitly chooses it for a thread. If this session is not already ultra and the owner did not explicitly choose high for it, recommend once that the owner press Ctrl+S and select ultra before the next turn. Do not wait for the owner to name the mode. You cannot change the active mode yourself. For one specific unresolved high-impact judgment, use Oracle in addition to the current mode."
 WORKSTREAM_LEDGER_FENCE_RULE="Live-worker fence: never settle another task's ledger row while its worker thread is live. running-task-state.py update --status cancelled|done|failed|blocked on an active row whose bound thread is live in cmux returns _live_worker=true and writes nothing; a row that shows routing for hours may have launched seconds ago, so check the live thread first and message that worker to stop or steer it. --replace-report is the only sanctioned override, for a row whose worker already landed its work or when the owner explicitly overrules; never use it on a row that merely looks stuck."
@@ -528,7 +574,7 @@ is_ultra_surface() {  # <workstream-or-routine name>
     return 1
 }
 
-# CoS mode trial: the CoS thread
+# CoS mode trial (workstreams/switchboard-maintenance/2026-10-29-cos-latency.md): the CoS thread
 # alone launches at a lower mode for a dated window; LaunchPad, Comms Triage,
 # Routers and every worker stay on the ultra floor. The one knob is
 # system/config/router.yaml `cos_mode_trial:` (mode, start, end; calendar

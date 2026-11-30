@@ -17,7 +17,7 @@ Mirrors rules 1-4 of system/amp-plugins/switchboard-guardrails.ts for the Bash t
      worker markers from the harness's environment, so a command cannot strip them.
      Tests: system/scripts/test_gmail_send_guard.py
   7. (retired) the Downloads read block: agents may read and search files in
-     Downloads, text and binary.
+     Downloads, text and binary, because the owner needs agents to read content there.
   8. deny printing the environment with values, a secret-named variable, or the wmux
      pipe token. Listing names is fine. Tests: system/scripts/test_sensitive_read_guard.py
   9. deny `amp login`/`logout`, and any amp call (in the command or in a script file it runs)
@@ -25,6 +25,10 @@ Mirrors rules 1-4 of system/amp-plugins/switchboard-guardrails.ts for the Bash t
      Windows any amp call while Amp's key file is missing: each starts Amp's device sign-in,
      which opens a tab in the owner's browser. Bash and PowerShell.
      Tests: system/scripts/test_amp_auth_guard.py
+ 10. deny a local `git clone` (in the command or a script it runs) whose source or destination is in
+     Dropbox, unless it passes --no-hardlinks (or --no-local, --shared, a file:// URL): the hard links
+     it makes are files Dropbox cannot sync. Bash and PowerShell.
+     Tests: system/scripts/test_dropbox_hardlink_guard.py
 
 Everything else in the plugin (Gmail send confirm modal, calendar, browser lease,
 CoS delivery gate, Slack MCP prefix injection) needs the Amp plugin API and is
@@ -404,6 +408,8 @@ def _scripts_run(command: str, cwd: str) -> list[str]:
     found: list[str] = []
     here = cwd
     for seg in _parse_shell(command):
+        while len(seg) > 1 and re.match(r"^\w+=", seg[0]):   # VAR=value bash script.sh
+            seg = seg[1:]
         word = _command_word(seg[0])
         if word == "cd" and len(seg) > 1:
             here = _resolve_organize_script(os.path.expandvars(seg[1]), here)
@@ -442,6 +448,144 @@ def amp_auth_violation(command: str, cwd: str = "") -> str | None:
     if AMP_CALL_RE.search(command) and not _amp_secrets_present():
         return "Amp is signed out on this machine, so any amp call starts a sign-in that opens a browser tab."
     return None
+
+
+CLONE_FIX = ("Add `--no-hardlinks` (or clone a `file://` URL), or clone from and into folders outside Dropbox "
+             "such as %LOCALAPPDATA%\\switchboard. A local clone hard-links every git object, and Dropbox cannot sync a "
+             "hard-linked file: it lists each one as 'give Dropbox permission to access it'. "
+             "Repair existing links with system/scripts/dropbox_hardlinks.py.")
+CLONE_SAFE_FLAGS = {"--no-hardlinks", "--no-local", "--shared", "-s"}
+CLONE_LINE_RE = re.compile(r"\bgit\b[^\n]*\bclone\b")
+GIT_GLOBAL_WITH_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
+CLONE_OPTS_WITH_VALUE = {"-o", "--origin", "-b", "--branch", "-u", "--upload-pack", "--reference", "--reference-if-able",
+                         "--separate-git-dir", "--depth", "--shallow-since", "--shallow-exclude", "-j", "--jobs",
+                         "--template", "-c", "--config", "--filter", "--server-option", "--bundle-uri", "--ref-format"}
+
+
+CD_WORDS = ("cd", "set-location", "sl", "chdir", "pushd", "push-location")
+CLONE_WRAPPERS = ("env", "command", "exec", "nohup", "time", "timeout", "&")
+
+
+def _norm_path(path: str) -> str:
+    """Lower-case forward-slash form with `..` folded; Git Bash /c/Users becomes c:/users."""
+    p = os.path.expandvars(os.path.expanduser(path)).replace("\\", "/")
+    m = re.match(r"^/([a-zA-Z])(/|$)", p)
+    if m:
+        p = f"{m.group(1)}:/{p[3:]}"
+    p = os.path.normpath(p).replace("\\", "/") if p else p
+    return p.rstrip("/").lower()
+
+
+def dropbox_roots() -> list[str]:
+    """Dropbox folders on this machine: SWITCHBOARD_DROPBOX_ROOTS (os.pathsep list) when set, else Dropbox's info.json
+    and ~/Dropbox."""
+    override = os.environ.get("SWITCHBOARD_DROPBOX_ROOTS")
+    if override is not None:
+        return [_norm_path(p) for p in override.split(os.pathsep) if p.strip()]
+    roots = [os.path.join(os.path.expanduser("~"), "Dropbox")]
+    for base in (os.environ.get("LOCALAPPDATA"), os.environ.get("APPDATA")):
+        if not base:
+            continue
+        try:
+            with open(os.path.join(base, "Dropbox", "info.json"), encoding="utf-8") as f:
+                info = json.load(f)
+            roots += [v["path"] for v in info.values() if isinstance(v, dict) and isinstance(v.get("path"), str)]
+        except (OSError, ValueError, AttributeError):
+            continue
+    return list(dict.fromkeys(_norm_path(r) for r in roots))
+
+
+def _absolute(path: str, base: str) -> str:
+    p = _norm_path(path)
+    return p if re.match(r"^(?:[a-z]:/|/)", p) else _norm_path(os.path.join(base or os.getcwd(), path))
+
+
+def _in_dropbox(path: str, base: str, roots: list[str]) -> bool:
+    p = _absolute(path, base)
+    return any(p == r or p.startswith(r + "/") for r in roots)
+
+
+def _unresolved(path: str) -> bool:
+    expanded = os.path.expandvars(path)
+    return "$" in expanded or bool(re.search(r"%\w+%", expanded))
+
+
+def _clone_problem(tokens: list[str], cwd: str, roots: list[str]) -> str | None:
+    """Why this tokenized `git clone` would hard-link files that Dropbox syncs, or None."""
+    words = list(tokens)
+    while words and (re.match(r"^\w+=", words[0]) or _command_word(words[0]) in CLONE_WRAPPERS
+                     or re.match(r"^-|^\d+(?:\.\d+)?[smhd]?$", words[0])):
+        words = words[1:]
+    if not words or _command_word(words[0]) != "git":
+        return None
+    base, i = cwd, 1
+    while i < len(words) and words[i].startswith("-"):
+        if words[i] == "-C" and i + 1 < len(words):
+            base = _absolute(words[i + 1], base)
+        i += 2 if words[i] in GIT_GLOBAL_WITH_VALUE else 1
+    if i >= len(words) or words[i] != "clone":
+        return None
+    args, positional, j = words[i + 1:], [], 0
+    while j < len(args):
+        token = args[j]
+        if token.split("=", 1)[0] in CLONE_SAFE_FLAGS or re.match(r"^-[a-zA-Z]*s[a-zA-Z]*$", token):
+            return None
+        if token == "--":
+            positional += args[j + 1:]
+            break
+        if token.startswith("-"):
+            j += 2 if token in CLONE_OPTS_WITH_VALUE else 1
+            continue
+        positional.append(token)
+        j += 1
+    if not positional:
+        return None
+    source = positional[0]
+    if re.match(r"^[a-z][\w+.-]*://", source, re.I) or re.match(r"^[\w.-]+@[\w.-]+:", source):
+        return None   # a URL or user@host:path; only plain local paths hard-link (file:// does not)
+    dest = positional[1] if len(positional) > 1 else re.sub(r"(\.git)?/*$", "", source.replace("\\", "/")).rsplit("/", 1)[-1]
+    if _unresolved(source) or _in_dropbox(source, base, roots):
+        return f"`git clone {source}` hard-links the source repo's objects, and the source is (or may be) in Dropbox."
+    if not _unresolved(dest) and _in_dropbox(dest, base, roots):
+        return f"`git clone` into {dest} hard-links its objects inside Dropbox."
+    return None
+
+
+def git_clone_hardlink_violation(command: str, cwd: str = "", roots: list[str] | None = None) -> str | None:
+    """A local `git clone` (in the command or a script it runs) that would put hard links where Dropbox syncs."""
+    scripts = _scripts_run(command, cwd)
+    if "clone" not in command and not scripts:
+        return None
+    roots = dropbox_roots() if roots is None else roots
+    if not roots:
+        return None
+    here = cwd
+    for seg in _parse_shell(ORGANIZE_HEREDOC_RE.sub("", command)):   # text a heredoc writes is not run here
+        if seg and _command_word(seg[0]) in CD_WORDS and len(seg) > 1:
+            here = _resolve_organize_script(os.path.expandvars(seg[1]), here)
+            continue
+        problem = _clone_problem(seg, here, roots)
+        if problem:
+            return problem
+    for path in scripts:
+        if os.path.basename(path) in CLONE_SCAN_EXEMPT:
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="ignore") as f:
+                text = ORGANIZE_HEREDOC_RE.sub("", f.read(400_000))
+        except (OSError, ValueError):
+            continue
+        for line in text.splitlines():
+            if not CLONE_LINE_RE.search(line) or line.lstrip().startswith("#"):
+                continue
+            for seg in _parse_shell(line):
+                problem = _clone_problem(seg, here, roots)   # a script runs from the caller's folder
+                if problem:
+                    return f"{os.path.basename(path)} runs " + problem
+    return None
+
+
+CLONE_SCAN_EXEMPT = {"switchboard-guardrails.py", "test_dropbox_hardlink_guard.py"}
 
 
 def _split_unquoted(text: str, separators: tuple[str, ...] = ("&&", "||", ";", "\n")) -> list[str]:
@@ -558,6 +702,9 @@ def decide(command: str, project_dir: str = "", cwd: str = "") -> dict | None:
     violation = amp_auth_violation(command, cwd)
     if violation:
         return deny(f"Blocked by switchboard-guardrails: {violation} {AMP_FIX}")
+    violation = git_clone_hardlink_violation(command, cwd)
+    if violation:
+        return deny(f"Blocked by switchboard-guardrails: {violation} {CLONE_FIX}")
     segments = command_segments(command)
     if any(GIT_ADD_ALL_RE.match(s) for s in segments):
         return deny("Blocked by switchboard-guardrails: never use `git add -A`/`--all`/`add .`. Stage explicit paths instead.")
@@ -568,6 +715,30 @@ def decide(command: str, project_dir: str = "", cwd: str = "") -> dict | None:
     unsafe = rm_rf_unsafe_targets(command, project_dir, cwd)
     if unsafe:
         return ask(f"switchboard-guardrails: confirm destructive delete of {', '.join(unsafe)}")
+    return None
+
+
+POLL_LOOP_RE = re.compile(r"\b(?:while|until|for)\b[^\n]*?;\s*do\b(?P<body>.*?)\bdone\b", re.S)
+POLL_SLEEP_RE = re.compile(r"(?:^|[;&|\s(])sleep\s+(?P<n>\d+(?:\.\d+)?)(?P<unit>[smh]?)\b")
+POLL_LOOP_SECONDS = 60
+POLL_LOOP_NOTE = (
+    "switchboard-guardrails: this loop starts programs on every pass (its test and sleep, every {n}). On the Windows "
+    "laptop every program start leaks kernel memory in the AMD graphics driver, so a wait loop "
+    "like this one costs hundreds of leaked starts an hour. To wait for a file, a log line, or a process, use the "
+    "Monitor tool, or run the long command itself with run_in_background and wait for its completion notice. "
+    "The command runs as written.")
+
+
+def poll_loop_note(command: str, windows: bool | None = None) -> str | None:
+    """A shell wait loop that sleeps under a minute per pass, on Windows only. Advice, never a block."""
+    if not (os.name == "nt" if windows is None else windows):
+        return None
+    for loop in POLL_LOOP_RE.finditer(command):
+        for sleep in POLL_SLEEP_RE.finditer(loop.group("body")):
+            seconds = float(sleep.group("n")) * {"": 1, "s": 1, "m": 60, "h": 3600}[sleep.group("unit")]
+            if seconds < POLL_LOOP_SECONDS:
+                unit = sleep.group("unit")
+                return POLL_LOOP_NOTE.format(n=f"{sleep.group('n')}{unit}" if unit else f"{sleep.group('n')} s")
     return None
 
 
@@ -596,8 +767,16 @@ def main() -> int:
             decision = deny(f"Blocked by switchboard-guardrails: {violation}") if violation else decision
             violation = None if decision else amp_auth_violation(command, cwd)
             decision = deny(f"Blocked by switchboard-guardrails: {violation} {AMP_FIX}") if violation else decision
+            violation = None if decision else git_clone_hardlink_violation(command, cwd)
+            decision = deny(f"Blocked by switchboard-guardrails: {violation} {CLONE_FIX}") if violation else decision
         else:
             decision = decide(command, project_dir.rstrip("/"), cwd)
+            if decision is None:
+                note = poll_loop_note(command)
+                if note:
+                    json.dump({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": note}},
+                              sys.stdout)
+                    return 0
     if decision is None:
         return 0
     out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", **decision}}

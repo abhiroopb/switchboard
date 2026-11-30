@@ -805,13 +805,16 @@ class SettingCases(unittest.TestCase):
 class InstallPathCases(unittest.TestCase):
     """The install script's MCP step, as a dry run with a stub claude that reports no servers."""
 
-    def install_output(self, switch: str) -> str:
+    def install_output(self, switch: str, lazy: str | None = None) -> str:
         with tempfile.TemporaryDirectory() as tmp:
             stub = Path(tmp) / "bin"
             stub.mkdir()
             (stub / "claude").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
             env = {**os.environ, "PATH": f"{stub}{os.pathsep}{os.environ['PATH']}", "SWITCHBOARD_OWNER_BROWSER": switch}
             env.pop("CLAUDECODE", None)
+            env.pop("SWITCHBOARD_LAZY_MCP", None)
+            if lazy is not None:
+                env["SWITCHBOARD_LAZY_MCP"] = lazy
             done = subprocess.run(
                 ["bash", str(SCRIPTS / "install-claude-code.sh"), "--dry-run", "--allow-nested", "--skip-plugins",
                  "--home", tmp], capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=170)
@@ -835,6 +838,25 @@ class InstallPathCases(unittest.TestCase):
         self.assertEqual(len(adds), 1)
         self.assertIn("--headless=true", adds[0])
         self.assertNotIn("owner_browser.py", adds[0])
+
+    @unittest.skipUnless(os.name == "nt", "first-call loading is registered on Windows only")
+    def test_windows_entries_start_on_the_first_call(self):
+        out = self.install_output("brave")
+        adds = [line for line in out.splitlines() if "mcp add -s user chrome-devtools" in line]
+        self.assertEqual(len(adds), 3)
+        for line in adds:
+            name = line.split("mcp add -s user ", 1)[1].split()[0]
+            self.assertIn(f"lazy_mcp.py --name {name} --", line)
+            lazy_at = line.index("lazy_mcp.py")
+            server_at = line.index("owner_browser.py proxy") if "owner_browser.py" in line else line.index("npx")
+            self.assertLess(lazy_at, server_at, "the stub wraps the server command")
+
+    @unittest.skipUnless(os.name == "nt", "first-call loading is registered on Windows only")
+    def test_lazy_off_registers_the_servers_directly(self):
+        out = self.install_output("brave", lazy="off")
+        adds = [line for line in out.splitlines() if "mcp add -s user chrome-devtools" in line]
+        self.assertEqual(len(adds), 3)
+        self.assertFalse([line for line in adds if "lazy_mcp.py" in line])
 
 
 class DoctorCases(unittest.TestCase):
@@ -1071,6 +1093,149 @@ class BrokerCases(unittest.TestCase):
         answers = {a["id"]: a for a in map(json.loads, out.getvalue().splitlines()) if "id" in a}
         self.assertFalse(answers[2]["result"].get("isError"), answers[2])
         self.assertIsNot(state["broker"], broker)
+
+    def test_restart_waits_for_every_sign_of_use(self):
+        import time
+        broker = self.start()
+        broker.idle_seconds = 0
+        self.assertIsNone(broker.idle_for_restart())
+        with broker.lock:
+            broker.routes[5] = (object(), 1)
+        self.assertEqual(broker.idle_for_restart(), "call in flight")
+        with broker.lock:
+            broker.routes.clear()
+        broker.idle_seconds = 60
+        broker.last_request = time.monotonic()
+        self.assertEqual(broker.idle_for_restart(), "recent call")
+        broker.idle_seconds = 0
+        holder = object()
+        broker.clients[holder] = None
+        broker.tabs[holder] = 2
+        self.assertEqual(broker.idle_for_restart(), "a session holds tabs")
+        broker.tabs[holder] = 0
+        self.assertIsNone(broker.idle_for_restart())
+        broker.clients.pop(holder)
+        lease = ob.Lease(ob.lease_path(self.env), "invented-holder", "the invented worker", os.getpid())
+        self.assertIsNone(lease.acquire())
+        self.assertEqual(broker.idle_for_restart(), "lease held")
+        lease.release()
+        self.assertIsNone(broker.idle_for_restart())
+
+    def test_restart_replaces_the_server_and_sessions_keep_working(self):
+        import time
+        broker = self.start()
+        init = {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+        self.session([init, ProxyCases.call(1, "list_pages")])
+        other = ob._broker_connect(self.path, "0")
+        self.addCleanup(other.wait)
+        time.sleep(0.3)
+        old = broker.proc
+        self.assertTrue(broker.restart_child(600.0))
+        self.assertIsNot(broker.proc, old)
+        self.assertIsNotNone(old.wait(10), "the old server ended")
+        self.assertEqual(self.starts(), 2)
+        self.assertEqual(json.loads(next(iter(other.stdout)))["method"], ob.RECONNECTED_METHOD)
+        after = self.session([init, ProxyCases.call(1, "list_pages")])
+        self.assertFalse([a for a in after if a.get("id") == 1][0]["result"].get("isError"))
+        self.assertFalse(broker.gone.is_set(), "a restart never ends the broker")
+        log = (self.dir / "owner-browser.jsonl").read_text(encoding="utf-8")
+        self.assertIn("broker-child-restarted", log)
+
+    def test_memory_watch_restarts_only_past_the_limit_and_idle(self):
+        import time
+        broker = ob.Broker([sys.executable, str(self.dir / "fake.py"), str(self.calls), ""],
+                           {**self.env, "SWITCHBOARD_BROKER_CHECK_SECONDS": "0.05", "SWITCHBOARD_BROKER_IDLE_SECONDS": "0"},
+                           self.path, version="0")
+        sizes = {"mb": 120.0}
+        broker.measure = lambda pid: sizes["mb"]
+        thread = self.threading.Thread(target=broker.serve, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (broker.gone.set(), broker.proc.kill(), thread.join(5)))
+        time.sleep(0.5)
+        self.assertEqual(broker.restarts, 0, "under the limit nothing restarts")
+        lease = ob.Lease(ob.lease_path(self.env), "invented-holder", "the invented worker", os.getpid())
+        lease.acquire()
+        sizes["mb"] = 900.0
+        time.sleep(0.5)
+        self.assertEqual(broker.restarts, 0, "never mid-lease")
+        self.assertIn("broker-restart-waits", (self.dir / "owner-browser.jsonl").read_text(encoding="utf-8"))
+        lease.release()
+        deadline = time.monotonic() + 10
+        while broker.restarts == 0 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertGreaterEqual(broker.restarts, 1)
+        sizes["mb"] = 120.0
+        count = broker.restarts
+        time.sleep(0.4)
+        self.assertEqual(broker.restarts, count, "a fresh server under the limit stays")
+
+    def test_restart_refuses_while_a_request_is_routed_and_new_requests_wait(self):
+        import time
+        broker = self.start()
+        old = broker.proc
+        with broker.lock:
+            broker.routes[5] = (object(), 1)
+        self.assertFalse(broker.restart_child(900.0))
+        self.assertIs(broker.proc, old, "a routed request keeps the server")
+        with broker.lock:
+            broker.routes.clear()
+            broker.restarting = True
+        init = {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+        answers = []
+        worker = self.threading.Thread(target=lambda: answers.extend(
+            self.session([init, ProxyCases.call(1, "list_pages")], delay=0.1)), daemon=True)
+        worker.start()
+        time.sleep(0.8)
+        self.assertEqual(broker.count, 0, "no request reaches a server being replaced")
+        with broker.lock:
+            broker.restarting = False
+            broker.resumed.notify_all()
+        worker.join(20)
+        self.assertFalse([a for a in answers if a.get("id") == 1][0]["result"].get("isError"))
+
+    def test_memory_watch_off_at_zero(self):
+        broker = ob.Broker(["never"], {**self.env, "SWITCHBOARD_BROKER_MAX_MB": "0"}, self.path, version="0")
+        self.assertEqual(broker.max_mb, 0)
+        self.assertEqual(ob.Broker(["never"], {**self.env, "SWITCHBOARD_BROKER_MAX_MB": "x"}, self.path).max_mb,
+                         ob.BROKER_MAX_MB)
+
+    def test_a_session_reports_the_tabs_it_holds(self):
+        import time
+        broker = self.start()
+        init = {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+        seen = []
+        real = broker._serve_client
+
+        def watch(client):
+            seen.append(client)
+            return real(client)
+
+        broker._serve_client = watch
+        counts = []
+
+        class Lines(io.RawIOBase):
+            def __iter__(self_inner):
+                yield (json.dumps(init) + "\n").encode()
+                time.sleep(0.3)
+                yield (json.dumps(ProxyCases.call(1, "new_page", url="https://example.com")) + "\n").encode()
+                time.sleep(0.6)
+                counts.append(sum(broker.tabs.values()))
+
+        out = io.BytesIO()
+        lease = ob.Lease(self.dir / "lease.json", "me", "the invented worker", os.getpid())
+        ob.Proxy(["never-started"], self.env, "C:/invented", Lines(), out, lease,
+                 connect=lambda: ob.connect_broker("0", self.env)).run()
+        self.assertEqual(counts, [1], "the broker heard about the open tab")
+        time.sleep(0.3)
+        self.assertEqual(sum(broker.tabs.values()), 0, "closed at session end, or dropped with the session")
+
+    def test_tree_memory_reads_this_process(self):
+        size = ob.tree_private_mb(os.getpid())
+        if os.name == "nt":
+            self.assertGreater(size, 1)
+        else:
+            self.assertIsNone(size)
+        self.assertIsNone(ob.tree_private_mb(0))
 
     def test_a_session_that_stops_reading_does_not_stall_the_others(self):
         broker = self.start()

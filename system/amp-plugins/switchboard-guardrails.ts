@@ -101,15 +101,14 @@
 //     `send-triage-draft.py` applies the same check itself through
 //     system/scripts/slack_format.py, after adding the bot prefix (rule 4).
 //     Gated by `switchboard-guardrails.slack-link-format.disabled`.
-// 14. Slack native bullets: every text bullet becomes a native Slack
-//     rich_text list with the words unchanged. Any list in a Slack message switchboard posts is a `rich_text_list` block
-//     (style bullet, or ordered when the source is numbered), never a `•`,
-//     `◦`, `▪`, `-`, `*`, `1.` or `1)` text bullet inside mrkdwn text. The
-//     guardrail REJECTS (never rewrites): a quoted shell argument cannot be
-//     restructured into blocks safely, and the tool-level `text` would need a
-//     `blocks` payload the caller must own. switchboard send scripts
-//     (send-triage-draft.py, daemon/slack-send.sh, send-scheduled-slack-dm.sh)
-//     convert at send time through
+// 14. Slack native bullets: any list in a Slack message switchboard posts is a
+//     `rich_text_list` block (style bullet, or ordered when the source is
+//     numbered), words unchanged, never a `•`, `◦`, `▪`, `-`, `*`, `1.` or
+//     `1)` text bullet inside mrkdwn text. The guardrail REJECTS (never
+//     rewrites): a quoted shell argument cannot be restructured into blocks
+//     safely, and the tool-level `text` would need a `blocks` payload the
+//     caller must own. switchboard send scripts (send-triage-draft.py,
+//     daemon/slack-send.sh, send-scheduled-slack-dm.sh) convert at send time through
 //     system/scripts/slack_format.py `to_blocks`, so existing drafts keep
 //     posting. Judged: the tool `text` when no `blocks` is given, every
 //     non-`rich_text` block text, and on bash the `--blocks` mrkdwn texts (else
@@ -117,22 +116,22 @@
 //     skipped; `---`, `*bold*`, `-3`, `1.5x` never match. Canonical text:
 //     system/prompts/external-replies.md Rule 4 item 5.
 //     Gated by `switchboard-guardrails.slack-native-bullets.disabled`.
-// 15. Slack people mentions and PR links, WARN ONLY. Every message switchboard drafts links
-//     every thread, PR, issue, doc, or session it refers to and @mentions every
-//     person it names (system/prompts/external-replies.md Rule 4 item 6; CoS
-//     checks drafts before presenting). This rule is the backstop at send time:
-//     prose in a Slack send (tool-level post/update, or bash `switchboard
-//     slack post`/`edit`) that names a person who has a
-//     `people/<firstname-lastname>.md` profile with no `<@U…>` mention next to
-//     the name, that carries a PR number (`#1234`, `PR 1234`,
+// 15. Slack people mentions and PR links, WARN ONLY: every message switchboard
+//     drafts links every thread, PR, issue, doc, or session it refers to and
+//     @mentions every person it names (system/prompts/external-replies.md
+//     Rule 4 item 6; CoS checks drafts before presenting). This rule is the
+//     backstop at send time: prose in a Slack send (tool-level post/update, or
+//     bash `switchboard slack post`/`edit`) that names a
+//     person who has a `people/<firstname-lastname>.md` profile with no `<@U…>`
+//     mention next to the name, that carries a PR number (`#1234`, `PR 1234`,
 //     `org/repo#1234`) outside a link, or that names a term in
-//     SLACK_GO_LINK_TERMS with no link to its path anywhere in the message, is
-//     logged as `slack-people-links warn`
-//     and surfaced through `ui.notify` when the host allows it; the send is
-//     never rejected or rewritten (the fix needs a lookup the caller owns).
-//     Code spans, `<…>` tokens, and `[text](url)` links are not judged; single
-//     word profiles and the owner's own profile are ignored. The people directory
-//     can be overridden with SWITCHBOARD_GUARDRAILS_PEOPLE_DIR (tests).
+//     SLACK_GO_LINK_TERMS with no matching go/ link anywhere in the message, is
+//     logged as `slack-people-links warn` and surfaced through `ui.notify`
+//     when the host allows it; the send is never rejected or rewritten (the
+//     fix needs a lookup the caller owns). Code spans, `<…>` tokens, and
+//     `[text](url)` links are not judged; single word profiles and the owner's
+//     own profile are ignored. The people directory can be overridden with
+//     SWITCHBOARD_GUARDRAILS_PEOPLE_DIR (tests).
 //     Gated by `switchboard-guardrails.slack-people-links.disabled`.
 // 16. Code review wording, WARN ONLY. A switchboard code review covers the code
 //     only: no bot comments, approvals, CI, or points the body already states
@@ -174,6 +173,7 @@ import { tmpdir } from 'node:os'
 import { organizeExecuteViolation, ORGANIZE_EXECUTE_FIX } from './switchboard/organize-execute'
 import { envDumpViolation, ENV_FIX } from './switchboard/sensitive-reads'
 import { ampAuthViolation, AMP_FIX } from './switchboard/amp-auth'
+import { dropboxCloneViolation } from './switchboard/dropbox-clone'
 
 const PLUGIN = 'switchboard-guardrails'
 
@@ -546,10 +546,10 @@ function bashFlagCatPath(cmd: string, flag: string): string | null {
 }
 
 // ── Rule 13 helpers: Slack link and channel-mention format ───────────
-// Links are inline with anchor text that names the
-// thing (`<https://url|anchor>`; `[anchor](url)` in markdown blocks), never a
-// bare URL; channel mentions are `<#C…|name>`, never plain `#name`, which Slack
-// leaves as text in an API-posted message.
+// Links are inline with anchor text that names the thing (`<https://url|anchor>`;
+// `[anchor](url)` in markdown blocks), never a bare URL; channel mentions are
+// `<#C…|name>`, never plain `#name`, which Slack leaves as text in an
+// API-posted message.
 // Detection is shared with system/scripts/slack_format.py; keep the two in
 // step (test-fixtures/slack-link-format-cases.json runs against both).
 
@@ -831,9 +831,9 @@ const SLACK_PR_HASH_RE = /(?<![\w<#/&@.\-])((?:(?:[A-Za-z][\w.-]*\/)?[A-Za-z][\w
 /** `PR 1234` (a `PR #1234` is already caught by SLACK_PR_HASH_RE as `#1234`). */
 const SLACK_PR_WORD_RE = /\bPRs?\s+(\d{2,})\b/g
 /**
- * Internal teams, processes, and tools that are always written as a short link on first mention.
- * Key: the display name as it appears in prose (matched case-insensitively as a whole word); value:
- * the short-link path. Empty in the kit; add your organization's terms here.
+ * Internal teams, processes, and tools that are always written as a go/ link on first mention.
+ * Key: the display name as
+ * it appears in prose (matched case-insensitively as a whole word); value: the go/ path.
  */
 const SLACK_GO_LINK_TERMS: ReadonlyArray<{ name: string; go: string }> = []
 
@@ -1986,6 +1986,17 @@ export default function (amp: PluginAPI) {
       if (ampProblem) {
         await logEvent(PLUGIN, { rule: 'amp-auth', action: 'reject' })
         return { action: 'reject-and-continue', message: `Blocked by switchboard-guardrails: ${ampProblem} ${AMP_FIX}` }
+      }
+    }
+
+    // Rule 9f: no local `git clone` that hard-links files Dropbox syncs. The check is
+    // rule 10 of the Claude hook; this asks it only when the command or its script mentions a clone.
+    if (ruleEnabled('dropbox-clone')) {
+      const cloneCwd = [event.input.workdir, event.input.cwd].find(v => typeof v === 'string') as string | undefined
+      const cloneProblem = dropboxCloneViolation(cmd, cloneCwd ?? process.cwd(), SWITCHBOARD_REPO)
+      if (cloneProblem) {
+        await logEvent(PLUGIN, { rule: 'dropbox-clone', action: 'reject' })
+        return { action: 'reject-and-continue', message: cloneProblem }
       }
     }
 

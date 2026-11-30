@@ -165,7 +165,7 @@ class SelectionRuleTests(unittest.TestCase):
         self.assertEqual(opened_slugs(result), [], "a sent draft means the ask was answered")
 
     def test_live_reply_check_drops_ask_owner_already_answered(self):
-        # Rule: re-read the live thread before asking the owner to reply.
+        # the owner's rule: re-read the live thread before asking the owner to reply.
         asks = [
             candidate("Sasha Example", "<@U045|{{OWNER_NAME_LOWER}}> is 10/9 still the date?", workspace="alpha"),
             candidate(

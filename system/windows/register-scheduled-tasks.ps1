@@ -29,7 +29,9 @@
     com.switchboard.cmux-closed-workspaces   at logon, kept alive   daemon/cmux-closed-workspaces.py
     com.switchboard.cos-autostart            once at logon  launch-cos.sh --at-logon (wmux, then CoS with Remote Control)
     com.switchboard.log-rotate               daily 03:30    rotate-logs.sh
-    com.switchboard.local-backup             daily 02:30    local_backup.py run (missed runs start at wake)
+    com.switchboard.local-backup             daily 02:30, and 10 min after sign-in   local_backup.py run --if-due
+                                       (missed runs start at wake; the sign-in trigger catches a night
+                                       nobody was signed in, and --if-due skips when today's copy exists)
     com.switchboard.amp-mem-weekly-distill   Sunday 09:00   daemon/amp-mem-weekly-distill.sh
     com.switchboard.claude-mem               at logon, kept alive   system/scripts/claude-mem-worker.sh
                                        (only when the owner chose claude-mem as the memory backend
@@ -117,7 +119,12 @@ $Jobs = @(
   @{ Label = "com.switchboard.background-tasks";       Cmd = "bash system/scripts/run-background-tasks.sh";       Log = "system/logs/background-tasks-stdout.log";   Kind = "every";   Minutes = 30 },
   @{ Label = "com.switchboard.cmux-closed-workspaces"; Cmd = "python3 daemon/cmux-closed-workspaces.py";          Log = "system/logs/cmux-closed-workspaces.log";    Kind = "daemon" },
   @{ Label = "com.switchboard.log-rotate";             Cmd = "bash system/scripts/rotate-logs.sh";                Log = "system/logs/rotate-logs-launchd.log";       Kind = "daily";   At = "03:30" },
-  @{ Label = "com.switchboard.local-backup";           Cmd = "python3 system/scripts/local_backup.py run";        Log = "system/logs/local-backup.log";              Kind = "daily";   At = "02:30" },
+  # Runs only while signed in, and Task Scheduler never catches up a start it skipped
+  # because nobody was: a Windows Update restart at 13:46 left no one signed
+  # in until the next afternoon, and that night got no copy. So it also runs 10 minutes
+  # after each sign-in (once the desktop and Dropbox are up), and --if-due makes either
+  # trigger a no-op when today's full copy exists or a run is going.
+  @{ Label = "com.switchboard.local-backup";           Cmd = "python3 system/scripts/local_backup.py run --if-due"; Log = "system/logs/local-backup.log";            Kind = "daily";   At = "02:30"; CatchUpAtLogOn = "PT10M" },
   @{ Label = "com.switchboard.amp-mem-weekly-distill"; Cmd = "bash daemon/amp-mem-weekly-distill.sh";             Log = ".state/amp-mem-weekly-distill.out.log";     Kind = "weekly";  At = "09:00"; Day = "Sunday" },
   # wmux opens only http(s) links, so note links in CoS reports go through this
   # 127.0.0.1 server (review_surface note_link_mode "http"). `ensure` starts it
@@ -353,7 +360,15 @@ foreach ($job in $Jobs) {
     Say ("register {0}  ->  `"{1}`" {2}" -f $name, $act.Execute, $act.Argument)
     if ($DryRun) { $registered++; continue }
     $action = New-ScheduledTaskAction -Execute $act.Execute -Argument $act.Argument
-    $trigger = Task-Trigger $job
+    $trigger = @(Task-Trigger $job)
+    if ($job.ContainsKey("CatchUpAtLogOn")) {
+      # The monthly path below rewrites the whole <Triggers> block and would drop this one.
+      if ($job.Kind -eq "monthly") { throw "CatchUpAtLogOn is not supported on a monthly job" }
+      # A second trigger on the same action: this user's sign-in, after a delay.
+      $catchUp = New-ScheduledTaskTrigger -AtLogOn -User ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
+      $catchUp.Delay = $job.CatchUpAtLogOn
+      $trigger += $catchUp
+    }
     $settings = Task-Settings $job
     # Interactive user, limited token, runs only while logged on. Hidden window.
     $principal = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited

@@ -66,8 +66,13 @@ if [ -z "${2:-}" ] || { [ "$MODE" != "--exec" ] && [ "$MODE" != "--exec-bulk" ] 
   exec "${SHELL:-bash}"
 fi
 export MODE TARGET="$2" CMUX SELF
+# On Windows the lock blocks below import flock_compat from this script's folder.
+# Without it the fallback was $SWITCHBOARD_ROOT or ~/Development/switchboard, so an install
+# elsewhere with no root set (a fresh kit install) failed the import. pwd -W gives
+# the C:/ form native Python can open.
+LOCK_SCRIPTS_DIR="${SWITCHBOARD_SCRIPTS_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && { pwd -W 2>/dev/null || pwd; })}"
 
-ACTION=$(python3 <<'PY'
+ACTION=$(SWITCHBOARD_SCRIPTS_DIR="$LOCK_SCRIPTS_DIR" python3 <<'PY'
 import json, os, re, shlex, subprocess, sys, time
 try:
     import fcntl

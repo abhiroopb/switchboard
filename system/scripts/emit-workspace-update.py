@@ -319,6 +319,42 @@ def mark_scheduled_jobs_for_workstream(repo_root: Path, source: str, status: str
     )
 
 
+ARCHIVE_STATUSES = {"done", "resolved", "cancelled"}
+
+
+def archive_wanted(args: argparse.Namespace) -> bool:
+    """The owner's explicit done command (AGENTS.md "Done closes the workspace": a terminal
+    status with --close-workspace and --clear-manual-open, which is used only when the
+    owner said so this turn) also archives the workstream, the "Auto-archive on close"
+    rule in the same action. Before this change CoS ran a separate archive afterwards,
+    and that one left the move uncommitted with status: active (example-list)."""
+    return (args.source.startswith("workstream:") and str(args.status or "").strip().lower() in ARCHIVE_STATUSES
+            and args.close_workspace and args.clear_manual_open and not args.no_archive)
+
+
+def archive_on_done(args: argparse.Namespace, root: Path | None = None) -> dict | None:
+    """Run archive-workstream.sh (status done, the move, the README, one commit of those
+    paths on main, todo and sidebar cleanup) for the checkout holding the cwd, never this
+    script's own path: a worker in its worktree archives on its branch and finish lands it.
+    None when no archive is due. A sandboxed test run never archives a real folder."""
+    if not archive_wanted(args):
+        return None
+    slug = args.source.split(":", 1)[1]
+    if root is None:
+        if os.environ.get("SWITCHBOARD_TEST_SANDBOX") == "1":
+            return None
+        import workstream_archive
+        root = workstream_archive.resolve_root("")
+    script = root / "system" / "scripts" / "archive-workstream.sh"
+    if not script.is_file():
+        script = Path(__file__).resolve().parent / "archive-workstream.sh"
+    result = subprocess.run(["bash", str(script), slug], capture_output=True, text=True, check=False,
+                            env={**os.environ, "SWITCHBOARD_DIR": root.as_posix()}, cwd=str(root))
+    if result.returncode:
+        return {"slug": slug, "refused": (result.stderr or result.stdout).strip()[-300:] or f"exit {result.returncode}"}
+    return {"slug": slug, "archived": True, "out": (result.stdout or "").strip()[-300:]}
+
+
 def resolve_workspace_ref(repo_root: Path, source: str) -> str:
     if not source.startswith("workstream:"):
         return ""
@@ -342,6 +378,58 @@ def resolve_workspace_ref(repo_root: Path, source: str) -> str:
     return (result.stdout or "").strip().splitlines()[-1].strip() if (result.stdout or "").strip() else ""
 
 
+def workspace_listing(repo_root: Path) -> str | None:
+    """The cmux workspace listing, or None when it cannot be read (cmux down,
+    the test sandbox). None means "unknown", never "the tab is gone"."""
+    helpers_path = repo_root / "system" / "cmux-helpers.sh"
+    result = subprocess.run(
+        ["bash", "-lc", 'source "$1" && cmux_cmd list-workspaces', "_", str(helpers_path)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        return None
+    return result.stdout or ""
+
+
+# One listing read decides both the lookup and "is it gone", so a lookup that
+# failed for another reason (lock timeout, socket error) never reads as gone.
+_LOOKUP_IN_ONE_LISTING = (
+    'source "$1" || exit 3; '
+    'listing=$(cmux_cmd list-workspaces 2>/dev/null) || exit 3; '
+    'if ref=$(find_workspace_ref_for_source_key_in_listing "$listing" workstream "$2"); then echo "$ref"; exit 0; fi; '
+    "printf '%s\\n' \"$listing\"; exit 4"
+)
+
+
+def workstream_tab_gone(repo_root: Path, slug: str) -> bool:
+    """True only when one readable listing has no tab for `slug`: no title match,
+    and no line that names the slug or its display name (a renamed or re-prefixed
+    tab still counts as open)."""
+    helpers_path = repo_root / "system" / "cmux-helpers.sh"
+    result = subprocess.run(
+        ["bash", "-lc", _LOOKUP_IN_ONE_LISTING, "_", str(helpers_path), slug],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 4:
+        return False
+    listing = (result.stdout or "").lower()
+    names = {slug.lower(), slug.replace("-", " ").lower()}
+    return not any(name and name in listing for name in names)
+
+
+def ref_in_listing(listing: str, ref: str) -> bool:
+    """Same match close_workspace_ref_verified uses in cmux-helpers.sh."""
+    for line in listing.splitlines():
+        line = line.lstrip(" \t*")
+        if line == ref or line.startswith(ref + " "):
+            return True
+    return False
+
+
 def maybe_close_waiting_workspace(
     repo_root: Path,
     source: str,
@@ -362,8 +450,36 @@ def maybe_close_waiting_workspace(
 
     helpers_path = repo_root / "system" / "cmux-helpers.sh"
     target_ref = workspace_ref or resolve_workspace_ref(repo_root, source)
+    reason = "explicit lifecycle close" if close_workspace else "waiting-status auto-close (emit-workspace-update)"
+
+    def record(event_type: str, ref: str, error: str = "") -> None:
+        event = {
+            "timestamp": now_iso(),
+            "type": event_type,
+            "source": source,
+            "status": normalized_status,
+            "workspace_ref": ref,
+            "reason": reason,
+        }
+        if error:
+            event["error"] = error
+        try:
+            append_event_line(repo_root / "system" / "state", event)
+        except OSError:
+            pass
+
     if not target_ref:
-        return False
+        # An explicit close of a tab that is already gone is done: the
+        # example-tv close-out raised here after
+        # a done update whose tab no longer existed. Gone is decided from one
+        # readable listing; an unreadable one, or any line still naming the
+        # workstream, stays a failure. An implicit waiting-status close keeps
+        # its old quiet False with no extra cmux call.
+        if not close_workspace or not workstream_tab_gone(repo_root, slug):
+            return False
+        record("workspace_already_closed", "")
+        return True
+
     result = subprocess.run(
         [
             "bash",
@@ -377,22 +493,18 @@ def maybe_close_waiting_workspace(
         capture_output=True,
         text=True,
     )
-    closed = result.returncode == 0
-    event = {
-        "timestamp": now_iso(),
-        "type": "workspace_autoclosed" if closed else "workspace_close_failed",
-        "source": source,
-        "status": normalized_status,
-        "workspace_ref": target_ref,
-        "reason": "explicit lifecycle close" if close_workspace else "waiting-status auto-close (emit-workspace-update)",
-    }
-    if not closed:
-        event["error"] = (result.stderr or result.stdout or "cmux close failed").strip()
-    try:
-        append_event_line(repo_root / "system" / "state", event)
-    except OSError:
-        pass
-    return closed
+    if result.returncode == 0:
+        record("workspace_autoclosed", target_ref)
+        return True
+    # The close can fail because the tab went away between the lookup and the
+    # close (cmux refuses an unknown ref). Absent from a fresh listing counts
+    # as closed; still listed, or no listing, stays a failure.
+    listing = workspace_listing(repo_root)
+    if listing is not None and not ref_in_listing(listing, target_ref):
+        record("workspace_already_closed", target_ref)
+        return True
+    record("workspace_close_failed", target_ref, (result.stderr or result.stdout or "cmux close failed").strip())
+    return False
 
 
 def current_update_matches(
@@ -469,6 +581,8 @@ def main() -> None:
     parser.add_argument("--only-if-current-status", help="Emit only if the source's current update still has this status")
     parser.add_argument("--skip-auto-close", action="store_true", help="Publish the update without auto-closing a waiting workstream")
     parser.add_argument("--skip-refresh", action="store_true")
+    parser.add_argument("--no-archive", action="store_true",
+                        help="Keep the folder in workstreams/ after an owner done close (archive_on_done)")
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parents[2]
@@ -662,6 +776,12 @@ def main() -> None:
         )
         if args.close_workspace and not closed:
             raise RuntimeError(f"Failed to close the workspace for {args.source}")
+
+    archived = archive_on_done(args)
+    if archived is not None and archived.get("refused"):
+        print(f"[emit-workspace-update] WARNING: {args.source} closed but not archived: {archived['refused']} "
+              f"(repair: bash system/scripts/command-center-action.sh archive {args.source.split(':', 1)[1]})",
+              file=sys.stderr)
 
     if refresh_failed:
         print(json.dumps({"source": args.source, "saved": True, "refresh_failed": True}))

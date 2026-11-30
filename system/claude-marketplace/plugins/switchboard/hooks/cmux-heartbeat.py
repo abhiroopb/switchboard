@@ -16,7 +16,17 @@ says "Running".
 This hook resends that PreToolUse with retries, so the feed hears the session
 at least every few minutes while tools run.
 
-Events (hooks.json):
+Who runs it: the bridge, hooks/amp-bridge.ts, through
+hooks/heartbeat-gate.ts, which checks the same stamps in-process and starts this
+script only when a send is due or a wmux-only pane needs a turn edge. It used to be
+its own hook on every tool call, four program starts each on Windows, almost all of
+them throttled. The bridge runs on PreToolUse for Bash, Edit, Write, and MCP tools
+and on PostToolUse for those plus Read, Grep, Glob, web, Task, Agent, and Skill, so
+every one of those tool calls can send; a post-tool-use event is resent as the
+same pre-tool-use body, without the tool's output. Run by hand, it behaves as
+before.
+
+Events:
   pre-tool-use         send `cmux hooks enqueue claude pre-tool-use` with the
                        hook payload, up to 4 tries inside a 3 s budget, at most
                        once per THROTTLE_SECONDS per session, and not again
@@ -140,13 +150,29 @@ def clear_stamp(session_id: str) -> None:
     unlink(fail_path(session_id))
 
 
+def cli_argv(cli: str) -> list[str]:
+    """The switchboard cmux shim (system/windows/cmux.cmd or system/scripts/mux/cmux) runs
+    cmux-shim.py. Start that with this Python directly: on Windows cmux.cmd is a cmd.exe,
+    a console host, where.exe, and py.exe before the shim."""
+    path = Path(cli)
+    if os.environ.get("SWITCHBOARD_RUNTIME", "").lower() == "wsl":  # cmux.cmd runs the shim inside WSL
+        return [cli]
+    if path.name.lower() == "cmux.cmd":
+        shim = path.parent.parent / "scripts" / "mux" / "cmux-shim.py"
+    elif path.name == "cmux":
+        shim = path.parent / "cmux-shim.py"
+    else:
+        return [cli]
+    return [sys.executable, str(shim)] if sys.executable and shim.is_file() else [cli]
+
+
 def enqueue(cli: str, payload: dict) -> bool:
     """Send one pre-tool-use event to cmux; retry the intermittent socket failures."""
     env = dict(os.environ)
     # Same pid attribution as cmux's own hook: ${CMUX_CLAUDE_PID:-$PPID}.
     env["CMUX_CLAUDE_PID"] = env.get("CMUX_CLAUDE_PID") or str(os.getppid())
     env["CMUXTERM_CLI_RESPONSE_TIMEOUT_SEC"] = "2"
-    cmd = [cli]
+    cmd = cli_argv(cli)
     if env.get("CMUX_SOCKET_PATH"):
         cmd += ["--socket", env["CMUX_SOCKET_PATH"]]
     cmd += ["hooks", "enqueue", "claude", "pre-tool-use"]
@@ -256,6 +282,9 @@ def handle(kind: str, payload: dict, now: float | None = None) -> str:
         return "backoff"
     cli = cmux_bin()
     if not cli:
+        # The fail stamp makes the bridge's gate wait FAIL_BACKOFF_SECONDS before starting
+        # this script again, instead of on every tool call.
+        touch(fail_path(session_id))
         return "skip:no-cmux-cli"
     body = dict(payload)
     body["hook_event_name"] = "PreToolUse"

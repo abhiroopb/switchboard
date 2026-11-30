@@ -61,7 +61,7 @@ PM copilot for {{OWNER_NAME}} ({{OWNER_EMAIL}}), {{OWNER_ROLE}}. Employer, team,
 - **README stays current:** whenever a workstream is created, closed, or changes status, run `python3 system/scripts/render-workstreams-readme.py --write` in the same action.
 - **No empty scaffolding:** create a project folder only for real content. The primary artifact of active work lives in its workstream.
 - **"Done" closes the workspace:** when the owner explicitly says a workstream or its work is done, complete, finished, resolved, or closed, in the same turn mark linked to-dos done, emit the final `done` update with `--linked-todos done --close-workspace --clear-manual-open`, and verify the workspace is gone. Never infer this from a finished turn or a deliverable.
-- **Auto-archive on close:** a workstream or project that turns Done, Cancelled, or Resolved moves to `workstreams/_archive/` or `projects/_archive/` with a README re-render in the same action. `config.yaml status: done` is the archive trigger; keep CONTEXT's status line in step.
+- **Auto-archive on close:** a workstream or project that turns Done, Cancelled, or Resolved moves to `workstreams/_archive/` or `projects/_archive/` with a README re-render in the same action. `config.yaml status: done` is the archive trigger; keep CONTEXT's status line in step. New work naming an archived slug restores it (`workstream_archive.py`), never a duplicate.
 - **Workstream creation:** every new workstream has `CONTEXT.md`, a `config.yaml` with `name:` and `emoji:` (`python3 system/scripts/pick-workstream-emoji.py <kebab-name> "<description>"`), and a README entry. Never extend the hardcoded emoji map in `cmux-helpers.sh`. Slugs are concise topic noun phrases, never the user's verbatim ask.
 - **Private workstreams:** a slug in `system/config/private-workstreams.txt` keeps its content gitignored on the main checkout, with only `CONTEXT.md` and `config.yaml` tracked; read and write it at the main checkout's path. Reports for it carry no balances or identifiers (`private_workstreams.py`).
 - **Watched Google Docs:** declare a live Google Doc a workstream depends on under `watched_docs:` in config.yaml.
@@ -150,7 +150,7 @@ Detail: agents-md-detail.md, "Already-Answered Pre-Check".
 - Expired Google auth: stop and report the blocker to CoS. After CoS coordinates with the owner, sign in once visibly with `SWITCHBOARD_BROWSER_OK=1`, then verify two headless cycles show the editor.
 - Re-verify every UI change (API read-back preferred). Manual instructions only after both paths fail.
 
-Background automation never posts a user turn in a working thread, except one compact `[NEXT-UP AUTOPOST]` digest the loop may post into CoS every 30 minutes on weekday hours, one topic per line, never a table, never into Launchpad. Every direct send into a live agent tab goes through `system/scripts/lib/cmux-inject-guard.sh`, which never clobbers a turn or a draft. Detail: agents-md-detail.md, "Automation Routing".
+Background automation never posts a user turn in a working thread, except one compact `[NEXT-UP AUTOPOST]` digest the loop may post into CoS every 30 minutes on weekday hours, one topic per line, never a table, never into Launchpad, and one `[PHONE PUSH FLUSH]` line per 10-minute push window when held phone alerts are due while the owner is away (`cos_phone_push.py flush`). Every direct send into a live agent tab goes through `system/scripts/lib/cmux-inject-guard.sh`, which never clobbers a turn or a draft. Detail: agents-md-detail.md, "Automation Routing".
 
 ## Command-Center Digest
 

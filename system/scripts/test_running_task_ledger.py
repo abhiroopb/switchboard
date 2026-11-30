@@ -332,6 +332,41 @@ class TestLandedMidTask(LedgerHarness):
         self.assertEqual(len(result["changed"]), 1)
         self.assertEqual(self.run_cli("expire-leases")["changed"], [], "marked once, not every tick")
 
+    def test_a_working_wmux_worker_is_not_stale_and_its_wedge_is_left_to_dispatch(self) -> None:
+        # rt-000000000216: no heartbeat hook and no lifecycle stamp under wmux, so every working
+        # worker read as stale. Transcript life lifts the stale mark here; the wedged mark is lifted
+        # by dispatch.py flag_wedged_workers, which tells the origin that heard the wedged line.
+        self.start()
+        self.ack(thread=self.SESSION)
+        self.patch_row(session_id=self.SESSION, heartbeat_at=iso_ago(STALE_SECONDS * 3), started_at=iso_ago(STALE_SECONDS * 4),
+                       stale_since=iso_ago(STALE_SECONDS), recovery_action="no heartbeat since ...")
+        self.transcript("Checking the list filters.", age=20)
+        self.run_cli("expire-leases")
+        row = self.show()
+        self.assertNotIn("stale_since", row)
+        self.assertNotIn("recovery_action", row)
+        self.assertEqual(row["status"], "active")
+        self.patch_row(stale_since=iso_ago(60), wedged_at=iso_ago(600), wedged={"since": iso_ago(600), "reason": "wedged: x"},
+                       recovery_action="wedged: x")
+        self.run_cli("expire-leases")
+        row = self.show()
+        self.assertNotIn("stale_since", row)
+        self.assertTrue(row.get("wedged_at"), "the wedge is dispatch.py's to lift")
+        self.assertEqual(row.get("recovery_action"), "wedged: x", "and its line stays with it")
+
+    def test_a_compaction_summary_alone_is_not_life(self) -> None:
+        self.start()
+        self.ack(thread=self.SESSION)
+        self.patch_row(session_id=self.SESSION, heartbeat_at=iso_ago(STALE_SECONDS * 3), started_at=iso_ago(STALE_SECONDS * 4))
+        rows = [{"type": "assistant", "timestamp": iso_ago(STALE_SECONDS * 3),
+                 "message": {"content": [{"type": "text", "text": "Stopping here until you click Allow."}]}},
+                {"type": "user", "timestamp": iso_ago(20), "isCompactSummary": True, "isVisibleInTranscriptOnly": True,
+                 "message": {"content": "This session is being continued from a previous conversation"}}]
+        path = self.projects / "C--some-worktree" / f"{self.SESSION}.jsonl"
+        path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")   # written just now, as Claude does
+        self.run_cli("expire-leases")
+        self.assertTrue(self.show().get("stale_since"), "an idle compaction is not the worker working")
+
     def test_fresh_transcript_counts_as_life_without_a_heartbeat(self) -> None:
         # wmux on Windows strips the heartbeat hook; the transcript still moves.
         self.landed_row(heartbeat_age=STALE_SECONDS * 3)

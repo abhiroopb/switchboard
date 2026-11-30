@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare pages on Windows and under wmux.
 
-Two bugs, both found on one real compare page:
+Two bugs, both found on the Example Boots page:
 
 1. image_compare.py build wrote image paths with os.path.relpath and quote(),
    so on Windows every relative src was "..%5C..%5Cthursday%5Ca.jpg", which no
@@ -134,6 +134,14 @@ class RelativeSrcs(_Vault):
 
 
 class CompareRel(unittest.TestCase):
+    def setUp(self):
+        # Another test module in the same run may have probed a live bridge (an
+        # older protocol renders 127.0.0.1); these tests pin a fresh process.
+        for name in ("_NOTE_LINK_PROTOCOL", "_NOTE_LINK_UP"):
+            guard = mock.patch.object(rs, name, None)
+            guard.start()
+            self.addCleanup(guard.stop)
+
     def test_only_html_in_a_compare_folder(self):
         ok = ["workstreams/b/assets/compare/p.html", ".amp/in/artifacts/compare/p.html", "projects/x/compare/p.htm"]
         bad = ["workstreams/b/assets/p.html", "workstreams/b/assets/compare/p.md", "notes/sensitive/compare/p.html",
@@ -148,7 +156,7 @@ class CompareRel(unittest.TestCase):
         self.assertEqual(rs.compare_link_id("Workstreams\\b\\assets\\compare\\P.html"),
                          rs.compare_link_id("workstreams/b/assets/compare/p.html"))
         self.assertRegex(rs.http_compare_url("workstreams/b/assets/compare/p.html"),
-                         r"^http://127\.0\.0\.1:7472/c/[0-9a-f]{10}$")
+                         r"^http://obsidian\.localhost:7472/c/[0-9a-f]{10}$")
 
 
 class BuildLink(_Vault):
@@ -170,9 +178,11 @@ class BuildLink(_Vault):
         os.environ["SWITCHBOARD_NOTE_LINK"] = "http"
         res = self.build(self.img("workstreams/boots/assets/a.png"))
         url = res["url"]
-        self.assertRegex(url, r"^http://127\.0\.0\.1:7472/c/[0-9a-f]{10}$")
+        self.assertRegex(url, r"^http://obsidian\.localhost:7472/c/[0-9a-f]{10}$")
         self.assertEqual(res["link"], f"[Compare 1 image]({url})")
-        self.assertEqual(res["main_link"], res["link"])
+        # main_link names the Obsidian compare note, where the page lands.
+        self.assertEqual(res["main_link"], "[Compare 1 image](" + res["obsidian_uri"] + ")")
+        self.assertTrue(res["obsidian_uri"].startswith("obsidian://open?vault="))
         self.assertEqual(res["file_url"][:8], "file:///"[:8])
         link_id = url.rsplit("/", 1)[-1]
         # Before landing the registry names the worktree copy...
@@ -298,7 +308,7 @@ class BridgeServesComparePages(_Vault):
         super().setUp()
         nl._VAULT_ROOT = self.main
         self.addCleanup(setattr, nl, "_VAULT_ROOT", None)
-        for name, value in (("open_in_obsidian", True), ("after_open", "opened")):
+        for name, value in (("open_in_obsidian", True), ("after_open", "opened"), ("dismiss_in_background", None)):
             guard = mock.patch.object(nl, name, return_value=value)
             guard.start()
             self.addCleanup(guard.stop)
@@ -329,7 +339,7 @@ class BridgeServesComparePages(_Vault):
         self.assertIn("sandbox allow-scripts", headers.get("Content-Security-Policy"))
         self.assertNotIn("allow-same-origin", headers.get("Content-Security-Policy"))
         self.assertEqual(headers.get("X-Frame-Options"), "DENY")
-        self.assertEqual(self.get("/health")[2].get(nl.PROTOCOL_HEADER), "5")
+        self.assertGreaterEqual(int(self.get("/health")[2].get(nl.PROTOCOL_HEADER)), 5)
 
     def test_never_inlines_a_file_that_is_not_an_image(self):
         secret = self.img("workstreams/boots/secret.txt", self.main, b"top secret")

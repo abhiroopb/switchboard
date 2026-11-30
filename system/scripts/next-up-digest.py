@@ -58,6 +58,15 @@ def plan_freshness_line(now: datetime | None = None) -> str:
     return str(state.get("line") or "")
 
 
+def phone_push_line() -> str:
+    """Missed CoS phone pushes no digest has named yet (cos_phone_push.py), or ""."""
+    try:
+        import cos_phone_push
+        return cos_phone_push.unseen_digest_line()
+    except Exception:  # the digest never fails over a push log
+        return ""
+
+
 def task_origin(task: dict[str, object]) -> str:
     return "launchpad" if task.get("origin") == "launchpad" else "cos"
 
@@ -449,6 +458,11 @@ def main() -> int:
         freshness = plan_freshness_line()
         if freshness:
             lines.append("- " + freshness)
+        # Only when a CoS phone push was cued but not sent (user_present, config_off,
+        # no_transport, or a cue CoS ignored) since the last digest showed one.
+        missed_push = phone_push_line()
+        if missed_push:
+            lines.append("- " + missed_push)
         # Only while a volunteer roster grant still awaits its Slack
         # confirmation or the last approvals run did not finish clean.
         # One "Review the feedback console" reminder while console drafts await

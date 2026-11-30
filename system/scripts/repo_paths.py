@@ -23,15 +23,32 @@ from pathlib import Path
 WORKTREES_SEGMENTS = (".amp", "worktrees")
 
 
+_MAIN_CACHE: dict[str, Path] = {}
+
+
 def main_checkout(path: Path) -> Path:
     """The main checkout for `path`. In a linked worktree the common git dir is
-    <main>/.git; in the main checkout it is ./.git. Non-git paths come back as-is."""
+    <main>/.git; in the main checkout it is ./.git. Non-git paths come back as-is.
+
+    Answers are kept for the life of the process: owner_action_capture.py asked 28 times per
+    command-center tick, one git start each, and every start leaks kernel objects on the
+    Windows laptop. A failed probe is not kept."""
+    key = str(path)
+    cached = _MAIN_CACHE.get(key)
+    if cached is not None:
+        return cached
     probe = subprocess.run(["git", "-C", str(path), "rev-parse", "--path-format=absolute", "--git-common-dir"],
                            capture_output=True, text=True, stdin=subprocess.DEVNULL)
     if probe.returncode or not probe.stdout.strip():
         return path
     common = Path(probe.stdout.strip())
-    return common.parent if common.name == ".git" else path
+    found = common.parent if common.name == ".git" else path
+    _MAIN_CACHE[key] = found
+    return found
+
+
+def clear_main_cache() -> None:
+    _MAIN_CACHE.clear()
 
 
 def inside_worktree(path: Path) -> bool:

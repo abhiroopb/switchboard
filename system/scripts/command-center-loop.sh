@@ -12,7 +12,11 @@
 # during working hours, post-next-up-digest.sh may send one compact, deduped
 # digest every 30 minutes through the shared inject guard. A busy CoS defers
 # delivery to a later loop tick. Pending direct-origin callbacks also retry
-# through report-to-cos.sh. No other loop output enters dispatch-surface chat.
+# through report-to-cos.sh. Held phone alerts past their 10-minute window send
+# CoS one [PHONE PUSH FLUSH] line (cos_phone_push.py flush, rt-000000000208).
+# Callbacks parked in the CoS outbox are typed in once CoS takes input again
+# (cos_outbox.py flush, rt-000000000209).
+# No other loop output enters dispatch-surface chat.
 #
 # Usage:
 #   nohup bash system/scripts/command-center-loop.sh > /tmp/cmd-center-loop.log 2>&1 &
@@ -330,13 +334,51 @@ post_comms_review() {
   fi
 }
 
+# Held phone alerts past the 10-minute push window: a
+# hold starts its own timer, and this is the backstop when that timer died. Sends CoS
+# one [PHONE PUSH FLUSH] line only when a flush is due (away, not quiet hours); every
+# other tick is a no-op with no log line. Kill switch SWITCHBOARD_PHONE_PUSH=off. Never fails
+# the sweep.
+flush_phone_push() {
+  local ts="$1" script="$REPO_ROOT/system/scripts/cos_phone_push.py" output
+  [[ -f "$script" ]] || return 0
+  output="$(cd "$REPO_ROOT" && python3 "$script" flush 2>&1)" || true
+  case "$output" in
+    *'"status": "nothing-held"'*|*'"status": "in-window"'*|*'"status": "already-sent"'*|*'"status": "off"'*|*'"status": "presence-unknown"'*|'') ;;
+    *) echo "[loop $ts] phone push flush: ${output//$'\n'/ }" ;;
+  esac
+  return 0
+}
+
+# Callbacks parked in the CoS outbox (cos_outbox.py, rt-00000000020a and rt-000000000209):
+# each tick types them into CoS once it takes input again. The CoS prompt hook shows them
+# sooner on any CoS prompt; this is the path for a CoS nobody types into. Runs before the
+# report retry, so a parked report proven here is settled before that pass. Logs only
+# when it sent or was refused with lines waiting. Kill switch SWITCHBOARD_COS_OUTBOX_FLUSH=off.
+# Never fails the sweep.
+flush_cos_outbox() {
+  local ts="$1" script="$REPO_ROOT/system/scripts/cos_outbox.py" output
+  [[ "${SWITCHBOARD_COS_OUTBOX_FLUSH:-on}" == "off" ]] && return 0
+  [[ -f "$script" ]] || return 0
+  # One directory check when nothing is parked: no Python per tick on an empty outbox.
+  compgen -G "${SWITCHBOARD_COS_OUTBOX_DIR:-$REPO_ROOT/.state/cos-outbox}/*.json" >/dev/null 2>&1 || return 0
+  output="$(cd "$REPO_ROOT" && python3 "$script" flush 2>&1)" || true
+  case "$output" in
+    *'"status": "empty"'*|'') ;;
+    *) echo "[loop $ts] cos outbox flush: ${output//$'\n'/ }" ;;
+  esac
+  return 0
+}
+
 run_delivery_sweep() {
   local ts
   ts="$(date -u +%Y%m%dT%H%M%SZ)"
   local rc=0
+  flush_cos_outbox "$ts"
   retry_pending_direct_reports "$ts" || rc=1
   post_next_up_digest "$ts" || rc=1
   post_comms_review "$ts" || rc=1
+  flush_phone_push "$ts"
   return "$rc"
 }
 
@@ -344,6 +386,13 @@ run_once() {
   local ts
   ts="$(date -u +%Y%m%dT%H%M%SZ)"
   local snapshot="$HISTORY_DIR/$ts.md"
+
+  # Tick start, before anything that can fail: the
+  # stale-digest alarm reads these to tell a laptop that slept (no ticks) from a
+  # tick that ran and failed (still loop time). One printf, no extra process;
+  # check-digest-staleness.py trims the file.
+  [[ -d "$STATE_DIR/worker-dispatch" ]] || mkdir -p "$STATE_DIR/worker-dispatch"
+  printf '%s\n' "$ts" >> "$STATE_DIR/worker-dispatch/loop-ticks.log" 2>/dev/null || true
 
   if ! python3 "$DIGEST_SCRIPT" --format markdown > "$snapshot.tmp"; then
     echo "[loop $ts] digest script failed" >&2
@@ -389,6 +438,7 @@ run_once() {
     { tick_stamp; DIGEST_STALE_REPO_ROOT="$REPO_ROOT" \
       RUNNING_TASKS_FILE="$STATE_DIR/running-tasks.json" \
       NEXT_UP_STATE_FILE="$STATE_DIR/next-up-post.json" DIGEST_STALE_ALARM_FILE="$STATE_DIR/next-up-stale-alarm.json" \
+      DIGEST_STALE_TICKS_FILE="$STATE_DIR/worker-dispatch/loop-ticks.log" \
       python3 "$REPO_ROOT/system/scripts/check-digest-staleness.py" 2>&1 || true; } >>"$STATE_DIR/worker-dispatch/digest-stale.log"
   fi
 
@@ -556,6 +606,11 @@ for t in stale:
     | tail -n "+$((HISTORY_RETENTION_COUNT + 1))" \
     | xargs -I {} rm -f {}
 }
+
+if [[ "${1:-}" == "--flush-outbox-only" ]]; then
+  flush_cos_outbox "$(date -u +%Y%m%dT%H%M%SZ)"
+  exit $?
+fi
 
 if [[ "${1:-}" == "--retry-reports-only" ]]; then
   retry_pending_direct_reports "$(date -u +%Y%m%dT%H%M%SZ)"

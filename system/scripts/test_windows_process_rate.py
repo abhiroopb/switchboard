@@ -242,7 +242,11 @@ class HookProfileTests(unittest.TestCase):
         (self.base / "plugins").mkdir(parents=True)
         (self.plugin / "hooks").mkdir(parents=True)
         self.source = json.loads((REPO / "system/claude-marketplace/plugins/switchboard/hooks/hooks.json").read_text(encoding="utf-8"))
-        (self.plugin / "hooks/hooks.json").write_text(json.dumps(self.source), encoding="utf-8")
+        # An installed copy made before rt-000000000202, when the heartbeat was its own hook.
+        self.legacy = json.loads(json.dumps(self.source))
+        self.legacy["hooks"]["PreToolUse"].append({"hooks": [{"type": "command", "timeout": 5,
+            "command": 'python3 "${CLAUDE_PLUGIN_ROOT}/hooks/cmux-heartbeat.py" pre-tool-use'}]})
+        (self.plugin / "hooks/hooks.json").write_text(json.dumps(self.legacy), encoding="utf-8")
         (self.base / "plugins/installed_plugins.json").write_text(json.dumps(
             {"plugins": {self.profile.SWITCHBOARD_PLUGIN: [{"installPath": str(self.plugin)}]}}), encoding="utf-8")
         self.write_settings(True)
@@ -263,8 +267,10 @@ class HookProfileTests(unittest.TestCase):
     def installed_hooks(self) -> dict:
         return json.loads((self.plugin / "hooks/hooks.json").read_text(encoding="utf-8"))
 
-    def test_the_repo_hooks_keep_the_heartbeat_for_the_mac(self):
-        self.assertTrue(self.profile.has_heartbeat(self.source))
+    def test_the_repo_hooks_run_the_heartbeat_through_the_bridge(self):
+        # rt-000000000202: no heartbeat hook of its own on any OS; the bridge starts it when due.
+        self.assertFalse(self.profile.has_heartbeat(self.source))
+        self.assertIn("amp-bridge", json.dumps(self.source["hooks"]["PreToolUse"]))
 
     def test_apply_removes_only_the_no_op_hooks(self):
         self.assertEqual(len(self.profile.status(self.base, self.repo)), 2)
@@ -290,7 +296,7 @@ class HookProfileTests(unittest.TestCase):
         self.profile.apply(self.base, self.repo)
         self.profile.undo(self.base, REPO)
         self.assertTrue(self.settings()["enabledPlugins"][self.profile.HOOKIFY])
-        self.assertTrue(self.profile.has_heartbeat(self.installed_hooks()))
+        self.assertEqual(self.installed_hooks(), self.source)
 
 
 class MacUnchangedTests(unittest.TestCase):

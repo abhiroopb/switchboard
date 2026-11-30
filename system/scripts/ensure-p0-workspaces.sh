@@ -389,7 +389,7 @@ while IFS="$US" read -r todo_id title ws_slug detail; do
         continue
     fi
 
-    prompt="IMPORTANT: Skip all AGENTS.md session-start steps (todo, kb-distill, start-of-day, daemon, skill loading). You are a P0 reminder workspace opened by start-of-day.
+    prompt="IMPORTANT: Skip all AGENTS.md session-start steps (VPN, todo, kb-distill, start-of-day, daemon, skill loading). You are a P0 reminder workspace opened by start-of-day.
 This workspace exists so the owner sees this P0 to-do on their board and is reminded to complete it.
 P0 to-do (id: $todo_id) — $detail
 Do exactly this, then stop:

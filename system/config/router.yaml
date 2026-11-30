@@ -17,10 +17,9 @@ router:
 # workers stay ultra. cmux-helpers.sh cos_mode_trial_mode reads this and
 # resolve_agent_mode applies it in place of the ultra floor for switchboard only.
 # The mode is fixed at launch, so the trial starts with the first CoS launch
-# inside the window (start-day on the `start` day) and CoS floors back to ultra on
-# the next launch after `end`. Compare per-call latency in
-# ~/.agents/.amp-plugin-logs/ (plugin event logs) for the trial day against the
-# prior working day before extending. Kill switch: SWITCHBOARD_COS_MODE_TRIAL_DISABLED=1.
+# inside the window and CoS floors back to ultra on the next launch after `end`.
+# Compare per-call latency for the trial day against the prior working day
+# before extending. Kill switch: SWITCHBOARD_COS_MODE_TRIAL_DISABLED=1.
 cos_mode_trial:
   mode: high
   start: 2026-10-30
@@ -186,7 +185,7 @@ dispatch:
   # A hung tool call can show a spinner forever, so the idle nudge alone never
   # catches it. 0 disables.
   wedged_hours: 2
-  # Quiet workstreams. A done, cancelled or deferred report
+  # Quiet workstreams: their done reports stay out of CoS. A done, cancelled or deferred report
   # with origin cos from a workstream listed here is logged (report log,
   # ledger row marked delivered, CONTEXT close-out line) and never sent to
   # CoS, neither as a direct line nor in the next-up digest Updates section.

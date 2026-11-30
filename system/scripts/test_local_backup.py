@@ -879,6 +879,157 @@ class Health(Scratch):
         self.assertEqual(lb.read_state(self.repo)["last_status"], "failed")
 
 
+class IfDue(Scratch):
+    """The schedule fires at 02:30 and after each sign-in; run --if-due keeps one full copy a day."""
+
+    def run_cli(self, *extra: str) -> tuple[int, dict]:
+        out = io.StringIO()
+        with mock.patch("sys.stdout", new=out):
+            code = lb.main(["--repo", str(self.repo), "--home", str(self.home), "--host", "testhost",
+                            "run", "--if-due", "--date", "2026-11-21", "--no-alert", *extra])
+        return code, json.loads(out.getvalue())
+
+    def test_a_day_with_no_copy_is_due(self) -> None:
+        self.assertIsNone(lb.not_due_reason(self.repo, "testhost", "2026-11-21"))
+        code, result = self.run_cli()
+        self.assertEqual((code, result["status"]), (0, "ok"))
+        self.assertTrue((self.repo / "local/backups/testhost/2026-11-21/manifest.json").exists())
+
+    def test_a_second_trigger_the_same_day_does_nothing(self) -> None:
+        self.backup("2026-11-21")
+        before = lb.read_state(self.repo)
+        code, result = self.run_cli()
+        self.assertEqual((code, result["status"]), (0, "skipped"))
+        self.assertIn("already exists", result["reason"])
+        self.assertEqual(lb.read_state(self.repo), before)
+
+    def test_yesterdays_copy_does_not_count(self) -> None:
+        self.backup("2026-11-20")
+        self.assertIsNone(lb.not_due_reason(self.repo, "testhost", "2026-11-21"))
+
+    def test_a_partial_or_broken_copy_is_due(self) -> None:
+        folder = self.backup("2026-11-21")
+        manifest = lb.read_manifest(folder)
+        manifest["partial"] = True
+        (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        self.assertIsNone(lb.not_due_reason(self.repo, "testhost", "2026-11-21"))
+        (folder / "manifest.json").write_text("{not json", encoding="utf-8")
+        self.assertIsNone(lb.not_due_reason(self.repo, "testhost", "2026-11-21"))
+
+    def test_a_live_run_is_left_alone_and_nothing_fails(self) -> None:
+        host_dir = self.repo / "local/backups/testhost"
+        host_dir.mkdir(parents=True)
+        (host_dir / ".run.lock").write_text("")
+        code, result = self.run_cli()
+        self.assertEqual((code, result["status"]), (0, "skipped"))
+        self.assertEqual(result["reason"], "another backup is running")
+        self.assertNotIn("last_status", lb.read_state(self.repo))
+
+    def test_a_lock_left_by_a_killed_run_does_not_block(self) -> None:
+        host_dir = self.repo / "local/backups/testhost"
+        host_dir.mkdir(parents=True)
+        lock = host_dir / ".run.lock"
+        lock.write_text("")
+        old = time.time() - (lb.LOCK_STALE_HOURS + 1) * 3600
+        os.utime(lock, (old, old))
+        code, result = self.run_cli()
+        self.assertEqual((code, result["status"]), (0, "ok"))
+        self.assertFalse(lock.exists())
+
+    def test_a_copy_that_fails_its_check_is_due(self) -> None:
+        folder = self.backup("2026-11-21")
+        (folder / "claude.zip").unlink()
+        self.assertIsNone(lb.not_due_reason(self.repo, "testhost", "2026-11-21"))
+
+    def test_a_lock_whose_run_was_killed_is_not_live(self) -> None:
+        host_dir = self.repo / "local/backups/testhost"
+        host_dir.mkdir(parents=True)
+        gone = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"],
+                              capture_output=True, text=True, check=True).stdout.strip()
+        (host_dir / ".run.lock").write_text(f"{gone} 2026-11-21T10:30:00+00:00\n")
+        self.assertFalse(lb.lock_is_live(host_dir))
+        code, result = self.run_cli()
+        self.assertEqual((code, result["status"]), (0, "ok"))
+
+    def test_the_lock_names_the_running_process(self) -> None:
+        host_dir = self.repo / "local/backups/testhost"
+        host_dir.mkdir(parents=True)
+        lock = lb.take_lock(host_dir)
+        self.assertEqual(lock.read_text().split()[0], str(os.getpid()))
+        self.assertTrue(lb.lock_is_live(host_dir))
+        lock.unlink()
+
+    def test_plain_run_still_replaces_todays_copy(self) -> None:
+        self.backup("2026-11-21")
+        out = io.StringIO()
+        with mock.patch("sys.stdout", new=out):
+            code = lb.main(["--repo", str(self.repo), "--home", str(self.home), "--host", "testhost",
+                            "run", "--date", "2026-11-21", "--no-alert"])
+        self.assertEqual((code, json.loads(out.getvalue())["status"]), (0, "ok"))
+
+    def test_the_windows_task_runs_if_due_at_0230_and_after_sign_in(self) -> None:
+        text = (ROOT / "system/windows/register-scheduled-tasks.ps1").read_text(encoding="utf-8")
+        line = next(l for l in text.splitlines() if 'Label = "com.switchboard.local-backup"' in l)
+        self.assertIn('local_backup.py run --if-due"', line)
+        self.assertIn('At = "02:30"', line)
+        self.assertIn('CatchUpAtLogOn = "PT10M"', line)
+        register = text[text.index("$trigger = @(Task-Trigger $job)"):text.index("Register-ScheduledTask -TaskName $name")]
+        self.assertIn("-AtLogOn -User", register)
+        self.assertIn("$trigger += $catchUp", register)
+
+    def test_the_mac_agent_runs_if_due_at_load(self) -> None:
+        text = (ROOT / "system/launchd/com.switchboard.local-backup.plist").read_text(encoding="utf-8")
+        self.assertIn("<string>--if-due</string>", text)
+        self.assertRegex(text, r"<key>RunAtLoad</key>\s*<true/>")
+
+
+class HealthWhileRunning(Health):
+    def lock(self, at: datetime) -> Path:
+        lock = self.repo / "local/backups/testhost/.run.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text("")
+        os.utime(lock, (at.timestamp(), at.timestamp()))
+        return lock
+
+    def test_an_old_copy_being_replaced_reads_running_and_stays_quiet(self) -> None:
+        self.backup()
+        finished = lb.parse_iso(lb.read_manifest(self.repo / "local/backups/testhost/2026-11-08")["finished_at"])
+        woke = finished + timedelta(hours=129)
+        lock = self.lock(woke - timedelta(minutes=4))
+        report = self.check(now=woke)
+        self.assertEqual(report["status"], "running")
+        self.assertEqual(self.sent, [])
+        lock.unlink()
+        self.assertEqual(self.check(now=woke)["status"], "stale")
+        self.assertEqual(len(self.sent), 1)
+
+    def test_a_lock_over_six_hours_old_still_alerts(self) -> None:
+        self.backup()
+        finished = lb.parse_iso(lb.read_manifest(self.repo / "local/backups/testhost/2026-11-08")["finished_at"])
+        now = finished + timedelta(hours=60)
+        self.lock(now - timedelta(hours=lb.LOCK_STALE_HOURS + 1))
+        self.assertEqual(self.check(now=now)["status"], "stale")
+        self.assertEqual(len(self.sent), 1)
+
+    def test_first_run_in_progress_after_48_hours_is_running(self) -> None:
+        start = lb.now_utc()
+        self.check(now=start)
+        later = start + timedelta(hours=49)
+        self.lock(later)
+        self.assertEqual(self.check(now=later)["status"], "running")
+        self.assertEqual(self.sent, [])
+
+    def test_health_cli_exits_zero_while_running(self) -> None:
+        self.backup()
+        finished = lb.parse_iso(lb.read_manifest(self.repo / "local/backups/testhost/2026-11-08")["finished_at"])
+        later = finished + timedelta(hours=72)
+        self.lock(later)
+        with mock.patch.object(lb, "now_utc", return_value=later), mock.patch("sys.stdout", new=io.StringIO()) as out:
+            code = lb.main(["--repo", str(self.repo), "--host", "testhost", "health"])
+        self.assertEqual(json.loads(out.getvalue())["status"], "running")
+        self.assertEqual(code, 0)
+
+
 def load_installer():
     spec = importlib.util.spec_from_file_location("kit_install_under_test", INSTALL_PY)
     module = importlib.util.module_from_spec(spec)
@@ -1258,6 +1409,21 @@ class OwnerFiles(Scratch):
         members = self.owner_members(self.backup())
         self.assertEqual(members["skills/private-one/SKILL.md"], b"---\nname: private-one\n---\n")
         self.assertEqual(members["skills/private-one/scripts/tool.py"], b"print('x')\n")
+
+    def test_skill_settings_stay_out_of_every_backup(self) -> None:
+        # Account Security item 4: the private skills read their values from
+        # local/skill-settings.json so the nightly copies no longer carry them. Wrong impl: someone adds
+        # it to OWNER_PATHS, or walks all of local/, and every dated backup holds the values again.
+        write(self.owner / "skill-settings.json", '{"schema": 1, "demo": {"acct": "000111222333"}}\n', self.old)
+        write(self.owner / "skills/private-one/SKILL.md", "---\nname: private-one\n---\n", self.old)
+        self.assertNotIn("skill-settings.json", lb.OWNER_PATHS)
+        names = [rel for rel, _, _ in lb.walk(self.owner, lb.OWNER_PATHS)]
+        self.assertNotIn("skill-settings.json", names)
+        backup = self.backup()
+        self.assertNotIn("skill-settings.json", self.owner_members(backup))
+        self.assertIn("skills/private-one/SKILL.md", self.owner_members(backup))
+        for archive in backup.glob("*.zip"):
+            self.assertFalse([m for m in self.members(backup, archive.name) if m.endswith("skill-settings.json")], archive.name)
 
     def test_an_identifier_in_a_private_skill_is_not_dropped(self) -> None:
         # An account number and a street have no token shape, and the SSN shape is generic in a

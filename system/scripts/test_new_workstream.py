@@ -24,6 +24,17 @@ spec = importlib.util.spec_from_file_location("new_workstream", SCRIPT)
 nw = importlib.util.module_from_spec(spec)
 assert spec.loader is not None
 spec.loader.exec_module(nw)
+# No machine's blocked-word list changes these results; BlockedWordTest sets its own.
+# Applied only while this module's tests run, never left for another suite.
+_NO_BLOCKED_LIST = patch.dict(os.environ, {nw.BLOCKED_WORDS_ENV: ""})
+
+
+def setUpModule() -> None:
+    _NO_BLOCKED_LIST.start()
+
+
+def tearDownModule() -> None:
+    _NO_BLOCKED_LIST.stop()
 
 INCIDENT_PROMPT = ("Can you create a doc and help me fill this out: "
                    "https://example.slack.com/archives/C0AAAAAAAA/p1700000000000100")
@@ -286,8 +297,8 @@ class DispatchPreambleTest(unittest.TestCase):
 
     def test_thin_quote_falls_back_to_the_context(self) -> None:
         # "Can you go ahead and fix this?" carries no topic; the context after it does.
-        ask = 'the owner (2000-01-01, CoS): "Can you go ahead and fix this?" Garden swap rollout plan.'
-        self.assertEqual(nw.derive_name(ask, fetch=False)[1], "garden-swap-rollout")
+        ask = 'the owner (2000-01-01, CoS): "Can you go ahead and fix this?" Offline payments rollout plan.'
+        self.assertEqual(nw.derive_name(ask, fetch=False)[1], "offline-payments-rollout")
 
     def test_failure_filler_is_not_a_topic(self) -> None:
         name, slug, _ = nw.derive_name("Looks like it failed: https://linear.app/acme/issue/ENG-1/x", fetch=False)
@@ -311,6 +322,204 @@ class CliTest(unittest.TestCase):
                                 capture_output=True, text=True, env=env, timeout=60)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("words", result.stderr)
+
+    def run_dry(self, *args: str):
+        import subprocess
+        env = dict(os.environ, **{nw.OFFLINE_ENV: "1"})
+        return subprocess.run([sys.executable, str(SCRIPT), "--json", "--dry-run", "--no-fetch", *args],
+                              capture_output=True, text=True, env=env, timeout=60)
+
+    def test_refused_name_gives_the_reason_not_the_usage(self) -> None:
+        # rt-00000000020c: argparse printed its usage block first, dispatch.py kept the first
+        # 200 characters, and the log read "usage: new-workstream.py ..." with no reason.
+        result = self.run_dry("--name", "docs.google.com", "--", "Fix the photo backup")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertNotIn("usage:", result.stderr)
+        self.assertIn("is a URL (a dotted domain)", result.stderr.splitlines()[0])
+        payload = json.loads(result.stdout.strip().splitlines()[-1])
+        self.assertIn("is a URL (a dotted domain)", payload["error"])
+        self.assertFalse(payload["created"])
+
+    def test_product_name_is_planned_and_a_leading_dash_prompt_is_the_ask(self) -> None:
+        result = self.run_dry("--name", "google-calendar-export", "--", "- Where the folder lives")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout.strip().splitlines()[-1])
+        self.assertEqual((payload["slug"], payload["name"]), ("google-calendar-export", "Google Calendar Export"))
+
+
+class ProductNameTest(unittest.TestCase):
+    """"Workstream: google-calendar-export" failed with "contains URL
+    fragments (google)" and the task queued under a hash placeholder. Product names are topic
+    words; URL plumbing and hostname order (docs.google.com, acme.slack.com) still fail."""
+
+    def test_product_names_pass(self) -> None:
+        for slug in ("google-calendar-export", "google-docs-cleanup", "google-drive", "google-sheets-budget",
+                     "slack-export", "github-actions", "jira-cleanup", "figma-plugin", "notion-import",
+                     "slack-github-sync", "google-slack-bridge", "github-docs"):
+            self.assertEqual(nw.validate_slug(slug, explicit=True), (True, "ok"), slug)
+            self.assertEqual(nw.kebab_name(slug), slug)
+            self.assertFalse(nw.validate_slug(slug)[0], f"a derived name keeps the strict rule: {slug}")
+
+    def test_hostname_order_passes_explicit_but_not_derived(self) -> None:
+        # only what a web address has fails an explicit name.
+        for slug in ("docs-google-thread", "docs-google-com", "acme-slack-thread", "drive-google",
+                     "linear-app", "github-pull", "slack-archives-thread"):
+            self.assertEqual(nw.validate_slug(slug, explicit=True), (True, "ok"), slug)
+            self.assertEqual(nw.kebab_name(slug), slug)
+            self.assertFalse(nw.validate_slug(slug)[0], f"a derived name keeps the strict rule: {slug}")
+        with self.assertRaises(nw.NameError_):
+            nw.kebab_name("www-example")
+
+    def test_derived_name_never_leads_with_the_carrier(self) -> None:
+        # The DispatchPreambleTest fixture ("Looks like it failed: <Slack DM>") must not become slack-failed-route.
+        name, slug, quality = nw.derive_name("Looks like the Slack DM route failed again", fetch=False)
+        self.assertNotIn("slack", slug.split("-"), slug)
+
+    def test_ask_with_a_doc_link_still_ignores_the_host(self) -> None:
+        name, slug, quality = nw.derive_name("Photos backup is broken https://docs.google.com/document/d/abc/edit",
+                                             fetch=False)
+        self.assertNotIn("google", slug.split("-"))
+        self.assertNotIn("docs", slug.split("-"))
+
+
+class ExplicitOrdinaryWordsTest(unittest.TestCase):
+    """"Workstream: offline-media-app" failed with "contains URL
+    fragments (app)" and the router sent the ask to example-notes. An explicit name fails only on
+    a URL shape: a scheme, a host with a dot, a query, a path, or URL plumbing in URL order.
+    Ordinary words pass; a name derived from free text keeps the strict rule."""
+
+    ORDINARY = ("offline-media-app", "web-app", "docs-site", "landing-page", "site-redesign", "page-builder",
+                "slack-app", "github-issues-triage", "acme-co", "net-worth", "view-tracking", "photo-edit-history",
+                "media-pages", "tree-planting", "stale-pull-requests", "design-file", "http-caching",
+                "html-email-templates", "github-commit-signing")
+
+    def test_ordinary_words_pass_an_explicit_name(self) -> None:
+        for slug in self.ORDINARY:
+            self.assertEqual(nw.validate_slug(slug, explicit=True), (True, "ok"), slug)
+            self.assertEqual(nw.kebab_name(slug), slug)
+
+    def test_a_derived_name_keeps_the_strict_rule(self) -> None:
+        for slug in ("offline-media-app", "web-app", "media-pages", "github-issues-triage", "photo-edit-history"):
+            ok, reason = nw.validate_slug(slug)
+            self.assertFalse(ok, slug)
+            self.assertIn("contains URL fragments", reason, slug)
+
+    def test_slug_form_url_words_pass_an_explicit_name(self) -> None:
+        # 
+        for slug in ("slack-archives-cleanup", "docs-view-redesign", "docs-google", "github-pull", "linear-app",
+                     "notion-so", "media-com", "https-offline-media", "google-document-d", "docs-edit",
+                     "thread-p1730000000"):
+            self.assertEqual(nw.validate_slug(slug, explicit=True), (True, "ok"), slug)
+            self.assertEqual(nw.kebab_name(slug), slug)
+        for slug in ("slack-archives-cleanup", "docs-view-redesign", "docs-google", "github-pull", "linear-app",
+                     "notion-so"):
+            self.assertFalse(nw.validate_slug(slug)[0], f"a derived name keeps the strict rule: {slug}")
+
+    def test_a_raw_url_name_is_refused_as_a_url(self) -> None:
+        for text, shape in (("https://linear.app/team/issue", "a URL scheme"), ("http://example", "a URL scheme"),
+                            ("www.example.org", "the word www"), ("www-example", "the word www"),
+                            ("docs.google.com", "a dotted domain"), ("linear.app/team/issue", "a dotted domain"),
+                            ("notion.so", "a dotted domain"), ("Claude.ai rollout", "a dotted domain"),
+                            ("photos?usp=sharing", "a URL query or path character"),
+                            ("team/issue", "a URL query or path character"),
+                            ("CI/CD pipeline", "a URL query or path character"),
+                            ("budget#q3", "a URL query or path character"),
+                            ("a&b", "a URL query or path character"), ("k=v", "a URL query or path character")):
+            with self.assertRaises(nw.NameError_, msg=text) as ctx:
+                nw.kebab_name(text)
+            self.assertIn(f"is a URL ({shape})", str(ctx.exception), text)
+
+    def test_names_without_a_web_address_shape_pass(self) -> None:
+        # A dot before a digit is a version, never a domain; www inside a word is not www.
+        for text, slug in (("Notely v1.7", "notely-v1-7"), ("Offline Media App", "offline-media-app"),
+                           ("Release 2.0", "release-2-0"), ("awww moments", "awww-moments")):
+            self.assertEqual(nw.kebab_name(text), slug, text)
+
+    def test_cli_plans_the_incident_name(self) -> None:
+        result = CliTest.run_dry(self, "--name", "offline-media-app", "--", "Build the offline media app")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout.strip().splitlines()[-1])
+        self.assertEqual((payload["slug"], payload["name"]), ("offline-media-app", "Offline Media App"))
+
+
+class BlockedWordTest(unittest.TestCase):
+    """workstream names never hold the owner's blocked words (employer
+    names). The list lives in system/config/workstream-blocked-words.txt (kit, generic) and
+    the gitignored local/workstream-blocked-words.txt; these tests use invented words."""
+
+    def setUp(self) -> None:
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.kit = Path(self.tmp.name) / "kit.txt"
+        self.local = Path(self.tmp.name) / "local.txt"
+        self.kit.write_text("# generic list\nzorblax  # trailing comment\n", encoding="utf-8")
+        self.local.write_text("# owner list\nAcmecorp\n\nqx\n", encoding="utf-8")
+        env = patch.dict(os.environ, {nw.BLOCKED_WORDS_ENV: os.pathsep.join([str(self.kit), str(self.local)])})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_both_lists_are_read_lowercase_with_comments(self) -> None:
+        self.assertEqual(nw.blocked_words(), {"zorblax", "acmecorp", "qx"})
+
+    def test_default_paths_are_the_kit_and_local_lists(self) -> None:
+        self.assertEqual([p.relative_to(nw.REPO_ROOT).as_posix() for p in nw.BLOCKED_WORD_FILES],
+                         ["system/config/workstream-blocked-words.txt", "local/workstream-blocked-words.txt"])
+        missing = Path(self.tmp.name) / "missing.txt"
+        with patch.dict(os.environ), patch.object(nw, "BLOCKED_WORD_FILES", (self.kit, missing)):
+            os.environ.pop(nw.BLOCKED_WORDS_ENV)
+            self.assertEqual(nw.blocked_words(), {"zorblax"}, "a missing list is empty, never an error")
+
+    def test_explicit_name_with_a_blocked_word_is_refused(self) -> None:
+        for text, word in (("acmecorp-launch", "acmecorp"), ("Acmecorp Launch", "acmecorp"), ("qx-tools", "qx"),
+                           ("holiday-zorblax", "zorblax")):
+            with self.assertRaises(nw.NameError_, msg=text) as ctx:
+                nw.kebab_name(text)
+            self.assertIn(f"contains a blocked word ({word})", str(ctx.exception), text)
+
+    def test_a_byte_order_mark_never_hides_the_first_word(self) -> None:
+        # PowerShell 5.1 "Set-Content -Encoding utf8" writes one.
+        self.local.write_bytes(b"\xef\xbb\xbfacmecorp\r\nqx\r\n")
+        self.assertIn("acmecorp", nw.blocked_words())
+        with self.assertRaises(nw.NameError_):
+            nw.kebab_name("acmecorp-launch")
+
+    def test_a_long_name_names_its_blocked_word_first(self) -> None:
+        ok, reason = nw.validate_slug("acmecorp-holiday-party-plan", explicit=True)
+        self.assertFalse(ok)
+        self.assertIn("contains a blocked word (acmecorp)", reason)
+
+    def test_a_blocked_word_joined_by_ampersand_is_dropped(self) -> None:
+        name, slug, quality = nw.derive_name("Plan the Acmecorp&Co holiday party", fetch=False)
+        self.assertEqual((slug, quality), ("holiday-party", "ask"))
+        name, slug, quality = nw.derive_name("Review this https://example.com/doc", fetch=False,
+                                             titles=["Acmecorp&Co Holiday Party"])
+        self.assertEqual((slug, quality), ("holiday-party", "source"))
+
+    def test_a_blocked_word_inside_another_word_passes(self) -> None:
+        for slug in ("acmecorpus-notes", "qxr-tools", "squad-planning"):
+            self.assertEqual(nw.kebab_name(slug), slug)
+
+    def test_derived_name_drops_the_blocked_word(self) -> None:
+        name, slug, quality = nw.derive_name("Plan the Acmecorp holiday party", fetch=False)
+        self.assertEqual((name, slug, quality), ("Holiday Party", "holiday-party", "ask"))
+        name, slug, quality = nw.derive_name("Qx offline payments rollout", fetch=False)
+        self.assertNotIn("qx", slug.split("-"))
+        self.assertTrue(nw.validate_slug(slug)[0], slug)
+
+    def test_source_title_drops_the_blocked_word(self) -> None:
+        name, slug, quality = nw.derive_name("Review this https://example.com/doc", fetch=False,
+                                             titles=["Acmecorp Holiday Launch Guide"])
+        self.assertEqual((name, slug, quality), ("Holiday Launch", "holiday-launch", "source"))
+
+    def test_derived_name_of_only_blocked_words_falls_to_the_placeholder(self) -> None:
+        name, slug, quality = nw.derive_name("Acmecorp qx", fetch=False)
+        self.assertEqual(quality, "hash", slug)
+
+    def test_cli_refuses_a_blocked_explicit_name(self) -> None:
+        result = CliTest.run_dry(self, "--name", "acmecorp-launch", "--", "Plan the launch")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("contains a blocked word (acmecorp)", result.stderr.splitlines()[0])
 
 
 class StrayWorkstreamNameTest(unittest.TestCase):
@@ -391,8 +600,8 @@ class PersonalAskNameTest(unittest.TestCase):
 
 class ScaffoldPrivacyTest(unittest.TestCase):
     """Tracked scaffold files hold no ask text; the verbatim ask goes to the
-    gitignored private/ folder, so a scaffold never publishes a network name.
-    Every value here is invented."""
+    gitignored private/ folder (rt-00000000022e: a scaffold once published a
+    network name). Every value here is invented."""
 
     SSID = "Zorblaxnet"
     ASK = ("Workstream: flyer-printer\nI join the Zorblaxnet network at the library, print the flyer, "

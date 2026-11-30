@@ -457,6 +457,27 @@ else
   OWNER_BROWSER_PY="$ROOT/system/scripts/owner_browser.py"
   command -v cygpath >/dev/null 2>&1 && OWNER_BROWSER_PY="$(cygpath -m "$OWNER_BROWSER_PY")"
   owner_browser="$(python3 "$OWNER_BROWSER_PY" mode 2>/dev/null || echo off)"
+  # Windows: each browser entry runs behind lazy_mcp.py, which answers the tool list from a
+  # cache and starts the real server on the first tool call (rt-000000000218:
+  # three servers per session cost about 400 MB on a 16 GB laptop, and most sessions never
+  # browse). SWITCHBOARD_LAZY_MCP=off at install time registers them without it.
+  LAZY_MCP_PY="$ROOT/system/scripts/lazy_mcp.py"
+  command -v cygpath >/dev/null 2>&1 && LAZY_MCP_PY="$(cygpath -m "$LAZY_MCP_PY")"
+  if [ "$OS" = windows ] && [ "${SWITCHBOARD_LAZY_MCP:-on}" != off ]; then lazy_on=1; else lazy_on=0; fi
+  LAZY_ARGS=()
+  lazy_for() {
+    if [ "$lazy_on" = 1 ]; then LAZY_ARGS=(python3 "$LAZY_MCP_PY" --name "$1" --); else LAZY_ARGS=(); fi
+  }
+  if [ "$CLAUDE_CLI_STUCK" != 1 ]; then
+    for lazy_name in chrome-devtools chrome-devtools-owner chrome-devtools-headless; do
+      lazy_spec="$(claude_cli mcp get "$lazy_name" 2>/dev/null)" || continue
+      if printf '%s' "$lazy_spec" | grep -q -- 'lazy_mcp.py'; then has_lazy=1; else has_lazy=0; fi
+      if [ "$has_lazy" != "$lazy_on" ]; then
+        note "$lazy_name: first-call loading goes $([ "$lazy_on" = 1 ] && echo on || echo off); replacing it"
+        run claude_cli mcp remove -s user "$lazy_name" || note "$lazy_name remove failed; fix by hand: claude mcp remove -s user $lazy_name"
+      fi
+    done
+  fi
   # A chrome-devtools entry that does not match this machine's rule (for example
   # --browserUrl=http://127.0.0.1:9222, which attaches to whatever browser holds
   # that port) breaks the browser policy, so replace it.
@@ -480,15 +501,19 @@ else
   fi
   if command -v npx >/dev/null 2>&1; then
     if [ "$owner_browser" = off ]; then
-      mcp_add chrome-devtools -e CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS=1 -- \
+      lazy_for chrome-devtools
+      mcp_add chrome-devtools -e CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS=1 -- ${LAZY_ARGS[@]+"${LAZY_ARGS[@]}"} \
         npx --yes "chrome-devtools-mcp@$CHROME_DEVTOOLS_MCP_VERSION" --headless=true \
         "--userDataDir=$HOME_DIR/.cache/chrome-devtools-mcp/chrome-profile" --no-usage-statistics --no-performance-crux
     else
-      mcp_add chrome-devtools -e CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS=1 -- \
+      lazy_for chrome-devtools
+      mcp_add chrome-devtools -e CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS=1 -- ${LAZY_ARGS[@]+"${LAZY_ARGS[@]}"} \
         python3 "$OWNER_BROWSER_PY" proxy --profile agent --mcp-version "$CHROME_DEVTOOLS_MCP_VERSION"
-      mcp_add chrome-devtools-owner -e CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS=1 -- \
+      lazy_for chrome-devtools-owner
+      mcp_add chrome-devtools-owner -e CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS=1 -- ${LAZY_ARGS[@]+"${LAZY_ARGS[@]}"} \
         python3 "$OWNER_BROWSER_PY" proxy --profile owner --mcp-version "$CHROME_DEVTOOLS_MCP_VERSION"
-      mcp_add chrome-devtools-headless -e CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS=1 -- \
+      lazy_for chrome-devtools-headless
+      mcp_add chrome-devtools-headless -e CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS=1 -- ${LAZY_ARGS[@]+"${LAZY_ARGS[@]}"} \
         npx --yes "chrome-devtools-mcp@$CHROME_DEVTOOLS_MCP_VERSION" --headless=true \
         "--userDataDir=$HOME_DIR/.cache/chrome-devtools-mcp/chrome-profile" --no-usage-statistics --no-performance-crux
     fi

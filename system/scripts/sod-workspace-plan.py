@@ -461,7 +461,8 @@ def github_todo_not_asked(
 ) -> dict[str, Any] | None:
     """A review-framed GitHub to-do whose live PR does not request the owner's review.
 
-    Nothing asks the owner to review a PR unless they were explicitly asked. ``live`` is the verdict ``github_todo_resolved`` already fetched for
+    the owner: nothing asks the owner to review a PR unless they were explicitly
+    asked. ``live`` is the verdict ``github_todo_resolved`` already fetched for
     this to-do; when the PR is still open and ``reply_check.review_ask_status``
     says ``not-asked`` (author, team fan-out, nobody requested them) the to-do is
     dropped from the seed and listed for relabeling. ``unverified`` (no live

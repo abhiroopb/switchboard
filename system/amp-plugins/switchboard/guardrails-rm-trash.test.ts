@@ -213,8 +213,8 @@ test('Windows: a delete that cannot be rewritten is rejected, never confirmed in
   }
 })
 
-// `sd=<session scratchpad>; … > $sd/q.json` passes the CoS delivery gate only
-// when the gate resolves the variable.
+// CoS steer 3: `sd=<session scratchpad>; … > $sd/q.json` hit the CoS delivery
+// gate because the gate did not resolve the variable.
 const SCRATCH = '/private/tmp/claude-501/-Users-tester-Development-switchboard/0f1e2d3c/scratchpad'
 
 test('CoS steer 3: the delivery gate resolves variables the command assigns', async () => {

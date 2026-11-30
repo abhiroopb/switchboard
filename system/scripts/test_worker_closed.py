@@ -220,6 +220,67 @@ class AllowedBash(unittest.TestCase):
         self.assertFalse(self.ok("bash system/scripts/report-to-cos.sh --task-id"))
 
 
+class MainCheckoutRoot(unittest.TestCase):
+    """A Mac worker's hooks get SWITCHBOARD_WORKTREE but no SWITCHBOARD_ROOT, and the worker retries main's
+    report-to-cos.sh: the main checkout that owns the worktree must be trusted, and nothing else."""
+
+    def setUp(self):
+        self.saved = {k: os.environ.get(k) for k in ("SWITCHBOARD_REPO", "SWITCHBOARD_ROOT", "SWITCHBOARD_WORKTREE")}
+        for k in self.saved:
+            os.environ.pop(k, None)
+        self.tmp = Path(tempfile.mkdtemp())
+        self.main = self.tmp / "switchboard"
+        (self.main / ".git" / "worktrees" / "rt-aaaa").mkdir(parents=True)
+        self.wt = self.tmp / "worktrees" / "rt-aaaa"
+        self.wt.mkdir(parents=True)
+        (self.wt / ".git").write_text(f"gitdir: {(self.main / '.git' / 'worktrees' / 'rt-aaaa').as_posix()}\n",
+                                      encoding="utf-8")
+        os.environ["SWITCHBOARD_WORKTREE"] = self.wt.as_posix()
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+        for k, v in self.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def cmd(self, root):
+        return f"bash {Path(root).as_posix()}/system/scripts/report-to-cos.sh --task-id rt-aaaa --status done 'x'"
+
+    def test_main_of_worktree_passes_without_root_env(self):
+        self.assertTrue(wc.allowed_bash(self.cmd(self.main), "rt-aaaa", ""))
+        self.assertTrue(wc.allowed_bash(self.cmd(self.wt), "rt-aaaa", ""))
+
+    def test_other_folders_still_refused(self):
+        self.assertFalse(wc.allowed_bash(self.cmd(self.tmp), "rt-aaaa", ""))
+        self.assertFalse(wc.allowed_bash(self.cmd(self.tmp / "evil"), "rt-aaaa", ""))
+
+    def test_odd_git_files_name_no_main(self):
+        for text in ("", "not a gitdir line\n", f"gitdir: {(self.tmp / 'elsewhere').as_posix()}\n",
+                     f"gitdir: {(self.tmp / 'x' / 'worktrees' / 'rt-aaaa').as_posix()}\n"):
+            with self.subTest(text=text):
+                (self.wt / ".git").write_text(text, encoding="utf-8")
+                self.assertEqual(wc.main_checkout_of(str(self.wt)), "")
+                self.assertFalse(wc.allowed_bash(self.cmd(self.main), "rt-aaaa", ""))
+
+    def test_main_without_git_dir_is_not_trusted(self):
+        import shutil
+        shutil.rmtree(self.main / ".git")
+        self.assertEqual(wc.main_checkout_of(str(self.wt)), "")
+
+    def test_relative_gitdir_resolves(self):
+        rel = os.path.relpath(self.main / ".git" / "worktrees" / "rt-aaaa", self.wt)
+        (self.wt / ".git").write_text(f"gitdir: {rel}\n", encoding="utf-8")
+        self.assertTrue(wc.allowed_bash(self.cmd(self.main), "rt-aaaa", ""))
+
+    def test_no_worktree_file_keeps_old_behavior(self):
+        (self.wt / ".git").unlink()
+        self.assertFalse(wc.allowed_bash(self.cmd(self.main), "rt-aaaa", ""))
+        self.assertTrue(wc.allowed_bash(self.cmd(self.wt), "rt-aaaa", ""))
+
+
 class HookRun(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="worker-closed-test-"))
@@ -436,7 +497,6 @@ class BridgeWiring(unittest.TestCase):
         self.assertIn("import('./worker-closed-gate')", bridge)   # dynamic: a half-synced copy keeps working
         self.assertIn("resolve(import.meta.dir, 'worker-closed.py')", bridge)
         call = bridge.index("workerClosed(kind,")
-        self.assertLess(call, bridge.index("if (interviewFastPath(kind"))
         self.assertLess(call, bridge.index("if (heartbeatOnly(kind"))
 
     def test_bridge_hooks_cover_both_events(self):

@@ -24,7 +24,7 @@ const SEED_PROMPT = [
   'You are a focused workspace launched by start-day.sh. Go straight to the task below.',
   'Agent-mode routing: ultra is the default for every switchboard thread.',
   'Review-surface contract: any deliverable the owner must review is a Markdown note inside the switchboard Obsidian vault (the repo root).',
-  'Start-of-day seed for Recipe Search on 2026-10-15. This turn is the seed note only.',
+  'Start-of-day seed for Search Quality. This turn is the seed note only.',
 ].join(' ')
 
 const WORKER_PROMPT = [

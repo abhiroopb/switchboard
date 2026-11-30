@@ -19,8 +19,8 @@
 //   agent.end    → final heartbeat; tasks the ledger reports as terminal or
 //                  fenced out (_stale_attempt) are dropped from tracking.
 //
-// Late ack: a handoff that arrives as a steer during boot does not fire
-// another agent.start. Guarded TUI handoffs now defer
+// Late ack (2026-09-08, live E2E defect C): handoffs that arrived as a steer
+// during boot did not fire another agent.start. Guarded TUI handoffs now defer
 // while busy, including legacy allow-busy sends. A pending
 // handoff is not task receipt: ack occurs when Amp processes the user turn.
 // Retain the late scan for deliberate native same-task steering and older

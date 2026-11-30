@@ -11,7 +11,13 @@
         <string>python3</string>
         <string>{{SWITCHBOARD_ROOT}}/system/scripts/local_backup.py</string>
         <string>run</string>
+        <string>--if-due</string>
     </array>
+
+    <!-- Also at login, so a night with nobody logged in still gets a copy; --if-due
+         skips when today's copy exists. -->
+    <key>RunAtLoad</key>
+    <true/>
 
     <key>StartCalendarInterval</key>
     <dict>

@@ -30,9 +30,11 @@ class NoteLinksTests(unittest.TestCase):
         nl._VAULT_ROOT = root
         nl._REFUSALS_LOGGED.clear()
         # No test reaches the real Obsidian: an unpatched open launched it and,
-        # since the raise fix, raised it over the owner's window. Tests that
+        # since rt-00000000022f, raised it over the owner's window. Tests that
         # check the call patch open_in_obsidian again on top of this.
-        for name, value in (("open_in_obsidian", True), ("after_open", "opened"), ("key_watch", None)):
+        # dismiss_in_background is patched too: no test reaches the live wmux.
+        for name, value in (("open_in_obsidian", True), ("after_open", "opened"), ("key_watch", None),
+                            ("dismiss_in_background", None)):
             guard = mock.patch.object(nl, name, return_value=value)
             guard.start()
             self.addCleanup(guard.stop)
@@ -66,9 +68,13 @@ class NoteLinksTests(unittest.TestCase):
         self.assertIn("Opened in Obsidian", body)
 
     def test_opened_page_is_small_and_failure_shows_the_note(self):
+        import review_surface as rs
+
         with mock.patch.object(nl, "after_open", return_value="front") as after, mock.patch.object(nl, "log") as log:
             body = self.get("/open?file=workstreams/demo/note.md")[1]
-        self.assertIn("Opened in Obsidian.", body)
+        self.assertIn("<title>Opened in Obsidian: note</title>", body)
+        self.assertIn("<h3>Opened in Obsidian</h3><p><b>note</b></p>", body)
+        self.assertIn(f'<a href="/n/{rs.note_link_id("workstreams/demo/note.md")}">Open it in Obsidian again</a>', body)
         self.assertIn("<details><summary>Show the note here</summary><pre># Hello &lt;b&gt;", body)
         log.assert_called_once()
         self.assertRegex(log.call_args[0][0], r"^open workstreams/demo/note.md: front( after \d+ ms)?$")
@@ -92,8 +98,11 @@ class NoteLinksTests(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError) as caught:
                 urllib.request.build_opener(NoFollow).open(req, timeout=10)
             self.assertEqual(caught.exception.code, 303)
-            self.assertEqual(caught.exception.headers["Location"], "/view?file=workstreams/demo/note.md&opened=1")
-            self.assertEqual(self.get("/view?file=workstreams/demo/note.md&opened=1")[0], 200)
+            location = caught.exception.headers["Location"]
+            self.assertRegex(location, r"^/view\?file=workstreams/demo/note\.md&opened=1&k=[0-9a-f]{12}$")
+            self.assertEqual(self.get(location)[0], 200)
+            key = location.rsplit("k=", 1)[1]
+            nl.dismiss_in_background.assert_called_once_with(key, "workstreams/demo/note.md")
         opened.assert_called_once()
 
     def test_view_never_opens_obsidian(self):
@@ -171,7 +180,7 @@ class NoteLinksTests(unittest.TestCase):
         nl.open_in_obsidian.assert_not_called()  # the gate runs before any open
 
     def test_refused_and_missing_links_are_logged(self):
-        """A click that opened nothing left no trace in the log."""
+        """rt-000000000230: a click that opened nothing left no trace in the log."""
         with mock.patch.object(nl, "log") as log:
             self.assertEqual(self.get_with("/n/a474a9b2b3", {"Sec-Fetch-Site": "cross-site"}), 403)
             self.assertEqual(self.get("/n/0000000000")[0], 404)
@@ -190,6 +199,14 @@ class NoteLinksTests(unittest.TestCase):
         self.assertTrue(once("/view", clock=clock))    # another path still logs
         now[0] += 61
         self.assertTrue(once("/open", clock=clock))
+
+    def test_log_counts_keys_ignored_in_the_first_second(self):
+        watch = mock.Mock(ignored=2)
+        with mock.patch.object(nl, "key_watch", return_value=watch), \
+                mock.patch.object(nl, "after_open", return_value="front"), mock.patch.object(nl, "log") as log:
+            self.get("/open?file=workstreams/demo/note.md")
+        self.assertRegex(log.call_args[0][0],
+                         r"^open workstreams/demo/note.md: front( after \d+ ms)? \(2 key presses in the first second ignored\)$")
 
     def test_handler_starts_the_key_watch_before_the_launch(self):
         order = []
@@ -294,6 +311,56 @@ class NoteLinksTests(unittest.TestCase):
 
 
 
+class OneServerPerPortTests(unittest.TestCase):
+    """Windows SO_REUSEADDR let every ensure whose probe missed a slow server bind
+    another one on 7472: eight were listening at once, and a click
+    could land on any of them. Wrong impl: the plain ThreadingHTTPServer bind."""
+
+    def test_a_second_server_on_the_same_port_fails_to_bind(self):
+        first = nl.NoteLinksServer(("127.0.0.1", 0), nl.Handler)
+        self.addCleanup(first.server_close)
+        with self.assertRaises(OSError):
+            second = nl.NoteLinksServer(("127.0.0.1", first.server_address[1]), nl.Handler)
+            second.server_close()
+
+    def test_serve_uses_the_one_per_port_server(self):
+        with mock.patch.object(nl, "vault_root"), mock.patch.object(nl, "NoteLinksServer") as server:
+            server.return_value.serve_forever.side_effect = KeyboardInterrupt
+            self.assertEqual(nl.serve(7472), 0)
+        server.assert_called_once_with(("127.0.0.1", 7472), nl.Handler)
+
+    def test_port_held_sees_a_listener_that_never_answers(self):
+        import socket
+
+        listener = socket.socket()
+        self.addCleanup(listener.close)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(5)
+        self.assertTrue(nl.port_held(listener.getsockname()[1]))
+
+    def test_a_slow_server_holding_the_port_is_waited_for_not_doubled(self):
+        answers = iter([None, nl.PROTOCOL])
+        with mock.patch.object(nl, "protocol", side_effect=lambda *a, **k: next(answers)) as probe,                 mock.patch.object(nl, "port_held", return_value=True),                 mock.patch.object(nl, "stop_stale") as stop, mock.patch.object(nl.subprocess, "Popen") as popen:
+            self.assertEqual(nl.ensure(7472), 0)
+        self.assertEqual(probe.call_args_list[1].args, (7472, nl.SLOW_ANSWER_SECONDS))
+        stop.assert_not_called()
+        popen.assert_not_called()
+
+    def test_a_server_that_holds_the_port_and_never_answers_is_replaced(self):
+        answers = iter([None, None])
+        with mock.patch.object(nl, "protocol", side_effect=lambda *a, **k: next(answers)),                 mock.patch.object(nl, "port_held", return_value=True),                 mock.patch.object(nl, "answers", return_value=True),                 mock.patch.object(nl, "stop_stale", return_value=["9: stopped"]) as stop,                 mock.patch.object(nl, "vault_root", return_value=Path(".")),                 mock.patch.object(nl, "server_log", return_value="LOG"),                 mock.patch.object(nl.subprocess, "Popen") as popen:
+            self.assertEqual(nl.ensure(7472), 0)
+        stop.assert_called_once_with(7472)
+        popen.assert_called_once()
+
+    def test_nothing_on_the_port_starts_a_server_without_waiting(self):
+        with mock.patch.object(nl, "protocol", return_value=None) as probe,                 mock.patch.object(nl, "port_held", return_value=False),                 mock.patch.object(nl, "answers", return_value=True),                 mock.patch.object(nl, "stop_stale") as stop,                 mock.patch.object(nl, "vault_root", return_value=Path(".")),                 mock.patch.object(nl, "server_log", return_value="LOG"),                 mock.patch.object(nl.subprocess, "Popen") as popen:
+            self.assertEqual(nl.ensure(7472), 0)
+        probe.assert_called_once_with(7472)
+        stop.assert_not_called()
+        popen.assert_called_once()
+
+
 class EnsureUpgradeTests(unittest.TestCase):
     """ensure replaces a server that predates /n/<id> links."""
 
@@ -393,7 +460,7 @@ class ObsidianFrontTests(unittest.TestCase):
         watch = object()
         with mock.patch.object(nl, "IS_WINDOWS", True), mock.patch.object(nl, "vault_name", return_value="switchboard"),                 mock.patch.object(nl, "raise_obsidian", return_value="front") as raiser:
             self.assertEqual(nl.after_open("workstreams/demo/my note.md", watch), "front")
-            raiser.assert_called_once_with("my note", "switchboard", watch)
+            self.assertEqual(raiser.call_args[0], ("my note", "switchboard", watch))
             raiser.side_effect = RuntimeError("ctypes ArgumentError and friends")
             self.assertEqual(nl.after_open("workstreams/demo/my note.md", watch), "opened")
             raiser.reset_mock()
@@ -409,9 +476,25 @@ class ObsidianFrontTests(unittest.TestCase):
         def sleep(sec):
             now[0] += sec
         seen = iter([(None, None), (None, 5), (9, 5)])
-        self.assertEqual(nl.wait_for_window(lambda: next(seen), 8, clock, sleep), 9)
-        self.assertEqual(nl.wait_for_window(lambda: (None, 5), 1, clock, sleep), 5)  # the vault's window at the deadline
+        self.assertEqual(nl.wait_for_window(lambda: next(seen), 8, clock, sleep), 9)  # the note inside the settle time
         self.assertIsNone(nl.wait_for_window(lambda: (None, None), 1, clock, sleep))
+
+    def test_wait_for_window_raises_a_running_obsidian_without_waiting_for_the_title(self):
+        """rt-00000000022b: Obsidian was open on another note and took more than
+        2.9 s to retitle, so the owner typed first and the raise was cancelled."""
+        now = [0.0]
+        clock = lambda: now[0]
+
+        def sleep(sec):
+            now[0] += sec
+        self.assertEqual(nl.wait_for_window(lambda: (None, 5), 8, clock, sleep, settle=0.3), 5)
+        self.assertLess(now[0], 0.4)
+        now[0] = 0.0
+        seen = iter([(None, None)] * 20 + [(None, 5)] * 100)  # a cold start: the window appears at 1 s
+        self.assertEqual(nl.wait_for_window(lambda: next(seen), 8, clock, sleep, settle=0.3), 5)
+        self.assertLess(now[0], 1.4)
+        self.assertGreaterEqual(nl.RAISE_WAIT_SECONDS, 5)
+        self.assertLessEqual(nl.NOTE_SETTLE_SECONDS, 0.5)
 
     def test_wait_for_window_stops_when_the_owner_presses_a_key(self):
         now = [0.0]
@@ -423,8 +506,8 @@ class ObsidianFrontTests(unittest.TestCase):
         self.assertIsNone(nl.wait_for_window(find, 8, clock, sleep, cancelled=lambda: next(presses)))
         self.assertEqual(find.call_count, 2)  # never polled again after the press
 
-    def watch(self, read, clock=None):
-        return nl.KeyWatch(read, double_click_s=0.0, clock=clock)
+    def watch(self, read, clock=None, grace_s=0.0, quiet_s=0.0, foreground=None):
+        return nl.KeyWatch(read, grace_s=grace_s, quiet_s=quiet_s, clock=clock, foreground=foreground)
 
     def key_state(self, down=(), tapped=()):
         """A GetAsyncKeyState stand-in. ``down`` keys read 0x8000 (held now),
@@ -445,6 +528,7 @@ class ObsidianFrontTests(unittest.TestCase):
         self.assertFalse(watch.poll())
         state["down"].add(0x4B)  # K (with or without Ctrl): Obsidian's Insert Markdown link
         self.assertTrue(watch.poll())
+        self.assertEqual(watch.why, "owner typed: a typing key at 0 ms")
         state["down"].clear()
         self.assertTrue(watch.poll())  # stays cancelled
 
@@ -455,50 +539,251 @@ class ObsidianFrontTests(unittest.TestCase):
         self.assertTrue(watch.poll())
 
     def test_key_watch_ignores_what_was_down_at_the_click(self):
-        # The click's own button and the Ctrl of a Ctrl+click are down when the watch starts;
-        # a tap from before the click is cleared by the first read.
-        read, state = self.key_state(down={0x01, 0x11}, tapped={0x41})
+        # A key down when the watch starts, and a tap from before the click, never count.
+        read, state = self.key_state(down={0x4B}, tapped={0x41})
         watch = self.watch(read)
         self.assertFalse(watch.poll())
-        state["tapped"].add(0x11)  # auto-repeat while Ctrl stays held is not a new press
+        state["tapped"].add(0x4B)  # auto-repeat while it stays held is not a new press
         self.assertFalse(watch.poll())
         state["down"].clear()  # released
         self.assertFalse(watch.poll())
-        state["down"].add(0x11)  # Ctrl pressed again: now it counts
+        state["down"].add(0x4B)  # pressed again: now it counts
         self.assertTrue(watch.poll())
 
-    def test_key_watch_sees_a_held_key_released_and_pressed_within_one_poll(self):
-        read, state = self.key_state(down={0x11})
-        watch = self.watch(read)
+    def test_releasing_a_held_key_never_cancels(self):
+        # Bit 0x0001 on the release poll is usually the last auto-repeat.
+        now = [0.0]
+        read, state = self.key_state(down={0x4B})
+        watch = self.watch(read, clock=lambda: now[0], quiet_s=0.4)
+        now[0] = 1.5
         state["down"].clear()
-        state["tapped"].add(0x11)  # up, down and up again between two polls
-        self.assertTrue(watch.poll())
+        state["tapped"].add(0x4B)
+        self.assertFalse(watch.poll())
+        self.assertFalse(watch.quiet())  # the quiet timer restarts at the release
+        now[0] = 1.95
+        self.assertTrue(watch.quiet())
 
-    def test_key_watch_ignores_the_second_click_of_a_double_click(self):
+    def test_a_typing_key_cancels_inside_the_grace_period(self):
         now = [0.0]
         read, state = self.key_state()
-        watch = nl.KeyWatch(read, double_click_s=0.5, clock=lambda: now[0])
-        state["down"].add(0x01)  # second click, inside the double-click time
-        self.assertFalse(watch.poll())
-        state["down"].clear()
-        now[0] = 0.6
-        self.assertFalse(watch.poll())
-        state["down"].add(0x01)  # a click elsewhere after it counts
+        watch = self.watch(read, clock=lambda: now[0], grace_s=1.0)
+        now[0] = 0.3
+        state["tapped"].add(0x41)
         self.assertTrue(watch.poll())
-        # A key counts at once, inside the double-click time too.
-        read2, state2 = self.key_state()
-        watch2 = nl.KeyWatch(read2, double_click_s=0.5, clock=lambda: 0.0)
-        state2["down"].add(0x4B)
-        self.assertTrue(watch2.poll())
+        self.assertEqual(watch.why, "owner typed: a typing key at 300 ms")
 
-    def test_key_watch_counts_a_mouse_click_elsewhere(self):
+    def test_mouse_never_cancels(self):
+        """rt-00000000022b: the owner's own click (button down and up, a second
+        click, a click on the panel) cancelled every raise. Mouse buttons are not
+        watched at any time; a click in another app is the foreground check."""
+        now = [0.0]
+        read, state = self.key_state(down={0x01})
+        watch = self.watch(read, clock=lambda: now[0], grace_s=1.0)
+        for t, buttons in ((0.05, set()), (0.3, {0x01}), (0.36, set()), (2.5, {0x01}),
+                           (2.6, {0x02}), (7.0, {0x04, 0x05, 0x06})):
+            now[0] = t
+            state["down"] = set(buttons)
+            state["tapped"] = set(buttons)
+            self.assertFalse(watch.poll(), t)
+        self.assertEqual(watch.ignored, 0)
+
+    def test_the_click_and_the_first_second_never_cancel(self):
+        now = [0.0]
+        read, state = self.key_state()
+        watch = self.watch(read, clock=lambda: now[0], grace_s=1.0, quiet_s=0.4)
+        now[0] = 0.36  # the 360 ms cancel in the 2026-11-27 log
+        state["tapped"].add(0x26)  # Up
+        self.assertFalse(watch.poll())
+        now[0] = 0.9
+        state["tapped"].add(0x70)  # F1
+        self.assertFalse(watch.poll())
+        self.assertEqual(watch.ignored, 2)
+        now[0] = 1.2
+        state["tapped"].add(0x4B)  # after the grace period a keystroke cancels
+        self.assertTrue(watch.poll())
+        self.assertEqual(watch.why, "owner typed: a typing key at 1200 ms")
+
+    def test_a_key_held_across_the_grace_period_counts_only_when_pressed_again(self):
+        now = [0.0]
+        read, state = self.key_state()
+        watch = self.watch(read, clock=lambda: now[0], grace_s=1.0)
+        now[0] = 0.5
+        state["down"].add(0x26)
+        self.assertFalse(watch.poll())
+        now[0] = 1.5
+        state["tapped"].add(0x26)  # auto-repeat, still held
+        self.assertFalse(watch.poll())
+        self.assertFalse(watch.quiet())  # but the raise waits while it is down
+        state["down"].clear()
+        now[0] = 1.6
+        self.assertFalse(watch.poll())
+        state["down"].add(0x26)
+        now[0] = 1.7
+        self.assertTrue(watch.poll())
+
+    def test_modifiers_media_and_vendor_keys_never_cancel(self):
         read, state = self.key_state()
         watch = self.watch(read)
-        state["down"].add(0x01)
+        for vk in (0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x14, 0x90, 0x91,
+                   0xAD, 0xAE, 0xAF, 0xB3, 0xFF, 0xE8):
+            state["tapped"].add(vk)
+            state["down"] = {vk}
+            self.assertFalse(watch.poll(), hex(vk))
+        state["down"] = {0x11}
+        state["tapped"].add(0x4B)  # Ctrl+K: the K counts
         self.assertTrue(watch.poll())
+        for vk in (0x5B, 0x70, 0x2E, 0x26, 0xE5, 0xE7, 0xC1):  # Win, F1, Delete, Up, IME, VK_PACKET, ABNT
+            self.assertIn(vk, nl.WATCHED_KEYS, hex(vk))
+        for vk in (0x01, 0x02, 0x04, 0x05, 0x06):
+            self.assertNotIn(vk, nl.WATCHED_KEYS, hex(vk))
+
+    def test_quiet_waits_for_a_pause_in_typing(self):
+        now = [0.0]
+        read, state = self.key_state()
+        watch = self.watch(read, clock=lambda: now[0], grace_s=1.0, quiet_s=0.4)
+        self.assertTrue(watch.quiet())
+        now[0] = 0.5
+        state["tapped"].add(0x26)
+        watch.poll()
+        self.assertFalse(watch.quiet())
+        now[0] = 0.85
+        self.assertFalse(watch.quiet())
+        now[0] = 0.9
+        self.assertTrue(watch.quiet())
+
+    def test_log_never_names_the_letter(self):
+        for vk in (0x41, 0x4B, 0x5A, 0x30, 0x39, 0xBA, 0xDE, 0x20, 0x0D, 0x08, 0x60, 0xE7):
+            self.assertEqual(nl.keystroke_label(vk), "a typing key", hex(vk))
+        self.assertEqual(nl.keystroke_label(0x70), "key 0x70")
+
+    def test_wait_for_quiet(self):
+        now = [0.0]
+        clock = lambda: now[0]
+
+        def sleep(sec):
+            now[0] += sec
+        watch = mock.Mock()
+        watch.quiet.side_effect = [False, False, True]
+        self.assertTrue(nl.wait_for_quiet(watch, 2, clock, sleep, cancelled=lambda: False))
+        watch.quiet.side_effect = None
+        watch.quiet.return_value = False
+        self.assertFalse(nl.wait_for_quiet(watch, 1, clock, sleep, cancelled=lambda: False))  # deadline
+        stops = iter([False, True])
+        self.assertFalse(nl.wait_for_quiet(watch, 5, clock, sleep, cancelled=lambda: next(stops)))
+
+    def test_focus_moved(self):
+        obsidian = {40}.__contains__
+        wmux_popup = {11}.__contains__
+        moved = nl.focus_moved
+        self.assertFalse(moved(10, 10, 0, obsidian))                 # still wmux
+        self.assertFalse(moved(10, 40, 0, obsidian))                 # Obsidian came up on its own
+        self.assertFalse(moved(10, 7, 7, obsidian))                  # the window being raised
+        self.assertFalse(moved(10, 11, 0, obsidian, wmux_popup))     # another wmux window
+        self.assertFalse(moved(0, 99, 0, obsidian))                  # foreground unknown at the click
+        self.assertFalse(moved(10, 0, 0, obsidian))                  # mid-switch, no foreground
+        self.assertTrue(moved(10, 99, 0, obsidian, wmux_popup))      # the owner clicked into Brave
+
+    def test_key_watch_reads_the_foreground_once(self):
+        read, _ = self.key_state()
+        fg = mock.Mock(return_value=1234)
+        watch = self.watch(read, foreground=fg)
+        watch.poll()
+        watch.poll()
+        self.assertEqual(watch.fg_at_click, 1234)
+        fg.assert_called_once()
+        self.assertEqual(self.watch(read, foreground=mock.Mock(side_effect=OSError)).fg_at_click, 0)
+        self.assertEqual(self.watch(read, foreground=lambda: None).fg_at_click, 0)
+
+    def test_a_key_stuck_since_the_click_never_blocks_quiet(self):
+        read, state = self.key_state(down={0x26})
+        watch = self.watch(read)
+        watch.poll()
+        self.assertTrue(watch.quiet())
+        state["down"].add(0x41)  # but a key pressed after the click does
+        watch.poll()
+        self.assertFalse(watch.quiet())
+
+    def flow(self, finds, foregrounds=None, keys=None, bring_ok=True, superseded=None, wait=8.0):
+        """raise_when_ready with stand-ins: ``finds`` and ``foregrounds`` are
+        consumed one per poll (the last value repeats); ``keys`` maps a poll
+        time to the keys down then. Returns (outcome, brought, clock)."""
+        now = [0.0]
+        keys = dict(keys or {})
+        read_state = {"down": set(), "armed": False}
+
+        def read(vk):
+            if not read_state["armed"]:
+                return 0  # nothing is down at the click itself
+            for t in sorted(keys):
+                if now[0] >= t:
+                    read_state["down"] = keys[t]
+            return 0x8000 if vk in read_state["down"] else 0
+        watch = nl.KeyWatch(read, grace_s=1.0, quiet_s=0.4, clock=lambda: now[0], foreground=lambda: 10)
+        read_state["armed"] = True
+        finds, fgs = list(finds), list(foregrounds or [10])
+
+        def take(seq):
+            return seq.pop(0) if len(seq) > 1 else seq[0]
+        brought = []
+
+        def bring(hwnd):
+            brought.append(hwnd)
+            return bring_ok
+
+        def sleep(sec):
+            now[0] += sec
+        out = nl.raise_when_ready(lambda: take(finds), watch, lambda: take(fgs), {40}.__contains__,
+                                  {11}.__contains__, lambda h: "brave.exe", bring, wait,
+                                  clock=lambda: now[0], sleep=sleep, superseded=superseded)
+        return out, brought, now[0]
+
+    def test_flow_raises_a_running_obsidian_fast(self):
+        out, brought, t = self.flow([(None, 40)])
+        self.assertEqual((out, brought), ("front", [40]))
+        self.assertLess(t, 0.5)
+
+    def test_flow_owner_switches_away_before_the_window_shows(self):
+        out, brought, _ = self.flow([(None, None)] * 5 + [(None, 40)], foregrounds=[10, 10, 99])
+        self.assertEqual((out, brought), ("opened (owner switched to brave.exe)", []))
+
+    def test_flow_owner_switches_away_while_waiting_for_quiet(self):
+        out, brought, _ = self.flow([(40, 40)], foregrounds=[10, 10, 10, 99], keys={0.0: {0x26}})
+        self.assertEqual((out, brought), ("opened (owner switched to brave.exe)", []))
+
+    def test_flow_a_wmux_popup_or_obsidian_in_front_is_not_a_switch(self):
+        self.assertEqual(self.flow([(None, None), (40, 40)], foregrounds=[11, 40])[0], "front")
+
+    def test_flow_owner_types_after_the_window_shows(self):
+        # Up is held from the first poll (inside the grace, so the raise waits), then A is typed.
+        out, brought, _ = self.flow([(40, 40)], keys={0.0: {0x26}, 0.2: {0x26, 0x41}})
+        self.assertRegex(out, r"^opened \(owner typed: a typing key at (200|250) ms\)$")
+        self.assertEqual(brought, [])
+
+    def test_flow_owner_still_typing_times_out(self):
+        out, brought, _ = self.flow([(40, 40)], keys={0.0: {0x26}}, wait=0.5)
+        self.assertEqual((out, brought), ("opened (owner still typing)", []))
+
+    def test_flow_a_newer_click_takes_over(self):
+        out, brought, _ = self.flow([(None, None)] * 3 + [(40, 40)], superseded=lambda: True)
+        self.assertEqual((out, brought), ("opened (a newer click took over)", []))
+
+    def test_flow_no_window_and_refused_raise(self):
+        self.assertEqual(self.flow([(None, None)], wait=0.5)[0], "opened")
+        self.assertEqual(self.flow([(40, 40)], bring_ok=False)[0:2], ("opened", [40]))
+
+    def test_an_older_click_is_superseded(self):
+        first = nl.next_click()
+        self.assertEqual(nl.latest_click(), first)
+        second = nl.next_click()
+        self.assertNotEqual(nl.latest_click(), first)
+        self.assertEqual(nl.latest_click(), second)
+
+    def test_defaults(self):
+        self.assertEqual(nl.GRACE_SECONDS, 1.0)
+        self.assertLess(nl.QUIET_SECONDS, nl.GRACE_SECONDS)
 
     def test_no_synthetic_key_anywhere(self):
-        """The raise never sends a key (it once pressed Alt)."""
+        """rt-000000000230: the raise never sends a key (it once pressed Alt)."""
         source = (HERE / "mux" / "note-links.py").read_text(encoding="utf-8")
         for call in ("keybd_event", "SendInput", "SendKeys", "PostMessage", "SendMessage"):
             self.assertNotIn(call, source)
@@ -575,6 +860,238 @@ class ObsidianFrontTests(unittest.TestCase):
                 mock.patch.object(task_leftovers, "kill", return_value="pid reused") as kill:
             self.assertEqual(nl.stop_stale(7472), ["11: pid reused"])
         kill.assert_called_once()
+
+
+class DismissClickPanelTests(unittest.TestCase):
+    """rt-00000000021a: a click on an Open in Obsidian link opens Obsidian only.
+    wmux opens the split before the request arrives, so the server closes the
+    browser that shows this click's page, or steps it back. Invented ids only."""
+
+    KEY = "aaaabbbbcccc"
+    OPENED = f"http://obsidian.localhost:7472/view?file=workstreams/demo/note.md&opened=1&k={KEY}"
+
+    def fake(self, pages, back_to=None, active_first=True):
+        """A wmux CLI stand-in. pages maps surface id to (href, history.length)."""
+        calls = []
+
+        def call(args, **kw):
+            calls.append(list(args))
+            if args[0] == "list-workspaces":
+                return {"workspaces": [{"id": "ws-other", "title": "Worker 1", "isActive": not active_first},
+                                       {"id": "ws-cos", "title": "CoS", "isActive": active_first}]}
+            if args[0] == "tree":
+                if args[2] != "ws-cos":
+                    return {"tree": {"type": "leaf", "surfaces": []}}
+                # The terminal pane holds the hidden tabs behind it; each shown browser is its own split.
+                hidden = [{"id": sid, "type": "browser"} for sid in pages if sid in self.hidden]
+                splits = [{"type": "leaf", "activeSurfaceIndex": 0, "surfaces": [{"id": sid, "type": "browser"}]}
+                          for sid in pages if sid not in self.hidden]
+                return {"tree": {"type": "branch", "children": [
+                    {"type": "leaf", "activeSurfaceIndex": 0,
+                     "surfaces": [{"id": "surf-term", "type": "terminal"}, *hidden]}, *splits]}}
+            if args[:2] == ["browser", "eval"]:
+                href, length = pages[args[-1]]
+                return {"result": __import__("json").dumps([href, length])}
+            if args[:2] == ["browser", "back"]:
+                trail = back_to if isinstance(back_to, list) else [back_to]
+                if trail and trail[0] is not None:
+                    pages[args[-1]] = (trail.pop(0) if isinstance(back_to, list) else trail[0], pages[args[-1]][1])
+                return {"ok": True}
+            if args[0] == "close-surface":
+                pages.pop(args[1], None)
+                return {"ok": True}
+            return None
+
+        return call, calls
+
+    hidden: set = set()
+
+    def run_dismiss(self, call, wait=1.0):
+        ticks = iter(range(1000))
+        return nl.dismiss_click_panel(self.KEY, wait=wait, call=call,
+                                      clock=lambda: next(ticks) * 0.5, sleep=lambda s: None)
+
+    def test_new_split_is_closed(self):
+        call, calls = self.fake({"surf-new": (self.OPENED, 1)})
+        self.assertEqual(self.run_dismiss(call), "closed")
+        self.assertIn(["close-surface", "surf-new"], calls)
+        self.assertFalse(any(c[:2] == ["browser", "back"] for c in calls))
+
+    def test_active_workspace_is_scanned_first(self):
+        call, calls = self.fake({"surf-new": (self.OPENED, 1)}, active_first=True)
+        self.run_dismiss(call)
+        trees = [c[2] for c in calls if c[0] == "tree"]
+        self.assertEqual(trees[0], "ws-cos")
+
+    def test_browser_that_held_a_page_steps_back_and_stays(self):
+        call, calls = self.fake({"surf-panel": (self.OPENED, 3)}, back_to="https://example.com/docs")
+        self.assertEqual(self.run_dismiss(call), "back")
+        self.assertNotIn(["close-surface", "surf-panel"], calls)
+
+    def test_back_to_blank_closes(self):
+        call, calls = self.fake({"surf-new": (self.OPENED, 2)}, back_to="about:blank")
+        self.assertEqual(self.run_dismiss(call), "closed")
+        self.assertIn(["close-surface", "surf-new"], calls)
+
+    def test_back_steps_past_an_older_opened_page_to_the_owners_page(self):
+        # Review: history [docs, older click, this click] closed the pane and lost docs.
+        older = "http://obsidian.localhost:7472/view?file=x.md&opened=1&k=000000000000"
+        call, calls = self.fake({"surf-new": (self.OPENED, 3)}, back_to=[older, "https://example.com/docs"])
+        self.assertEqual(self.run_dismiss(call), "back")
+        self.assertEqual(sum(c[:2] == ["browser", "back"] for c in calls), 2)
+        self.assertNotIn(["close-surface", "surf-new"], calls)
+
+    def test_a_back_that_does_not_move_never_closes_the_pane(self):
+        # Review: a slow site left the opened page showing, and the pane was closed.
+        call, calls = self.fake({"surf-panel": (self.OPENED, 3)}, back_to=None)
+        self.assertEqual(self.run_dismiss(call), "back pending")
+        self.assertNotIn(["close-surface", "surf-panel"], calls)
+
+    def test_a_back_onto_an_error_page_never_closes_the_pane(self):
+        call, calls = self.fake({"surf-panel": (self.OPENED, 3)}, back_to="chrome-error://chromewebdata/")
+        self.assertEqual(self.run_dismiss(call), "back")
+        self.assertNotIn(["close-surface", "surf-panel"], calls)
+
+    def test_an_odd_eval_reply_skips_only_that_surface(self):
+        call, calls = self.fake({"surf-odd": ("x", 1), "surf-new": (self.OPENED, 1)})
+
+        def odd(args):
+            if args[:2] == ["browser", "eval"] and args[-1] == "surf-odd":
+                return ["not", "a", "dict"]
+            return call(args)
+
+        self.assertEqual(self.run_dismiss(odd), "closed")
+        self.assertIn(["close-surface", "surf-new"], calls)
+
+    def test_one_hard_deadline_covers_every_call(self):
+        # Review: each call had its own 8 s limit, so a stalled wmux kept the thread for minutes.
+        now = [0.0]
+        seen = []
+
+        def slow(args):
+            seen.append(args)
+            now[0] += 5.0   # every call takes 5 s
+            return {"workspaces": [{"id": "ws", "isActive": True}]} if args[0] == "list-workspaces" else None
+
+        out = nl.dismiss_click_panel(self.KEY, wait=6.0, call=slow, clock=lambda: now[0], sleep=lambda s: None)
+        self.assertEqual(out, "not found")
+        self.assertLessEqual(now[0], 6.0 + nl.BACK_EXTRA_SECONDS + 5.0)
+
+    def test_other_browsers_are_never_touched(self):
+        other_click = self.OPENED.replace(self.KEY, "ffffffffffff")
+        call, calls = self.fake({"surf-mine": ("https://example.com/", 4), "surf-old": (other_click, 1)})
+        self.assertEqual(self.run_dismiss(call), "not found")
+        self.assertFalse(any(c[0] == "close-surface" or c[:2] == ["browser", "back"] for c in calls))
+
+    def test_view_page_without_opened_is_never_closed(self):
+        plain = f"http://obsidian.localhost:7472/view?file=workstreams/demo/note.md&k={self.KEY}"
+        call, calls = self.fake({"surf-view": (plain, 1)})
+        self.assertEqual(self.run_dismiss(call), "not found")
+
+    def test_other_hosts_are_never_closed(self):
+        lookalike = self.OPENED.replace("obsidian.localhost", "example.com")
+        call, calls = self.fake({"surf-x": (lookalike, 1)})
+        self.assertEqual(self.run_dismiss(call), "not found")
+
+    def test_wmux_absent_is_unavailable(self):
+        self.assertEqual(self.run_dismiss(lambda args: None), "unavailable")
+
+    def test_off_switch_keeps_the_split(self):
+        call, calls = self.fake({"surf-new": (self.OPENED, 1)})
+        with mock.patch.dict(os.environ, {nl.CLOSE_PANEL_ENV: "off"}):
+            self.assertEqual(self.run_dismiss(call), "kept (off)")
+        self.assertEqual(calls, [])
+
+    def test_sandbox_never_reaches_wmux(self):
+        with mock.patch.dict(os.environ, {"SWITCHBOARD_TEST_SANDBOX": "1"}), \
+                mock.patch.object(nl.subprocess, "run") as run:
+            self.assertIsNone(nl.wmux_json(["list-workspaces"]))
+        run.assert_not_called()
+
+    def test_page_found_on_a_later_poll(self):
+        pages = {}
+        call, calls = self.fake(pages)
+        seen = {"n": 0}
+
+        def later(args):
+            if args[0] == "list-workspaces":
+                seen["n"] += 1
+                if seen["n"] == 3:
+                    pages["surf-new"] = (self.OPENED, 1)
+            return call(args)
+
+        self.assertEqual(self.run_dismiss(later, wait=10.0), "closed")
+
+    def test_dismiss_logs_its_outcome(self):
+        with mock.patch.object(nl, "dismiss_click_panel", return_value="caught"), \
+                mock.patch.object(nl, "log") as log:
+            nl.dismiss_in_background(self.KEY, "workstreams/demo/note.md").join(5)
+        log.assert_called_once_with("panel workstreams/demo/note.md: caught")
+
+    def test_a_click_the_hidden_catcher_took_is_left_alone(self):
+        # The fix itself: the click loaded in the tab behind the CoS terminal, so nothing showed.
+        self.hidden = {"surf-catcher"}
+        call, calls = self.fake({"surf-catcher": (self.OPENED, 4)})
+        self.assertEqual(self.run_dismiss(call), "caught")
+        self.assertFalse(any(c[0] == "close-surface" or c[:2] == ["browser", "back"] for c in calls))
+
+    def catcher_fake(self, cos_tree, title="🧭 CoS"):
+        calls = []
+
+        def call(args, **kw):
+            calls.append((list(args), kw))
+            if args[0] == "list-workspaces":
+                return {"workspaces": [{"id": "ws-1", "title": "Worker 1"}, {"id": "ws-cos", "title": title}]}
+            if args[0] == "tree":
+                return {"tree": cos_tree}
+            if args[0] == "new-surface":
+                return {"surfaceId": "surf-new", "paneId": "pane-1"}
+            return {"ok": True}
+
+        return call, calls
+
+    def test_catcher_is_added_behind_the_cos_terminal(self):
+        call, calls = self.catcher_fake({"type": "leaf", "activeSurfaceIndex": 0,
+                                         "surfaces": [{"id": "surf-term", "type": "terminal"}]})
+        self.assertEqual(nl.ensure_catcher(call, port_=7472), "added")
+        made = [c for c in calls if c[0][0] == "new-surface"]
+        self.assertEqual(made, [(["new-surface", "--type", "browser"], {"caller": "surf-term"})])
+        self.assertIn((["focus-surface", "surf-term"], {}), calls)   # the terminal stays in front
+        self.assertIn((["browser", "open", "http://obsidian.localhost:7472/catcher", "--surface", "surf-new"], {}),
+                      calls)
+
+    def test_catcher_already_there_adds_nothing(self):
+        call, calls = self.catcher_fake({"type": "leaf", "activeSurfaceIndex": 0, "surfaces": [
+            {"id": "surf-term", "type": "terminal"}, {"id": "surf-catcher", "type": "browser"}]})
+        self.assertEqual(nl.ensure_catcher(call), "present")
+        self.assertFalse(any(c[0][0] == "new-surface" for c in calls))
+
+    def test_a_shown_browser_first_is_left_alone(self):
+        call, calls = self.catcher_fake({"type": "branch", "children": [
+            {"type": "leaf", "activeSurfaceIndex": 0, "surfaces": [{"id": "surf-web", "type": "browser"}]},
+            {"type": "leaf", "activeSurfaceIndex": 0, "surfaces": [{"id": "surf-term", "type": "terminal"}]}]})
+        self.assertEqual(nl.ensure_catcher(call), "shown browser first")
+        self.assertFalse(any(c[0][0] == "new-surface" for c in calls))
+
+    def test_no_cos_workspace_adds_nothing(self):
+        call, calls = self.catcher_fake({"type": "leaf", "surfaces": []}, title="Worker 2")
+        self.assertEqual(nl.ensure_catcher(call), "no CoS")
+        self.assertEqual(nl.ensure_catcher(lambda args, **kw: None), "unavailable")
+
+    def test_catcher_off_switch(self):
+        with mock.patch.dict(os.environ, {nl.CATCHER_ENV: "off"}):
+            self.assertEqual(nl.ensure_catcher(lambda args, **kw: self.fail("no wmux call when off")), "off")
+
+    def test_a_split_that_had_to_close_restores_the_catcher(self):
+        with mock.patch.object(nl, "dismiss_click_panel", return_value="closed"), \
+                mock.patch.object(nl, "ensure_catcher", return_value="added") as catcher, \
+                mock.patch.object(nl, "log") as log:
+            nl.dismiss_in_background(self.KEY, "workstreams/demo/note.md").join(5)
+        catcher.assert_called_once_with()
+        log.assert_called_once_with("panel workstreams/demo/note.md: closed; catcher added")
+
+    def test_the_catcher_page_is_served(self):
+        self.assertIn(b"Link catcher", nl.catcher_page())
 
 
 if __name__ == "__main__":

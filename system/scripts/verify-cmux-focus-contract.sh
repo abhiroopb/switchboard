@@ -6,6 +6,11 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 export REPO_ROOT
+# On Windows the lock blocks below import flock_compat from this script's folder.
+# Without it the fallback was $SWITCHBOARD_ROOT or ~/Development/switchboard, so an install
+# elsewhere with no root set (a fresh kit install) failed the import. pwd -W gives
+# the C:/ form native Python can open.
+LOCK_SCRIPTS_DIR="${SWITCHBOARD_SCRIPTS_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && { pwd -W 2>/dev/null || pwd; })}"
 export CMUX_BIN="${CMUX_BIN:-/Applications/cmux.app/Contents/Resources/bin/cmux}"
 export CMUX_LOCK_DIR="${CMUX_LOCK_DIR:-${TMPDIR:-/tmp}/switchboard-focus-verify.lock}"
 
@@ -26,7 +31,7 @@ mark_probe_close() {
     local uuid
     uuid=$(workspace_uuid_for_ref "$1" 2>/dev/null || true)
     [[ -n "$uuid" ]] || return 0
-    python3 - "$REPO_ROOT/.state/cmux-skip-record" "$uuid" <<'PY'
+    SWITCHBOARD_SCRIPTS_DIR="$LOCK_SCRIPTS_DIR" python3 - "$REPO_ROOT/.state/cmux-skip-record" "$uuid" <<'PY'
 try:
     import fcntl
 except ImportError:  # Windows: flock() over msvcrt, system/scripts/flock_compat.py

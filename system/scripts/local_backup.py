@@ -15,6 +15,7 @@ synced repo folder (such as Dropbox) carries the copy off the laptop. One dated 
 Commands (run from anywhere; all paths resolve to the main checkout):
 
     python3 system/scripts/local_backup.py run             take a backup now
+    python3 system/scripts/local_backup.py run --if-due    the scheduled form: skip when today's copy exists
     python3 system/scripts/local_backup.py list            backups on disk, with sizes
     python3 system/scripts/local_backup.py verify          re-check the newest backup
     python3 system/scripts/local_backup.py restore         show what a restore would do
@@ -72,6 +73,7 @@ DAILY_KEEP = 14
 WEEKLY_KEEP = 8
 ALERT_AGE_HOURS = 48
 ALERT_REPEAT_HOURS = 24
+LOCK_STALE_HOURS = 6  # a .run.lock older than this was left by a killed run
 SHRINK_LIMIT = 0.5  # a root under half its previous file count is refused
 MTIME_SLOP = 2.0  # seconds; zip and filesystem clocks round
 MAX_PLAIN_BYTES = 64 * 1024 * 1024  # non-transcript files larger than this are listed, not copied
@@ -947,14 +949,59 @@ def clear_stale_staging(host_dir: Path, older_than_hours: float = 24) -> None:
             remove_tree(path)
 
 
+def pid_alive(pid: int) -> bool:
+    """True when a process with this id is running. Never signals it: on Windows
+    os.kill(pid, 0) sends CTRL_C_EVENT, so ask the kernel for its exit code instead."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ctypes.get_last_error() == 5  # access denied: it exists
+        try:
+            code = ctypes.c_ulong()
+            return bool(kernel.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def lock_is_live(host_dir: Path, now: float | None = None) -> bool:
+    """A run holds the lock now: the file is younger than LOCK_STALE_HOURS and the pid
+    it names still runs. The task's 2-hour limit kills a run before its finally block,
+    so a lock can outlive its run; the pid tells, and the age covers an older lock with none."""
+    lock = host_dir / ".run.lock"
+    try:
+        age = (time.time() if now is None else now) - lock.stat().st_mtime
+        text = lock.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return False
+    if age > LOCK_STALE_HOURS * 3600:
+        return False
+    pid = text.split()[0] if text else ""
+    return pid_alive(int(pid)) if pid.isdigit() else True
+
+
 def take_lock(host_dir: Path) -> Path:
     lock = host_dir / ".run.lock"
-    if lock.exists() and time.time() - lock.stat().st_mtime > 6 * 3600:
+    if lock.exists() and not lock_is_live(host_dir):
         lock.unlink(missing_ok=True)
     try:
-        os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError as exc:
         raise BackupError(f"another backup is running ({lock})") from exc
+    try:
+        os.write(fd, f"{os.getpid()} {iso(now_utc())}\n".encode())
+    finally:
+        os.close(fd)
     return lock
 
 
@@ -995,6 +1042,30 @@ def slept_note(started: datetime, finished: datetime) -> str | None:
         return None
     return (f"the run took {int(minutes // 60)}h {int(minutes % 60)}m of wall time, so the machine probably slept during it; "
             "a normal run takes a few minutes")
+
+
+def not_due_reason(repo: Path, host: str, day: str) -> str | None:
+    """Why a scheduled run (run --if-due) has nothing to do, or None when it is due.
+
+    The task fires at 02:30 and again after each sign-in, because Task Scheduler never
+    catches up a start it skipped while nobody was signed in (a Windows Update restart
+    overnight). So one full copy per calendar day: a partial copy, a broken
+    one, or none at all means the run is due."""
+    host_dir = backups_root(repo) / host
+    if lock_is_live(host_dir):
+        return "another backup is running"
+    folder = host_dir / day
+    if not folder.is_dir():
+        return None
+    try:
+        manifest = read_manifest(folder)
+    except (OSError, ValueError):
+        return None
+    if manifest.get("partial") or (manifest.get("git_bundle") or {}).get("error"):
+        return None
+    if verify_dir(folder, quick=True):
+        return None  # a copy that fails its check (an archive gone or cut short) is no copy
+    return f"today's copy ({day}) already exists"
 
 
 def run_backup(repo: Path, home: Path | None = None, day: str | None = None, host: str | None = None,
@@ -1540,6 +1611,10 @@ def health(repo: Path, host: str | None = None, now: datetime | None = None) -> 
     state = read_state(repo)
     rows = [r for r in list_backups(backups_root(repo)) if r["host"] == host]
     newest = next((r for r in rows if not r.get("broken")), None)
+    # A laptop that slept for days starts the missed run at wake, and the 6-hour check can
+    # land minutes into it (alert at 11:35, copy done at 11:54). Old but being
+    # replaced right now is not something to act on; a lock older than LOCK_STALE_HOURS is.
+    running = lock_is_live(backups_root(repo) / host, now.timestamp())
     if state.get("last_status") == "failed":
         reason = f"the last backup run failed: {state.get('last_error') or 'no detail'}"
         out = {"status": "failed", "reason": reason}
@@ -1548,12 +1623,17 @@ def health(repo: Path, host: str | None = None, now: datetime | None = None) -> 
         hours = (now - since).total_seconds() / 3600
         out = {"status": "stale" if hours > ALERT_AGE_HOURS else "none",
                "reason": f"no backup exists yet, {hours:.0f} hours after this check first ran"}
+        if out["status"] == "stale" and running:
+            out = {"status": "running", "reason": "no backup exists yet, and the first one is running now"}
     else:
         finished = parse_iso(newest["finished_at"])
         hours = (now - finished).total_seconds() / 3600 if finished else 1e9
         problems = verify_dir(Path(newest["path"]), quick=True)
         if problems:
             out = {"status": "broken", "reason": f"the newest backup ({newest['date']}) failed its check: {problems[0]}"}
+        elif hours > ALERT_AGE_HOURS and running:
+            out = {"status": "running", "reason": f"the newest backup ({newest['date']}) is {hours:.0f} hours old, "
+                                                   "and a new one is running now"}
         elif hours > ALERT_AGE_HOURS:
             out = {"status": "stale", "reason": f"the newest backup ({newest['date']}) is {hours:.0f} hours old, over the {ALERT_AGE_HOURS}-hour limit"}
         else:
@@ -1602,6 +1682,10 @@ def alert_if_needed(repo: Path, report: dict[str, Any], send: Callable[[Path, st
         state.pop("alert_sent_at", None)
         write_state(repo, state)
         return False
+    if report["status"] == "running":
+        # Wait for it: the run either clears this (ok) or records its own failure.
+        write_state(repo, state)
+        return False
     last = parse_iso(state.get("alert_sent_at"))
     if state.get("alert_status") == report["status"] and last and (now - last) < timedelta(hours=ALERT_REPEAT_HOURS):
         write_state(repo, state)
@@ -1638,8 +1722,16 @@ def record_run(repo: Path, result: dict[str, Any] | None, error: str | None) -> 
 def cmd_run(args: argparse.Namespace) -> int:
     repo = args.repo
     started = now_utc()
+    day = args.date
+    if args.if_due:
+        day = day or datetime.now().strftime("%Y-%m-%d")  # the same date for the check and the run
+        reason = not_due_reason(repo, args.host, day)
+        if reason:
+            # Nothing ran, so the last real run's status and warnings stay as they are.
+            print(json.dumps({"status": "skipped", "date": day, "reason": reason, "at": iso(started)}))
+            return 0
     try:
-        result = run_backup(repo, home=args.home, day=args.date, host=args.host, allow_shrink=args.allow_shrink)
+        result = run_backup(repo, home=args.home, day=day, host=args.host, allow_shrink=args.allow_shrink)
         error = result.get("error")
     except Exception as exc:  # every failure becomes a recorded status and a CoS line
         result, error = None, f"{type(exc).__name__}: {exc}"
@@ -1719,7 +1811,7 @@ def cmd_health(args: argparse.Namespace) -> int:
     sent = alert_if_needed(args.repo, report) if args.alert else False
     print(json.dumps({**report, "alert_sent": sent}, indent=1))
     # Under --alert a problem is handled by the alert, so the scheduler logs no task error.
-    return 0 if args.alert or report["status"] in ("ok", "none") else 1
+    return 0 if args.alert or report["status"] in ("ok", "none", "running") else 1
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -1732,6 +1824,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     run.add_argument("--date", default=None)
     run.add_argument("--no-alert", action="store_true")
     run.add_argument("--allow-shrink", action="store_true", help="publish even if a folder lost over half its files")
+    run.add_argument("--if-due", action="store_true",
+                     help="scheduled runs: do nothing when today's full copy exists or another run is going")
     run.set_defaults(func=cmd_run)
     sub.add_parser("list").set_defaults(func=cmd_list)
     verify = sub.add_parser("verify")

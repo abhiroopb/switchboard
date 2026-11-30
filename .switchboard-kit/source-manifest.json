@@ -1,5 +1,5 @@
 {
- "count": 1225,
+ "count": 1256,
  "files": {
   ".agents/skills/asd-ste100/LICENSE": {
    "sha256": "d3c674e8592076c9021a59b55177adbcba6fd7e1710082becb922522b22ec672",
@@ -290,7 +290,7 @@
    "source": "repo"
   },
   ".claude/hooks/switchboard-guardrails.py": {
-   "sha256": "f6e45e85d6c967cf850960cdd7748440e6be71e490cc6bb6318d3e31fb8ce7b6",
+   "sha256": "1b02a062294de036d8b449f5dfcf20862c980d3b91c86b981d0fa0121537532d",
    "source": "repo"
   },
   ".claude/settings.json": {
@@ -342,7 +342,7 @@
    "source": "repo"
   },
   "AGENTS.md": {
-   "sha256": "d09623cf97a331f8480110861e324e2a040b3a45263b6df4adbb9be174dfbeca",
+   "sha256": "f54e5f366ea5357a837cfdadc3e2e7146b16d5c33419c87443f2ae40026ec399",
    "source": "repo"
   },
   "CLAUDE.md": {
@@ -386,7 +386,7 @@
    "source": "repo"
   },
   "adapters/PORTABILITY.md": {
-   "sha256": "1b0577d41bdbd5d5c85960c29e8c02e8542afe16c907a57f32c21ef903555862",
+   "sha256": "ff2ceadcb023be3edff6e3a62754648cb0d0acf4ef712e3eec4b47f84010c44a",
    "source": "repo"
   },
   "adapters/README.md": {
@@ -406,7 +406,7 @@
    "source": "repo"
   },
   "adapters/portability.json": {
-   "sha256": "703acb690deb8b0a34913a7544d0a9544e66e6f77b3ead659d2a84d77904e54f",
+   "sha256": "71bf5d6ff49644e88261da8ed963b82a2730dd5f5596e26e6707041a25510bf9",
    "source": "repo"
   },
   "daemon/amp-mem-weekly-distill.sh": {
@@ -442,7 +442,7 @@
    "source": "repo"
   },
   "docs/backup-and-restore.md": {
-   "sha256": "0aa55dccb1a689bf90abf26e18e3c6d61f742cdd1e5d0e851ada596d3114c91a",
+   "sha256": "dcb0f9bd2a938e6810f1c2010dcc8391565136f415b446252be94eaf200a6618",
    "source": "repo"
   },
   "docs/browser-control.md": {
@@ -494,7 +494,7 @@
    "source": "repo"
   },
   "docs/obsidian-onboarding.md": {
-   "sha256": "57533a292fa5a7db2d92ed91a202f0d23b58ec161a97cc842f0dd938e3d1a1b8",
+   "sha256": "3deb4fcc2ead128d04d3c1c1d15a97217df458113593f09530f7da4e701c19ad",
    "source": "repo"
   },
   "docs/profiles.md": {
@@ -502,7 +502,7 @@
    "source": "repo"
   },
   "docs/runbooks/agents-md-detail.md": {
-   "sha256": "30524f26826d2f1ddc01e0de47f2bcd1015a925316eb7ae79c7cc5e71aaea985",
+   "sha256": "40e1d8227756d42d278bc7e99a8325291eff1ab46b3bf3e059699b1d3b57841d",
    "source": "repo"
   },
   "install.py": {
@@ -770,7 +770,7 @@
    "source": "repo"
   },
   "system/amp-plugins/switchboard-guardrails.ts": {
-   "sha256": "84fc8ea1eb2e42bd497f82d5c0ad5e3c156a2d475bc1e4f8017f1371964296fa",
+   "sha256": "b3e0f8bddd5404fea6322fe7e3c78e26fceff056abdef4cee843e0bca5c13fd3",
    "source": "repo"
   },
   "system/amp-plugins/switchboard-runtime.ts": {
@@ -790,11 +790,11 @@
    "source": "repo"
   },
   "system/amp-plugins/switchboard/amp-mem.test.ts": {
-   "sha256": "e6f7882f53a84d98230798ec639f4c804600538e1a3fa343a0fc1f4907ff5135",
+   "sha256": "33edf285c7d9a14f5cdc761870957a86b05a2a1d8f99fc5a1a88ef16bde61a61",
    "source": "repo"
   },
   "system/amp-plugins/switchboard/auto-pilot-router.test.ts": {
-   "sha256": "951e308655c3256b238905e15393c8cc46974b8c8ef4b0dea5417c75d4e2065e",
+   "sha256": "cc33d66a9b29d538373730e7bd1be600d639148ea263f58e6e684b4091f45a72",
    "source": "repo"
   },
   "system/amp-plugins/switchboard/browser-automation.test.ts": {
@@ -845,6 +845,14 @@
    "sha256": "cbb9739d885b5302fc6d5c0f0b75c562f4135e33fb3c0e3da6783e709544c29b",
    "source": "repo"
   },
+  "system/amp-plugins/switchboard/dropbox-clone.test.ts": {
+   "sha256": "bd8563d45dca57ed7fb5b9a8d7c7b599180edae3c7b29ed9fa8745ded557d350",
+   "source": "repo"
+  },
+  "system/amp-plugins/switchboard/dropbox-clone.ts": {
+   "sha256": "41e70cf583ed5e7858ac58ced1192f81c3ca34cdda0b279ffe3da501e47c35d9",
+   "source": "repo"
+  },
   "system/amp-plugins/switchboard/ephemeral-close.py": {
    "sha256": "f7d170ffdaa7c520e168856e951e54e08e46aacfe9b01376cf5648c72d64f25a",
    "source": "repo"
@@ -874,7 +882,11 @@
    "source": "repo"
   },
   "system/amp-plugins/switchboard/guardrails-rm-trash.test.ts": {
-   "sha256": "688c8df07eb650067ea0396a471777399f1ed78893b1314b59ba0c2fb6ddcee5",
+   "sha256": "c3c22fc54a08d45a2b4d22fe071c1ab847fe054cadd4279a20596c7b30448a79",
+   "source": "repo"
+  },
+  "system/amp-plugins/switchboard/heartbeat-gate.test.ts": {
+   "sha256": "9c40d0583dd0513c479c43248f8661894091868655b10483812cd4f2db0d1e2b",
    "source": "repo"
   },
   "system/amp-plugins/switchboard/install-bundle.test.ts": {
@@ -909,12 +921,16 @@
    "sha256": "3302a65ba00a8ed4cac31ca240426017098127a57bc55d40bbf1cb9fcea02bb9",
    "source": "repo"
   },
+  "system/amp-plugins/switchboard/phone-push-gate.test.ts": {
+   "sha256": "ba2ebfd8f6fd7a4adec86c82f09c7d3db903f56acb690d588ef7fb8c30b323d5",
+   "source": "repo"
+  },
   "system/amp-plugins/switchboard/rm-guard-quotes.test.ts": {
    "sha256": "78ffba6cd0a6cc672d2fb9b757b145d4e1afb6c128fd99c6d92e20ed10f6eb90",
    "source": "repo"
   },
   "system/amp-plugins/switchboard/rm-guard.test.ts": {
-   "sha256": "c4969ec0cceac19e1baa2e5b6eebcd3a85772007cbd814fc08da1b765104968a",
+   "sha256": "da8da67d3d941816b73adc7c77220c1a8131170b4d5822ef7e36b7a0d3c3837f",
    "source": "repo"
   },
   "system/amp-plugins/switchboard/rm-guard.ts": {
@@ -965,12 +981,16 @@
    "sha256": "40b3b55dbe89f55c3898ea555e5944d61802d38ee746f4bab55692fa1deae70d",
    "source": "repo"
   },
+  "system/amp-plugins/switchboard/worker-closed-gate.test.ts": {
+   "sha256": "979f6026d3d832de0f9e53c04388aa3b00f890b04be484ffe02d07d120809cf1",
+   "source": "repo"
+  },
   "system/amp-plugins/task-caffeinate.ts": {
    "sha256": "8406266ec7eb8f8145e79a868f5fe625c1d7effaf5c5d2f97eb1cd606dcd2c55",
    "source": "repo"
   },
   "system/amp-plugins/task-liveness.ts": {
-   "sha256": "2f1d5f88bd7923432a2efe343128371f92bb7c955c218ee0ccf05ed075a6df61",
+   "sha256": "ff5a5b4699bfc679a9fe6e451728ebea2ebf509ec8c13606e632e5c6fbc666be",
    "source": "repo"
   },
   "system/amp-plugins/watched-docs-refresh.ts": {
@@ -994,7 +1014,7 @@
    "source": "repo"
   },
   "system/amp-wrapper.sh": {
-   "sha256": "252ed6fcad7bc0b9cd0072a7d8714aeda14ae7568d4c9af6e101b451be586d50",
+   "sha256": "e47651887e6aaa5f218ffe17bb718a8dc565f8039a601d022f8a02869c4c87e4",
    "source": "repo"
   },
   "system/background-tasks.yaml": {
@@ -1030,7 +1050,7 @@
    "source": "repo"
   },
   "system/claude-marketplace/plugins/switchboard/README.md": {
-   "sha256": "3f655b29dfede7db4a1d2012ce585b81c4792c83377c8b24d168ec2b4a139195",
+   "sha256": "ae674d6d3dff9f5a498443079b98b0a45aa348a29f1317665fe991c3339ae88a",
    "source": "repo"
   },
   "system/claude-marketplace/plugins/switchboard/THIRD_PARTY.md": {
@@ -1234,7 +1254,7 @@
    "source": "repo"
   },
   "system/claude-marketplace/plugins/switchboard/hooks/amp-bridge.ts": {
-   "sha256": "56b9f51010f9399d892439f9c007977f4c9c6a0af6fea4b1b761981858ab7d41",
+   "sha256": "325710d523695792a198c1a0d8e2739f966041f6c72d8e5f3a2030f5d6bcd05a",
    "source": "repo"
   },
   "system/claude-marketplace/plugins/switchboard/hooks/claude-in-chrome-guard.py": {
@@ -1242,23 +1262,35 @@
    "source": "repo"
   },
   "system/claude-marketplace/plugins/switchboard/hooks/cmux-heartbeat.py": {
-   "sha256": "55a40bd1a1ea44f59944838edd4760907d05aeaab19826d641201d6e90ef75f0",
+   "sha256": "b1161b519a420ac9ef0c2c2ca9b6ec2b144e7f088adc1f6409f87377ce104f2b",
+   "source": "repo"
+  },
+  "system/claude-marketplace/plugins/switchboard/hooks/heartbeat-gate.ts": {
+   "sha256": "cdbbcf5cdadb1c2f8c6b89da97e919c96fcfd3c8a4a8477538a6afbee2e68f54",
    "source": "repo"
   },
   "system/claude-marketplace/plugins/switchboard/hooks/hooks.json": {
-   "sha256": "510b14d4ea2487e74acc6d06583e2311102dad657c1666aa101bfbc8bdaf1c8d",
+   "sha256": "b80d8cbfd6ccc0a744cc2331ab45ac24ffee77ac7d57a61c0b158ce924aaef35",
+   "source": "repo"
+  },
+  "system/claude-marketplace/plugins/switchboard/hooks/phone-push-gate.ts": {
+   "sha256": "6bfa143552680b51d8344d57b63d771e1ba41fd6a92b41703272b483a241383a",
    "source": "repo"
   },
   "system/claude-marketplace/plugins/switchboard/hooks/surface-context.py": {
-   "sha256": "d62e18c29f837a89097899ea160f0cad91a9c8347da56b593d0847fbd7c71a0c",
+   "sha256": "308f74a0c3834339c2628307ff258b32a6c888ba2e46745bdcc8953c9f420980",
+   "source": "repo"
+  },
+  "system/claude-marketplace/plugins/switchboard/hooks/worker-closed-gate.ts": {
+   "sha256": "35335af5915cd45fabddbe15abeb5e5eb2846cb5ff40149010338fd9ebd68d86",
    "source": "repo"
   },
   "system/claude-marketplace/plugins/switchboard/hooks/worker-closed.py": {
-   "sha256": "ff7057503990abd266349f7543de48a139b28aa4a8cc548b6895092bc4e0368c",
+   "sha256": "1466b8db2bd49f8f13198d71993b72c73513109c1c7736c9c81f19a82ef3da70",
    "source": "repo"
   },
   "system/cmux-helpers.sh": {
-   "sha256": "b1cbd22243d216e783efa320617857483a155b94339fa10959ad095bf9754b28",
+   "sha256": "10bec03b9460d7929aa0d9644e3925dcc947bcc47e650e652f1eb77a4ee9bd16",
    "source": "repo"
   },
   "system/cmux-sidebars/switchboard.swift": {
@@ -1278,7 +1310,7 @@
    "source": "repo"
   },
   "system/config/router.yaml": {
-   "sha256": "0bdae0a8f90cdff92dcec0b7943bbaa26a2379491d9d992ad5cb23e676059936",
+   "sha256": "dc1ed46c03ff77561c2afd29284b895c868aabd2b1217860f8b58a3d022c5c46",
    "source": "repo"
   },
   "system/config/runtime-adapter-map.yaml": {
@@ -1309,6 +1341,10 @@
    "sha256": "8c2f2231f5e913eda04be7732f033ecdfc60034298eeba5a91ba476a565899d5",
    "source": "repo"
   },
+  "system/config/workstream-blocked-words.txt": {
+   "sha256": "97dac2e1a86b5662c058957fe28158606e9f960697ca48711fe249f37565ff27",
+   "source": "repo"
+  },
   "system/connectors/README.md": {
    "sha256": "1b1c350c9c54e4f23882c01c09c31dea1fd93d4b699d4b7eaffb96ad7c032895",
    "source": "repo"
@@ -1334,7 +1370,7 @@
    "source": "repo"
   },
   "system/kit/README.md": {
-   "sha256": "be7bc31269f07f3e769bba64357a5f9e3bd22101d5d008879cac16a3a6ffdda4",
+   "sha256": "637ba0e8b3362a0859904a1cadc637b1dfc9195551fbb8a33a241df6e69fc389",
    "source": "repo"
   },
   "system/kit/adapter_indexes.py": {
@@ -1342,7 +1378,7 @@
    "source": "repo"
   },
   "system/kit/build_tier.py": {
-   "sha256": "b0d77dd59154ed3e1b1d03c6bb8a65578025af5f976d31931faa4b4f21862c1c",
+   "sha256": "6749c8163d3ccecff54413893579eb0857d631adcc8bdfb91451d2a79992c0b0",
    "source": "repo"
   },
   "system/kit/gitleaks.toml": {
@@ -1354,7 +1390,7 @@
    "source": "repo"
   },
   "system/kit/test_build_tier.py": {
-   "sha256": "5c85a38c37b20594f5ca4fc759b2da3816902a751581baf134e591b02f96c595",
+   "sha256": "ce4f08e5e628edea055567d173e72bdfc3933fd5712fbda58e49d60d5d892c8e",
    "source": "repo"
   },
   "system/kit/tiers.yaml": {
@@ -1382,7 +1418,7 @@
    "source": "repo"
   },
   "system/launchd/com.switchboard.local-backup.plist": {
-   "sha256": "15be7e13c99c07b4213bca5da29c2c785c49b0886319eb43b432a997f212c51a",
+   "sha256": "bd7b91a0facb3c40513de3224d77008869b25cd51aaf7b23d68bde679c5385fa",
    "source": "repo"
   },
   "system/launchd/com.switchboard.log-rotate.plist": {
@@ -1398,11 +1434,11 @@
    "source": "repo"
   },
   "system/prompts/dispatch-core-card.md": {
-   "sha256": "af309e589d7b663071caf5e4b5d9f3632e82ea5d8fc581ca06d7526fbbaf4cd2",
+   "sha256": "5b38869361d9528b04344008fd48e9bc7c23d18dfe159a3dceefdfd199207029",
    "source": "repo"
   },
   "system/prompts/dispatch-core.md": {
-   "sha256": "6954b9ef0b95b105f1b08e7911bc7e2bc1e9e13aee78e0c983959fb9a9cd81ac",
+   "sha256": "6e13ad78dd836b558905f9e8a888da82e784408fadebbce432a92a8540e5dd5f",
    "source": "repo"
   },
   "system/prompts/external-replies.md": {
@@ -1434,7 +1470,7 @@
    "source": "repo"
   },
   "system/scripts/archive-workstream.sh": {
-   "sha256": "88621b19683deaa6c4c1ffaae84c78c419c46a049a08b234412ef9491bbc37e9",
+   "sha256": "69a27904bfba24d8acc74673c39edb1ffaadca403dbb2d7106b8c4a9ad65e32e",
    "source": "repo"
   },
   "system/scripts/ask-cos.sh": {
@@ -1442,7 +1478,7 @@
    "source": "repo"
   },
   "system/scripts/ask_cos.py": {
-   "sha256": "1ee815e755b0e01b77a21f7b8758400a0c8c385c691a9eb0b328a362eca8d338",
+   "sha256": "d154fcd1ee53848f57f92fb6c6ae78e6285678a9c9b4860b60e013e20d1d55e4",
    "source": "repo"
   },
   "system/scripts/background_task_scheduler.py": {
@@ -1474,7 +1510,7 @@
    "source": "repo"
   },
   "system/scripts/check-digest-staleness.py": {
-   "sha256": "ca36d77e2ae3fdc86921b28ea471ea0f131638a7b497efc13c63af9f7e7e9a32",
+   "sha256": "f4f36feddd12990c751cb82da186b75ded389b517560851bc2959b764eb37795",
    "source": "repo"
   },
   "system/scripts/check-instruction-drift.py": {
@@ -1498,7 +1534,7 @@
    "source": "repo"
   },
   "system/scripts/check-windows-install.py": {
-   "sha256": "2f1b9982c40dbed0b1ef2c1f6a094aba02871e8688c285650c47e534bf4d17eb",
+   "sha256": "5d799e5e144a9a6d10aa16b3913a7076b84e88f30d015551c1d40143da683453",
    "source": "repo"
   },
   "system/scripts/classify-task-for-recall.py": {
@@ -1530,7 +1566,7 @@
    "source": "repo"
   },
   "system/scripts/cmux-relaunch-workspace.sh": {
-   "sha256": "d648fc2684d6d3350657ab0474146566d6200474da22b203d9b0ad580a32ba7c",
+   "sha256": "11f16613ff224b01d66a6e50b997b47b454ba9faf491459e612fc7783428d0aa",
    "source": "repo"
   },
   "system/scripts/cmux-rename-workspace.sh": {
@@ -1550,7 +1586,7 @@
    "source": "repo"
   },
   "system/scripts/command-center-action.sh": {
-   "sha256": "6e54d65845dcc81b8f1b8d035b4b6f38efbfe10a6430461236687541a9ca4093",
+   "sha256": "f5d4f353f11eef3051c4e012ded9fefc021393b6098239108ad22159a7ea3760",
    "source": "repo"
   },
   "system/scripts/command-center-digest.py": {
@@ -1558,7 +1594,7 @@
    "source": "repo"
   },
   "system/scripts/command-center-loop.sh": {
-   "sha256": "37340e8b83b479f9189a1c3c5956439bd1964cb6150ed11b9b1d3d64d9d5da20",
+   "sha256": "612bec9421d66cd0bdb20ef5f113d0fc4418af70d4a674471ca1bd4dd3162a0f",
    "source": "repo"
   },
   "system/scripts/command-center-render.py": {
@@ -1578,7 +1614,7 @@
    "source": "repo"
   },
   "system/scripts/cos-ack.sh": {
-   "sha256": "93965f65f7e3c279e1ec7c7a6f96e55e32fdae2b1fc46f3a2d90f2c9e65a7840",
+   "sha256": "2f683571dc36036d717d91516109f59c1622a356ecbcc36c6442bc3d602c98ab",
    "source": "repo"
   },
   "system/scripts/cos-latency-compare.py": {
@@ -1601,6 +1637,14 @@
    "sha256": "16f5f36a120702addd8cd27acf10a2509e66be5ae1be1d422ded5ad8c40a33ab",
    "source": "repo"
   },
+  "system/scripts/cos_outbox.py": {
+   "sha256": "20e0440313b117707ff9343e0e1e4165f5c53b86ffb0d2b1e27518b319217cb3",
+   "source": "repo"
+  },
+  "system/scripts/cos_phone_push.py": {
+   "sha256": "faac560d805915ec030d659304ec51bc862648dd2124c965f7a9178dfb7a5f45",
+   "source": "repo"
+  },
   "system/scripts/cos_review_actions.py": {
    "sha256": "916f6a1d174d2bb86d320c56de6b3c2c4f391d64fd600916ff739fdbd2f19d5b",
    "source": "repo"
@@ -1614,7 +1658,7 @@
    "source": "repo"
   },
   "system/scripts/cos_review_feed.py": {
-   "sha256": "242d9e6ed5c21ea16d3aad392afd4f3bf87d4f5dc449632b19fe87a55d78f779",
+   "sha256": "664415c74e5f9987a8ddf45569380f4d18a072e8eb786b2b5004d40a3ae14441",
    "source": "repo"
   },
   "system/scripts/cos_review_reply.py": {
@@ -1622,7 +1666,7 @@
    "source": "repo"
   },
   "system/scripts/dispatch.py": {
-   "sha256": "6d4df8a127efa3c1c5466be95c23da9fc390a22592419df8e0aa87790a20fafa",
+   "sha256": "4c2f48035085f296fc06d3934f211b5e03c244f07c76921743f6e5f193e86578",
    "source": "repo"
   },
   "system/scripts/downloads_handoff.py": {
@@ -1633,8 +1677,12 @@
    "sha256": "16d92d18b078aa59af08370661ae8942013ea7280810d609c4c5cb25836d93de",
    "source": "repo"
   },
+  "system/scripts/dropbox_hardlinks.py": {
+   "sha256": "740f1d51babfdb84ddc89f33496e437cc0a4ac3c476bd0588c56097b27bf1658",
+   "source": "repo"
+  },
   "system/scripts/emit-workspace-update.py": {
-   "sha256": "5311bca84b73a02ec45ff2cd41e4248215b3921959238f9ce2f71c0bb3eed35e",
+   "sha256": "83359e209bb33f21acf2db8f6f9855ed74601201d89f6e5b51c215842a33d985",
    "source": "repo"
   },
   "system/scripts/end-of-day-close.sh": {
@@ -1646,7 +1694,7 @@
    "source": "repo"
   },
   "system/scripts/ensure-p0-workspaces.sh": {
-   "sha256": "2d6f391f1276f2ba2e071c9ecc47dd68c826e6d05bd39b5452b23f2d2d56a9ca",
+   "sha256": "87e77fccf0ac29a228fc6506ca371982bcc27c6c760b574e13189603661f7c7a",
    "source": "repo"
   },
   "system/scripts/ensure-routine-workspaces.sh": {
@@ -1698,7 +1746,7 @@
    "source": "repo"
   },
   "system/scripts/image_compare.py": {
-   "sha256": "7981c66b3410813c64a43aaef489e1fe0cfbed008963a03f57983919544c7e6b",
+   "sha256": "4c1f2aac788fcb81cbf5d0f1e35a42d6392a60c8413408dfc854eb6e85193644",
    "source": "repo"
   },
   "system/scripts/install-all.sh": {
@@ -1710,7 +1758,7 @@
    "source": "repo"
   },
   "system/scripts/install-claude-code.sh": {
-   "sha256": "4fd4ab3b3694ea27e0f309fe3b32b208e92f9dcc1d2e0da6302f0a4406d23044",
+   "sha256": "c085b149e784fb9124ed71fea4bcb491e75778cb67715d047ba3882beb2ae6d5",
    "source": "repo"
   },
   "system/scripts/install-claude-skills.py": {
@@ -1750,7 +1798,11 @@
    "source": "repo"
   },
   "system/scripts/launch-cos.sh": {
-   "sha256": "110b632436a27507479897011386b0d5a5c8054195ec660e73f6c8a6f9a823a3",
+   "sha256": "4179820578755df6e8c4297e723dd5c4a675656eeea62873d25f3e7b5fbdf1a4",
+   "source": "repo"
+  },
+  "system/scripts/lazy_mcp.py": {
+   "sha256": "308418f7710fa8636cb99006d33e303f5b2fb8e0318e9935b33d8704c2957fcc",
    "source": "repo"
   },
   "system/scripts/lib/automation-dispatch.sh": {
@@ -1758,7 +1810,7 @@
    "source": "repo"
   },
   "system/scripts/lib/cmux-inject-guard.sh": {
-   "sha256": "21d4be68984c3561896bc8c170d3a2bf13794db161cf0a31257d5b4ebb0e8315",
+   "sha256": "5ce44ef173cd41eea3095aef5cb1457597073fe404bda5fd5f54a8d29fe609eb",
    "source": "repo"
   },
   "system/scripts/lib/comms-triage.sh": {
@@ -1806,7 +1858,7 @@
    "source": "repo"
   },
   "system/scripts/local_backup.py": {
-   "sha256": "1d4b62b3e92b4a7e15393063a35778937209be5f161fd269a76c6632b7e481d7",
+   "sha256": "365d8668d90c9e40266b9d69910087e4d1380edf4c4d1609b07e5b38de300210",
    "source": "repo"
   },
   "system/scripts/machine_role.py": {
@@ -1814,7 +1866,7 @@
    "source": "repo"
   },
   "system/scripts/main_rewrites.py": {
-   "sha256": "3796eb51d184b1716603e2f10b62f3db777ece3cd36b926d17d5c1ee44b33098",
+   "sha256": "0a500dd2b25cbda12f1d6945ea6c7b9eae1371201f41b1adc0cc5ba4f778a31b",
    "source": "repo"
   },
   "system/scripts/mark-scheduled-jobs-run.py": {
@@ -1830,15 +1882,15 @@
    "source": "repo"
   },
   "system/scripts/mux/cmux": {
-   "sha256": "244a94674a6c0752aaecd50744596d9d82914a0f32a72f7a1c00f9e2a6e99485",
+   "sha256": "c15bdb197cd7becc473cc99f4b78026dba5e79a037494cfdd84c9371b9c7d978",
    "source": "repo"
   },
   "system/scripts/mux/cmux-shim.py": {
-   "sha256": "99a00f7c5062ac0d9d0dd7ed3cddda719d1a59650d0b8a89db88896fdd945595",
+   "sha256": "c9589e9a8a8e76b2e1785d732fda7508c3973ca50e416ba152b054b124081e79",
    "source": "repo"
   },
   "system/scripts/mux/note-links.py": {
-   "sha256": "c75d908d5479464fe52f4de146ba68ec8490b34d5db27b1e690da42f6b896ca6",
+   "sha256": "17eed728024621a0ddc1b76c4746ed6744b5dd940f8b2d06eb7f60d187163f87",
    "source": "repo"
   },
   "system/scripts/mux/switchboard-board.py": {
@@ -1850,11 +1902,11 @@
    "source": "repo"
   },
   "system/scripts/new-workstream.py": {
-   "sha256": "f2a7c12641d480d49c9c87c39906e70ed2feaf3119c84b25f302005b4fd915b5",
+   "sha256": "946dab3cdebe1069ec0bcc070041d225972a6fec9e00bc81d65d79d70342237b",
    "source": "repo"
   },
   "system/scripts/next-up-digest.py": {
-   "sha256": "47def936d4c0e6f33f461c8a976de4399d05770c111a22e98a18fa8948319bd3",
+   "sha256": "f0de0d42d8742c9e26d2e5ce851590fdb6fa6bad87c3f467bbae14fc067c1f9d",
    "source": "repo"
   },
   "system/scripts/next-up-waiter.sh": {
@@ -1870,11 +1922,11 @@
    "source": "repo"
   },
   "system/scripts/owner_action_capture.py": {
-   "sha256": "a0fcfca6475fb2f2dd5100172617ec84c020fd5b91bd90b68cff680ff2c3fa7d",
+   "sha256": "0a48db8635e278a16e86d39d89c4712c03030469077bab5743b60179bdc3e884",
    "source": "repo"
   },
   "system/scripts/owner_browser.py": {
-   "sha256": "90e07b585a742737aba6bd986cf6619d6fd9e967d139189a58d53fd5c0bef71f",
+   "sha256": "0ec30f9bfdfe03feccacfdcc89520d0fa74df8cf4898e66119c92861c813cd44",
    "source": "repo"
   },
   "system/scripts/owner_browser_live_check.py": {
@@ -1882,7 +1934,7 @@
    "source": "repo"
   },
   "system/scripts/owner_tabs.py": {
-   "sha256": "3020eb7e3aaac506925d3747d1ed854804e34c1ddda1910af299ade133a6a00c",
+   "sha256": "56d2e830701808b01832f6b53884040daba20da4f4d076884afaea1415334c9c",
    "source": "repo"
   },
   "system/scripts/pending-calendar-invites.py": {
@@ -1966,19 +2018,19 @@
    "source": "repo"
   },
   "system/scripts/render-workstreams-readme.py": {
-   "sha256": "20035910e809f221fc0e4c1a070e19e3e7b36c8cbe939238e4cecf3cdb456a50",
+   "sha256": "0561bfdbe459840a79bc7b12908c34882da496ccc2ba83f51bb24263606fe5af",
    "source": "repo"
   },
   "system/scripts/reply_check.py": {
-   "sha256": "1543e9ded1f1c1f5315c1ea9005c9f601018bcccc5e31feeeedf02956c22ed2b",
+   "sha256": "93091a56daa40cd1052f963b29085fec6d8cf6e0c916eea990ccff5492056b4a",
    "source": "repo"
   },
   "system/scripts/repo_paths.py": {
-   "sha256": "70ca0e5fd40136184aeae3d04fa6dc9fc5d82b293193b9ceb360add2017738ef",
+   "sha256": "ebdf783421d1a3127102da279ca71cf0c9107df41f99586ce42ac2f9501172e9",
    "source": "repo"
   },
   "system/scripts/report-to-cos.sh": {
-   "sha256": "cffee9c43a5d742b0663c2d0387c26d3f3ecc054a86f40c725970806b2cbcc44",
+   "sha256": "4151fe14c0829e5e4636ec5d8babf95e58aed891f66b3a8ef84211885d94acf0",
    "source": "repo"
   },
   "system/scripts/report-waiter.sh": {
@@ -1997,8 +2049,12 @@
    "sha256": "e9811f16e97167ed680733f01eaf3d75d756d37dacdd1ee22b6f0ae4dcb7f9e6",
    "source": "repo"
   },
+  "system/scripts/restart-cos.sh": {
+   "sha256": "3054c8ac68f50102479d97c25fd182ec1bb952cbdf11f06072c84f340a6705cd",
+   "source": "repo"
+  },
   "system/scripts/review_surface.py": {
-   "sha256": "ab8fb542e3d75306c434a696655f1b46ad918478d9102a9bd64e47edb9078acf",
+   "sha256": "684ca6fa8ac02f85c421537b23a3a8ddc9edfb76b1ed9a9b07a91579f1efee13",
    "source": "repo"
   },
   "system/scripts/rotate-cos-thread.sh": {
@@ -2022,7 +2078,7 @@
    "source": "repo"
   },
   "system/scripts/router-self-close.sh": {
-   "sha256": "bbbd9de35281b6ae5968069bfc0a52bb4028a7651973cc47db328e83e3e636da",
+   "sha256": "52b24b2cdcb26095225a3e087156611c057e326ccc60b895886675c8f3b9910b",
    "source": "repo"
   },
   "system/scripts/run-background-tasks.sh": {
@@ -2038,7 +2094,7 @@
    "source": "repo"
   },
   "system/scripts/running-task-state.py": {
-   "sha256": "5e03c4a4f2085d08555242830d96167ef99109aa8914d79cd284fcab6eb50ecd",
+   "sha256": "a7a42d58fffc030867b4b6be9990a2484a2cca1ad52d28f3efa9ddb45314a1aa",
    "source": "repo"
   },
   "system/scripts/running_tasks_badge.py": {
@@ -2094,7 +2150,7 @@
    "source": "repo"
   },
   "system/scripts/sod-workspace-plan.py": {
-   "sha256": "1d21867381fef80b83336f2c11e9bd120e41ed275f3db6a40d3f401ecb97ec3f",
+   "sha256": "2b4c986c6ed2761e3c929895a6a4285354e395d9395e0e656dbbe545f9915c3b",
    "source": "repo"
   },
   "system/scripts/source_jsonl_lock.py": {
@@ -2106,7 +2162,7 @@
    "source": "repo"
   },
   "system/scripts/start-end-of-day-teardown.sh": {
-   "sha256": "cf7f9c2d54047d6e3bead2a9a78bd44eac1fe1778e9c8d9b2cf1487c19b1a078",
+   "sha256": "c82a82267a56345ef7945f492fa36cd0066b04648c6e94812309b049958ab2a4",
    "source": "repo"
   },
   "system/scripts/surface-registry.py": {
@@ -2205,6 +2261,10 @@
    "sha256": "9e1124dfd07bb1b29fba0bb04c30b35b3978473931f203a1d5344342b9039e2e",
    "source": "repo"
   },
+  "system/scripts/test_archived_context_writes.py": {
+   "sha256": "bdd53ccbf364fe8a418cd3da5ab197f59e59dc79a82696b82a3faf58fea8c4b8",
+   "source": "repo"
+  },
   "system/scripts/test_ask_cos.py": {
    "sha256": "cfa1e8892ff247cf1526374dae5801d91886cd7998ac9d2fb8d8422369e42d07",
    "source": "repo"
@@ -2246,7 +2306,7 @@
    "source": "repo"
   },
   "system/scripts/test_cmux_heartbeat.py": {
-   "sha256": "0a35c9fe15ed93729d7254a37ee022a4d0b32fe94d6a9e8636a7551f2f9dc933",
+   "sha256": "fe7ed052bd101befdec835637789dce97b5ff0b7afa14abf9ced931573cdc328",
    "source": "repo"
   },
   "system/scripts/test_cmux_new_contextual_amp_tab.py": {
@@ -2254,7 +2314,11 @@
    "source": "repo"
   },
   "system/scripts/test_cmux_shim.py": {
-   "sha256": "4c4408f0f2cd13d1bae79e4c0823ff258b43adf056f6a8196075a0b168ca5ca5",
+   "sha256": "83cb3fa79ea73ad1d91cdf8638dbc550e40976481fd848d27a308a7312f4260e",
+   "source": "repo"
+  },
+  "system/scripts/test_cmux_wrapper_pathconv.py": {
+   "sha256": "b538d5532e6bcc99a7bf7ca89ba8801e8c2759002d84c7a10f535cd145d5046b",
    "source": "repo"
   },
   "system/scripts/test_command_center_action_wmux.py": {
@@ -2266,15 +2330,27 @@
    "source": "repo"
   },
   "system/scripts/test_compare_links.py": {
-   "sha256": "1e1162a8f64fbf335373214a4aeeaccde086069d75bbed19723b246dc2a63115",
+   "sha256": "ca61bc270dcfaa4f65158028bdbd949bb1b0df7daa090175235448263cd5c728",
+   "source": "repo"
+  },
+  "system/scripts/test_cos_ack.py": {
+   "sha256": "12c44fec6224027d3f7673f2b4ba21063ab035b2c9ca02fd357340e25982acc2",
    "source": "repo"
   },
   "system/scripts/test_cos_autobind.py": {
    "sha256": "999a7bf187ea2b147abcd4f8fb1d068a1f1c580f4638ac36ce5318aee29aa24a",
    "source": "repo"
   },
+  "system/scripts/test_cos_outbox.py": {
+   "sha256": "f8501f9d13841f6b68610cc63919c4e30312e389be9b49c44982e451c2eff4e9",
+   "source": "repo"
+  },
   "system/scripts/test_cos_phase0.py": {
    "sha256": "fa8721c3b61b502bed810f3f049ba6b3cc5c35dfa9a07da499dd832c62ae2e8f",
+   "source": "repo"
+  },
+  "system/scripts/test_cos_phone_push.py": {
+   "sha256": "11de43c267eea062d3322db0818ae07ba9d0d76cd362d72792204cf81468148c",
    "source": "repo"
   },
   "system/scripts/test_cos_show_draft.py": {
@@ -2282,11 +2358,11 @@
    "source": "repo"
   },
   "system/scripts/test_digest_stale_alarm.py": {
-   "sha256": "5834e311a3788fd632f7838cd3e7e4a1eed3a5465bfe9aed2abf6eb83a8f1be7",
+   "sha256": "2af062f8f7f5ac94191f7ab443c8e3c8e62e6add148cbfbd9f760538b1c36e68",
    "source": "repo"
   },
   "system/scripts/test_dispatch.py": {
-   "sha256": "2f306bcacd68b7377bde28add2e9a8bab072c408d24a1d32df17105ecb53b10d",
+   "sha256": "00a4354bd440e932afc61cf7adf41de9ecf0b50f205d592b905367074d38d82a",
    "source": "repo"
   },
   "system/scripts/test_dispatch_lock_unlink.py": {
@@ -2301,8 +2377,16 @@
    "sha256": "de0e4e34f63120fba9f54eb05d8d4956227079ade8f7fc6cde632caf61213763",
    "source": "repo"
   },
+  "system/scripts/test_dropbox_hardlink_guard.py": {
+   "sha256": "82dfbb08f7860e6e99e6d0f78f12a1dfc215ef2c39308eabacd896f68117c927",
+   "source": "repo"
+  },
+  "system/scripts/test_emit_workspace_update_close.py": {
+   "sha256": "e1c9b02af34ccf64f2a04a3dc175162f10ebec4c62cb5809aebc587dc1b6a957",
+   "source": "repo"
+  },
   "system/scripts/test_filing_promise.py": {
-   "sha256": "58625650c0a48daa225925b7fef81623f13308f36fc6c7eb2c32276df31f374a",
+   "sha256": "0dd9c1355d27df8bc972b6133cca26131c6b960727c4a3492bcfc9b67927e536",
    "source": "repo"
   },
   "system/scripts/test_flock_compat.py": {
@@ -2314,7 +2398,7 @@
    "source": "repo"
   },
   "system/scripts/test_image_compare.py": {
-   "sha256": "537ca6b84452aded3770a85f4cc047096a03dc2bf1bd98a479ba5f5defa78a9b",
+   "sha256": "e6f5658764e4a24d24bcd381569e8b25cee291fb72fd44b581103acd5092586f",
    "source": "repo"
   },
   "system/scripts/test_inject_guard_own_paste.py": {
@@ -2338,7 +2422,11 @@
    "source": "repo"
   },
   "system/scripts/test_launch_cos.py": {
-   "sha256": "76c28bd68f33e11540e9526e19623cc57ac557cd8207d8f653c36644fd665840",
+   "sha256": "a466865e6a87572949c22d0cefe233d787f0fc33c94c90b9ca3f9ea2097f10c9",
+   "source": "repo"
+  },
+  "system/scripts/test_lazy_mcp.py": {
+   "sha256": "6af80c7397f775b513352419dc63ae382a16141ba544a519b380587d4e5963f2",
    "source": "repo"
   },
   "system/scripts/test_lint_workstream_metadata.py": {
@@ -2346,7 +2434,11 @@
    "source": "repo"
   },
   "system/scripts/test_local_backup.py": {
-   "sha256": "203cc98ea7ccc635fcb3711bb8d3c35a477ee5c2f3a1bd41123132946eea71a0",
+   "sha256": "7e74f176cc47d21acbe4f8c01b38ee5ad007fb564cbfcac5647161e4d6111280",
+   "source": "repo"
+  },
+  "system/scripts/test_lock_helper_no_root.py": {
+   "sha256": "3232c96bc5d62ebaddf14688153c81f18afbb1bf2d4e0b1fb2c11feb2486784f",
    "source": "repo"
   },
   "system/scripts/test_machine_role.py": {
@@ -2358,11 +2450,15 @@
    "source": "repo"
   },
   "system/scripts/test_mux_backends.py": {
-   "sha256": "22916cacf723970e33436e035a15b43464c7d6218ae25d629ce21662abc5d1e7",
+   "sha256": "6462b02c8015afc5565cca6c469c573e0c9c9d8293a3eeeeeedda0637e4ce97d",
    "source": "repo"
   },
   "system/scripts/test_new_workstream.py": {
-   "sha256": "0fad26a61f81652e191ff5a05ba1bd937bae47a4494304ed89b4a882527f13b7",
+   "sha256": "66ea7bf83807a5de28dbb64bf60afddd036a7265e4d9c87c38b3d4e1733f9deb",
+   "source": "repo"
+  },
+  "system/scripts/test_no_loopback_links.py": {
+   "sha256": "9dfb257b5523a7e44e59c2a2d2e8de85bf10bf5bbdd254d0e666764c9201070f",
    "source": "repo"
   },
   "system/scripts/test_no_window.py": {
@@ -2370,7 +2466,11 @@
    "source": "repo"
   },
   "system/scripts/test_note_links.py": {
-   "sha256": "80cfd7d521b4f137acd1e6835a6103f7bdeadbef6cea0f7a504c54bbea362d59",
+   "sha256": "6be86565cd3c4918d4b7e45233b67d05420099f1d769b441433dacb68a5c0970",
+   "source": "repo"
+  },
+  "system/scripts/test_obsidian_compare_notes.py": {
+   "sha256": "7ddf4f7ea64a1d18d77d80c5b18604a735d88838c4d629e1ec2bf47b52a0fa86",
    "source": "repo"
   },
   "system/scripts/test_obsidian_link_handler.py": {
@@ -2386,7 +2486,7 @@
    "source": "repo"
   },
   "system/scripts/test_owner_browser.py": {
-   "sha256": "066e7583ea4092d4988c1857af263d625492660827012e840a8dce0e9d9ae1d5",
+   "sha256": "f0e312582995705949f17e920f77ec554b340acce64184dc08fbb1e1988e52db",
    "source": "repo"
   },
   "system/scripts/test_owner_tabs_screen_agent.py": {
@@ -2409,6 +2509,10 @@
    "sha256": "3b8007bcf764a40ca264cad25681b6b4ce574634a49baabcc208ecccea191990",
    "source": "repo"
   },
+  "system/scripts/test_process_starts.py": {
+   "sha256": "2076d7a7621f566b99d82a0adac9036004a423cfcb4ff1e05e312c0182654a70",
+   "source": "repo"
+  },
   "system/scripts/test_queue_real_next_step.py": {
    "sha256": "db3621ca824c9a99dfe5c3ec496a54ba08802c49a8b997d18ef95ea0d7814787",
    "source": "repo"
@@ -2421,8 +2525,16 @@
    "sha256": "0211bb8e8de31bf3d160d5ab33dfa19b99e11c5e590ee8afb16d5c6d23b9ec27",
    "source": "repo"
   },
+  "system/scripts/test_render_workstreams_readme.py": {
+   "sha256": "c66b6160d72dec11fe8a7dd3d02d34eb6c7ef7eef5ff20f4bda5f9a141aa7e8e",
+   "source": "repo"
+  },
   "system/scripts/test_report_delivery.py": {
-   "sha256": "b3d18ea21f94ccd1a7f7f93a61a6f217a22e078ea160b406e303fec9fbe50b48",
+   "sha256": "61b6e819d77940153cfb8a0414fb86994b85e3a6c032570a4ddc3941b711ec38",
+   "source": "repo"
+  },
+  "system/scripts/test_report_dry_run.py": {
+   "sha256": "b22f00fd3514952056dc913e9072bff284407e3a5f1e40991d571d755c8b953d",
    "source": "repo"
   },
   "system/scripts/test_report_queue.py": {
@@ -2433,12 +2545,16 @@
    "sha256": "c98df5c7376a5b9807a22eb8d86e8c37ae88b238907c16dccdc3252200e6eca0",
    "source": "repo"
   },
+  "system/scripts/test_restart_cos.py": {
+   "sha256": "357bca4f28d42178bbeaa18734ef58dd9a93b1e5a4344fd3ad7214d9e92b3a78",
+   "source": "repo"
+  },
   "system/scripts/test_review_surface_links.py": {
-   "sha256": "3d98680b090c7dc180ad2858a2c308fdc05209bb84a3a74a0d654fb7f4f95b17",
+   "sha256": "d7abf3a7365d2b0c415aba2d1925219a06acd65802f22ac373dfaf84f96c242e",
    "source": "repo"
   },
   "system/scripts/test_router_context_pack.py": {
-   "sha256": "fbb3698cfedbb8ab098e2b6c3cc557c2f0533a96ff373cd92753dfe5f00257f9",
+   "sha256": "0ab7e18a1eb1e7eb4906857780b9451efbdf30ce1e48148a053af3ba29b0f640",
    "source": "repo"
   },
   "system/scripts/test_router_dispatch_delivery.py": {
@@ -2450,7 +2566,7 @@
    "source": "repo"
   },
   "system/scripts/test_running_task_ledger.py": {
-   "sha256": "2b4166c231f6a383750a262697a5d89651cbb4a147fd7cb553fe83bf1dae6e93",
+   "sha256": "706035f8503e73afd55fa1287e7f2f5ff5efb86606d6cedc4a79a0bab2585d9f",
    "source": "repo"
   },
   "system/scripts/test_scheduled_jobs.py": {
@@ -2482,7 +2598,7 @@
    "source": "repo"
   },
   "system/scripts/test_sod_workspace_plan.py": {
-   "sha256": "780b2c8df4ef0192129a26154d9905ccedfce37d685115854fc34a7f9ab7ec4c",
+   "sha256": "cd559a8f331c3f51d17926243c56bd115b61b82650dbc67e0198ecbda58739cc",
    "source": "repo"
   },
   "system/scripts/test_switchboard_board.py": {
@@ -2542,7 +2658,7 @@
    "source": "repo"
   },
   "system/scripts/test_windows_capacity.py": {
-   "sha256": "67a599dc6149dbe394c3e6ac613664f61bdac5d5a254518d90abb4144c827e44",
+   "sha256": "48b60df9bf495673c2d7b900bdc955338bc8560f5ff4572a0ad4b35feeb9db0b",
    "source": "repo"
   },
   "system/scripts/test_windows_portability.py": {
@@ -2550,7 +2666,7 @@
    "source": "repo"
   },
   "system/scripts/test_windows_process_rate.py": {
-   "sha256": "5b9f4292e1dac79fdb466532b6aa30a18917a6edab962b1f187fde2e3081c674",
+   "sha256": "ce2b7ab2ea8f03982081730a5ba65617f40bf3d5a9660038bd01f67f0933a63a",
    "source": "repo"
   },
   "system/scripts/test_winlink_relink.py": {
@@ -2562,11 +2678,15 @@
    "source": "repo"
   },
   "system/scripts/test_worker_closed.py": {
-   "sha256": "5811ae12dfc4d74693c1fb7961a9dd300eda2359409cda8852ef2f21a4973480",
+   "sha256": "0393c18bf5970917afe606295f54ee8c0e7cb54564db5663b736ccc5d50fa936",
+   "source": "repo"
+  },
+  "system/scripts/test_workstream_archive.py": {
+   "sha256": "ec590c6adf9bfdca95c13ca8e8c3d7d00bd1d50f2c52595087b25c7d8d1704cd",
    "source": "repo"
   },
   "system/scripts/turn_wait.py": {
-   "sha256": "29b569a84e32b949873bc4b1ca0b05e8e4bac12277723efb6d3e329ce39bcc9e",
+   "sha256": "fcfc7033cab9f0a957ddbac84d878e69f99835b3e14fb5801f819574108c5dd9",
    "source": "repo"
   },
   "system/scripts/usage_limits.py": {
@@ -2578,7 +2698,7 @@
    "source": "repo"
   },
   "system/scripts/verify-cmux-focus-contract.sh": {
-   "sha256": "1c9b82688ddd5a7cf09b91ec9ea655c0ba816a3fc5f0b120c264b4c53ef9e33d",
+   "sha256": "28b56331c9380299ce771d32a77f17793b1d020a89cd45979d35231047b9baf0",
    "source": "repo"
   },
   "system/scripts/verify-kit-install.sh": {
@@ -2607,6 +2727,10 @@
   },
   "system/scripts/workspace-session-state.py": {
    "sha256": "dd6e78753dbaf79f8d483d80b20583373069f568c0ddf558cc1e1be3086f3c21",
+   "source": "repo"
+  },
+  "system/scripts/workstream_archive.py": {
+   "sha256": "23a4c3ed46997fe5bbf85ceea3450bd6860ce821fdcb4e46c66abf4daf9aa3f7",
    "source": "repo"
   },
   "system/scripts/workstream_metadata.py": {
@@ -4734,7 +4858,7 @@
    "source": "repo"
   },
   "system/windows/README.md": {
-   "sha256": "3261c7898ea1f52bf45eeca675b43312bfa23d49fc583e1f97bbcc62b0c90543",
+   "sha256": "734230ef3b027e8e96a9a214715bb1a4eeef31225cde4080120f1b398bf53889",
    "source": "repo"
   },
   "system/windows/amp-obsidian-editor.ps1": {
@@ -4742,7 +4866,7 @@
    "source": "repo"
   },
   "system/windows/apply-hook-profile.py": {
-   "sha256": "9d5e65b53b9c6926d595c8dd23783d6f7c78452d6d1d16043a29d15385e8ca14",
+   "sha256": "8e500d240329cff5b649269060ca941f472b6982a346bdad62af6048cb426164",
    "source": "repo"
   },
   "system/windows/cmux.cmd": {
@@ -4774,7 +4898,7 @@
    "source": "repo"
   },
   "system/windows/register-scheduled-tasks.ps1": {
-   "sha256": "9f2a6dd5f861473b5dd2d6f262145793aabc30295da1bcf866a198428ef2357e",
+   "sha256": "74cb466c7e5371d006263d76889c010d006fedd70ba7125cd452f9b9eb0b6eb3",
    "source": "repo"
   },
   "system/windows/seed-session.ps1": {

@@ -182,7 +182,7 @@ class SourceTitleOwnerTest(unittest.TestCase):
         self.assertEqual(ranked[0]["slug"], "maple-book-club")
         self.assertTrue(ranked[0]["evidence"][0].startswith('source title "Maple Proposal"'), ranked[0]["evidence"])
 
-    def test_without_the_title_nothing_names_the_book_club(self) -> None:
+    def test_without_the_title_nothing_names_heliobot(self) -> None:
         ranked = MODULE.rank_workstreams(self.PROMPT, self.ROWS, [])
         self.assertFalse(any(e.startswith("source title") for r in ranked for e in r["evidence"]))
 

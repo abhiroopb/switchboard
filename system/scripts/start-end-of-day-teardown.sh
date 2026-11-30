@@ -9,6 +9,11 @@ LOG_DIR="${EOD_LOG_DIR:-$REPO_ROOT/system/state/logs}"
 # The child inherits the kernel lock across exec. Acquisition and spawn are
 # one critical section, including concurrent CoS and legacy Router callers.
 LOCK_FILE="${EOD_LOCK_FILE:-$REPO_ROOT/system/state/eod-teardown.lock.json}"
+# On Windows the lock blocks below import flock_compat from this script's folder.
+# Without it the fallback was $SWITCHBOARD_ROOT or ~/Development/switchboard, so an install
+# elsewhere with no root set (a fresh kit install) failed the import. pwd -W gives
+# the C:/ form native Python can open.
+LOCK_SCRIPTS_DIR="${SWITCHBOARD_SCRIPTS_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && { pwd -W 2>/dev/null || pwd; })}"
 INVOKING_WORKSPACE="${SWITCHBOARD_INVOKING_WORKSPACE_REF:-}"
 TASK_ID=""
 ORIGIN="cos"
@@ -81,7 +86,7 @@ teardown_args=(env "SWITCHBOARD_INVOKING_WORKSPACE_REF=$INVOKING_WORKSPACE" \
 # Never unlink the guard inode: waiters and children must lock the same file.
 # The OS releases it after the child exits, including crashes. No age-based
 # expiry can admit a duplicate while a slow teardown is still running.
-launch_json="$(python3 - "$LOCK_FILE" "$log_file" "$INVOKING_WORKSPACE" "$TASK_ID" "$ORIGIN" "${teardown_args[@]}" <<'PY'
+launch_json="$(SWITCHBOARD_SCRIPTS_DIR="$LOCK_SCRIPTS_DIR" python3 - "$LOCK_FILE" "$log_file" "$INVOKING_WORKSPACE" "$TASK_ID" "$ORIGIN" "${teardown_args[@]}" <<'PY'
 import json, os, signal, subprocess, sys, time
 try:
     import fcntl

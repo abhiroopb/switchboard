@@ -96,6 +96,44 @@ class FilingPromise(unittest.TestCase):
                 self.assertEqual(rs.filing_promises(sentence), [])
                 self.assertEqual(rs.unbacked_filing_promise(sentence), [])
 
+    def test_file_after_a_noun_is_a_file_on_disk(self) -> None:
+        # the Example Notes done report got
+        # "Filing promised ('file this task')" for a file it deleted.
+        for sentence in (
+            "The UI dump file this task wrote was removed.",
+            "Cleanup: the UI dump file this task wrote was removed, and nothing else changed.",
+            "The log file this run wrote stays in the scratch folder.",
+            "The temp file the worker made was deleted.",
+        ):
+            with self.subTest(sentence=sentence):
+                self.assertEqual(rs.filing_promises(sentence), [])
+                self.assertEqual(rs.unbacked_filing_promise(sentence), [])
+
+    def test_file_as_a_verb_stays_flagged(self) -> None:
+        for sentence in (
+            "File a ticket for the login bug.",
+            "Next: file a bug against the importer.",
+            "We will also file two things with the platform team.",
+            "switchboard will file a ticket for the importer.",
+            "The worker should file an issue for it.",
+            "Please file a bug for the sync job.",
+            "The dump file was removed, and I will file a ticket for the leak.",
+            # A verb-only allow list missed these.
+            "Workers file a ticket for each failure.",
+            "Agents file a bug when the sync breaks.",
+            "Let me file a ticket for the importer.",
+            "Can someone file a bug for this?",
+            "Should the owner file a ticket?",
+            "- [ ] file a bug for the importer",
+            "1) file a ticket for the leak",
+            "## File a bug",
+            "Owner action — file a ticket.",
+            '"file a bug" is the next step',
+        ):
+            with self.subTest(sentence=sentence):
+                self.assertTrue(rs.filing_promises(sentence), sentence)
+                self.assertTrue(rs.unbacked_filing_promise(sentence), sentence)
+
     def test_an_issue_log_entry_with_a_kit_item_does_not_trigger(self) -> None:
         # An entry in the Windows issue log that also names a kit item is not a record.
         for sentence in (

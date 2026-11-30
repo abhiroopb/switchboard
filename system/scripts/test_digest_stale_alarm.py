@@ -48,5 +48,45 @@ class AlarmLine(unittest.TestCase):
                 self.assertRegex(text, r"Options: \(a\) .+; \(b\) .+ Lean: [ab] because ")
 
 
+class AwakeWorkingTime(unittest.TestCase):
+    """Only loop time counts (the laptop slept four
+    working days and the alarm called the digest 5.0 working days stale)."""
+
+    HOURS = {"zone": ZONE, "start": 8 * 60, "end": 18 * 60}
+    GAP = stale.timedelta(minutes=45)
+
+    def at(self, text: str) -> datetime:
+        return datetime.fromisoformat(text).astimezone(timezone.utc)
+
+    def run_ticks(self, anchor: str, since: datetime, stamps: list[str], alarm: dict | None = None) -> dict:
+        alarm = dict(alarm or {})
+        for text in stamps:
+            current = self.at(text)
+            awake, skipped = stale.awake_working_seconds(alarm, anchor, since, current, self.HOURS, self.GAP)
+            alarm = {"checked_at": stale.iso(current), "awake_anchor": anchor,
+                     "awake_seconds": awake, "skipped_seconds": skipped}
+        return alarm
+
+    def test_a_gap_longer_than_the_limit_is_skipped(self) -> None:
+        posted = self.at("2026-11-13T17:30:00-08:00")
+        out = self.run_ticks("p1", posted, ["2026-11-13T17:40:00-08:00", "2026-11-20T11:30:00-08:00",
+                                            "2026-11-20T11:40:00-08:00"])
+        self.assertEqual(out["awake_seconds"], 10 * 60)      # 11:30-11:40 next Fri; the first check has no earlier tick
+        self.assertGreater(out["skipped_seconds"], 4 * 10 * 3600)
+
+    def test_no_earlier_check_counts_nothing_and_a_new_anchor_restarts(self) -> None:
+        posted = self.at("2026-11-16T09:00:00-08:00")
+        out = self.run_ticks("p1", posted, ["2026-11-16T12:00:00-08:00"])
+        self.assertEqual(out["awake_seconds"], 0)
+        out = self.run_ticks("p2", posted, ["2026-11-16T12:10:00-08:00"], alarm={**out, "awake_seconds": 999})
+        self.assertEqual(out["awake_seconds"], 10 * 60)      # p2 is a new post: the old total is dropped
+
+    def test_never_posted_keeps_counting(self) -> None:
+        floor = datetime.min.replace(tzinfo=timezone.utc)
+        stamps = [f"2026-11-16T{h:02d}:{m:02d}:00-08:00" for h in range(8, 19) for m in (0, 30)]
+        out = self.run_ticks("never-posted", floor, stamps)
+        self.assertEqual(out["awake_seconds"], 10 * 3600)    # 08:00 to 18:00, half-hour ticks
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -64,6 +64,8 @@ ENV = {
     # No test reads a real Drive, Slack, Jira, Linear, or GitHub title; the
     # linked-title tests patch dispatch.link_titles.fetch_titles.
     "SWITCHBOARD_LINK_TITLES_OFFLINE": "1",
+    # new-workstream.py reads no machine's blocked-word list (local/workstream-blocked-words.txt).
+    "SWITCHBOARD_WORKSTREAM_BLOCKED_WORDS_FILES": "",
     # A queued steer never spawns a real deliver-steers process from a test; the
     # queued-steer tests call deliver_queued_steers directly.
     "SWITCHBOARD_NO_STEER_SPAWN": "1",
@@ -281,7 +283,7 @@ class ExplicitWorkstreamTests(unittest.TestCase):
 
 
 class MaintenanceMisfileWarningTests(unittest.TestCase):
-    """A brief sent to switchboard-maintenance that reads as an owner topic gets a one-line warning and
+    """rt-000000000229: a brief sent to switchboard-maintenance that reads as an owner topic gets a one-line warning and
     still routes. Invented text only."""
 
     def test_owner_topic_brief_warns(self) -> None:
@@ -372,7 +374,8 @@ class WorkstreamCreationRuleTests(unittest.TestCase):
         self.assertEqual((choice["slug"], choice["reason"], choice["created"]), ("signup-notes", "directive-created", True))
         (scaffold,) = self.scaffold_calls()
         self.assertEqual(scaffold[scaffold.index("--name") + 1], "signup-notes")
-        self.assertTrue(scaffold[2].startswith("Workstream: signup-notes."), "the ask is the scaffold's provenance")
+        self.assertEqual(scaffold[-2], "--", "the prompt follows --, so a leading \"-\" is never an option")
+        self.assertTrue(scaffold[-1].startswith("Workstream: signup-notes."), "the ask is the scaffold's provenance")
         self.assertFalse(any(c[1].endswith("router-context-pack.py") for c in self.calls), "ranking must not run for a proposed slug")
         self.assertIn("in new workstream signup-notes (proposed in the ask); the owner: keep it, or name the owner",
                       dispatch.owner_note(choice))
@@ -413,6 +416,103 @@ class WorkstreamCreationRuleTests(unittest.TestCase):
             choice = dispatch.choose_workstream("Workstream: shared\nContinue.", dispatch.DEFAULTS,
                                                 continuation_of="rt-000000000047")
         self.assertEqual((choice["slug"], choice["reason"]), ("switchboard-maintenance", "continuation"))
+
+    REFUSAL = "--name 'offline-media-app': contains URL fragments (app)"
+
+    def refusing_run(self, pack: dict):
+        """new-workstream.py refuses the proposed --name; a derived name scaffolds."""
+        inner = self.fake_run(pack)
+
+        def run(cmd, **kw):
+            if cmd[1].endswith("new-workstream.py") and "--name" in cmd:
+                self.calls.append(cmd)
+                return argparse.Namespace(stdout=json.dumps({"error": self.REFUSAL, "created": False}),
+                                          stderr=f"error: {self.REFUSAL}", returncode=2)
+            return inner(cmd, **kw)
+        return run
+
+    def test_refused_directive_is_named_in_the_message(self) -> None:
+        # rt-00000000020d: "Workstream: offline-media-app" was refused on "app" and the ask went
+        # to example-notes with no word to CoS. Wrong impl (the old one): no directive_refused,
+        # and owner_note reads as if the router chose freely.
+        with patch.object(dispatch, "run", side_effect=self.refusing_run({"candidate_owners": []})), \
+                patch.object(dispatch, "log"):
+            choice = dispatch.choose_workstream("Workstream: offline-media-app\nBuild the offline media app.",
+                                                dispatch.DEFAULTS)
+        self.assertEqual(choice["slug"], "zz-derived-slug")
+        self.assertEqual(choice["directive_refused"], {"slug": "offline-media-app", "reason": self.REFUSAL})
+        note = dispatch.owner_note(choice)
+        self.assertTrue(note.startswith(f"; the Workstream: offline-media-app line was refused ({self.REFUSAL}), "
+                                        "so the ask went to zz-derived-slug instead"), note)
+        self.assertIn("in new workstream zz-derived-slug", note, "the usual new-owner note still follows")
+        self.assertEqual(len([c for c in self.scaffold_calls() if "--name" in c]), 1, "the refused name is tried once")
+
+    def test_refused_directive_is_named_when_the_ack_defers(self) -> None:
+        # The async ack plans with --dry-run; the refusal reaches the message the same way.
+        with patch.object(dispatch, "run", side_effect=self.refusing_run({"candidate_owners": [
+                {"slug": "garden-revamp", "score": 100, "evidence": ['match term "offline media"']}]})), \
+                patch.object(dispatch, "log"):
+            choice = dispatch.choose_workstream("Workstream: offline-media-app\nBuild the offline media app.",
+                                                dispatch.DEFAULTS, defer_scaffold=True)
+        self.assertEqual((choice["slug"], choice["reason"]), ("garden-revamp", "strong-match"))
+        self.assertIn("the Workstream: offline-media-app line was refused", dispatch.owner_note(choice))
+        self.assertNotIn("offline-media-app", dispatch.NAME_REFUSALS, "the reason is consumed, never reused")
+
+    def test_refused_continuation_directive_is_tried_once(self) -> None:
+        # A continuation whose parent row is gone tries the first-line name once; the later
+        # directive branch must not try it again.
+        with patch.object(dispatch.ledger, "load_payload", return_value={"tasks": []}), \
+                patch.object(dispatch, "run", side_effect=self.refusing_run({"candidate_owners": []})), \
+                patch.object(dispatch, "log"):
+            choice = dispatch.choose_workstream("Workstream: offline-media-app\nContinue the app.",
+                                                dispatch.DEFAULTS, continuation_of="rt-000000000000")
+        self.assertEqual(len([c for c in self.scaffold_calls() if "--name" in c]), 1)
+        self.assertEqual(choice["directive_refused"]["slug"], "offline-media-app")
+
+    def test_url_directive_is_refused_before_any_scaffold(self) -> None:
+        # EXPLICIT_WORKSTREAM stops at the first dot, so "Workstream: docs.google.com/..." used
+        # to scaffold a workstream named "docs".
+        for prompt in ("Workstream: docs.google.com/document/d/abc\nFix it.", "Workstream: linear.app\nFix it.",
+                       "Workstream: https://example.com/a\nFix it."):
+            self.calls.clear()
+            with patch.object(dispatch, "run", side_effect=self.fake_run({"candidate_owners": []})), \
+                    patch.object(dispatch, "log"):
+                choice = dispatch.choose_workstream(prompt, dispatch.DEFAULTS)
+            self.assertFalse([c for c in self.scaffold_calls() if "--name" in c], prompt)
+            self.assertIn("is a URL, not a workstream name", choice["directive_refused"]["reason"], prompt)
+            self.assertIn("line was refused", dispatch.owner_note(choice), prompt)
+
+    def test_directive_cut_short_is_refused_not_scaffolded(self) -> None:
+        # EXPLICIT_WORKSTREAM stops at "_", "%", "@", or ":", so these read as "media" or "foo".
+        for token, cut in (("media_tracking", "media"), ("foo%20bar", "foo"), ("foo@bar", "foo"),
+                           ("foo:bar", "foo"), ("Foo's", "foo"), ("example-app-v1.7", "example-app-v1")):
+            prompt = f"Workstream: {token}\nFix it."
+            self.assertEqual(dispatch.directive_url_shape(prompt), token, token)
+            self.calls.clear()
+            with patch.object(dispatch, "run", side_effect=self.fake_run({"candidate_owners": []})), \
+                    patch.object(dispatch, "log"):
+                choice = dispatch.choose_workstream(prompt, dispatch.DEFAULTS)
+            self.assertFalse([c for c in self.scaffold_calls() if "--name" in c], token)
+            self.assertEqual(choice["directive_refused"]["reason"],
+                             f"{token!r} is not a kebab-case workstream name (it would be cut to {cut!r})", token)
+        for prompt in ("Workstream: `offline-media-app`\nFix it.", "Workstream: offline-media-app? or not",
+                       "(Workstream: offline-media-app)", "Workstream: Offline-Media-App\nFix it."):
+            self.assertEqual(dispatch.directive_url_shape(prompt), "", prompt)
+
+    def test_directive_url_shape_matches_only_a_web_address(self) -> None:
+        for token in ("slack-archives-cleanup", "docs-view-redesign", "docs-google", "github-pull", "linear-app",
+                      "notion-so", "offline-media-app."):
+            self.assertEqual(dispatch.directive_url_shape(f"Workstream: {token}\nFix it."), "", token)
+        for token in ("https://example.com/a", "www-example", "claude.ai", "notion.so", "team/issue", "a?b=c",
+                      "budget#q3", "a&b"):
+            self.assertEqual(dispatch.directive_url_shape(f"Workstream: {token}\nFix it."), token, token)
+
+    def test_accepted_directive_carries_no_refusal(self) -> None:
+        with patch.object(dispatch, "run", side_effect=self.fake_run({"candidate_owners": []})):
+            choice = dispatch.choose_workstream("Workstream: offline-media-app\nBuild it.", dispatch.DEFAULTS)
+        self.assertEqual((choice["slug"], choice["reason"]), ("offline-media-app", "directive-created"))
+        self.assertNotIn("directive_refused", choice)
+        self.assertNotIn("refused", dispatch.owner_note(choice))
 
     def test_reserved_or_private_directive_is_not_created(self) -> None:
         # Wrong impl: "Workstream: _archive" or "Workstream: shared" scaffolds a folder in a reserved place.
@@ -663,13 +763,14 @@ class LinkedTitleOwnerTests(WorkstreamCreationRuleTests):
 
 
 class IncidentOwnerRoutingTests(unittest.TestCase):
-    """A dispatch with no --workstream must not scaffold a stray workstream when an owner
-    exists. Reading only the top-ranked candidate lets switchboard-maintenance's big config win on
-    shared words as a weak match, so every named owner below it is ignored. The real router-context-pack.py ranks each shortened prompt against a hermetic workstreams tree
+    """dispatches with no --workstream scaffolded stray workstreams although an
+    owner existed. Only the top-ranked candidate was read, and switchboard-maintenance's big config
+    sat there on shared words as a weak match, so every named owner below it was ignored. The
+    real router-context-pack.py ranks each shortened prompt against a hermetic workstreams tree
     whose switchboard-maintenance and session-review configs share many words with every ask."""
 
-    BIG = ("Owns switchboard scripts, router, dispatch, worker tabs, owner tabs, review notes, review links, "
-           "Claude Code settings, hooks, skills, image generation, email drafting, flyer and export packaging, "
+    BIG = ("Owns switchboard scripts, router, dispatch, worker tabs, owner tabs, review notes, Obsidian links, "
+           "Claude Code settings, hooks, skills, image generation, email drafting, poster and kit packaging, "
            "Windows install tests, drift check, reports, root cause analysis, options with a lean, "
            "seed catalog sheets, labeling research, spreadsheet review, pick up finished work.")
     TREE = {
@@ -764,7 +865,7 @@ class IncidentOwnerRoutingTests(unittest.TestCase):
         choice = self.choose(self.DUPLICATE)
         self.assertEqual((choice["slug"], choice["created"]), ("switchboard-maintenance", False))
 
-    def test_flyer_ask_goes_to_the_flyer_skill_owner(self) -> None:
+    def test_poster_ask_goes_to_the_poster_skill_owner(self) -> None:
         choice = self.choose(self.FLYER)
         self.assertEqual((choice["slug"], choice["created"]), ("flyer-skill", False))
 
@@ -1922,6 +2023,67 @@ class ReapSettlesCancelledAndUnlandedTests(HermeticRepo):
         self.assertFalse(result["closed"][0]["was_open"])
         self.assertTrue(self._git("branch", "--list", self.branch).strip())
 
+    # rt-000000000209: the failed Galaxy Tab row's continuation landed its work as
+    # its own commit, so the old branch never "landed" and reap kept the tab, the worktree, and
+    # a commit holding a private identifier forever. Wrong impls: keep a superseded branch
+    # forever; drop it while the continuation is still running or has not landed; drop
+    # uncommitted edits along with it; never revisit a row an earlier reap kept.
+    def superseded_rows(self, heir_status: str = "done", landed: str | None = "HEAD", **old) -> None:
+        (self.path / "a.md").write_text(f"old branch commit {old.get('note', '')}\n")
+        self._git("commit", "-q", "-am", "work", cwd=self.path)
+        finished = iso(datetime.now(timezone.utc) - timedelta(minutes=30))
+        sha = self._git("rev-parse", landed).strip() if landed else ""
+        heir = {"id": "rt-heir", "status": heir_status, "origin": "cos", "workstream": "switchboard-maintenance",
+                "continuation_of": "rt-wt", "created_at": iso(datetime.now(timezone.utc)), "branch": "task/rt-heir",
+                **({"landed_commit": sha} if sha else {})}
+        write_ledger(self.worker_row(status="failed", report_delivered=True, finished_at=finished,
+                                     attempt_began_at=self.stale, **old), heir)
+
+    def test_failed_row_superseded_by_a_landed_continuation_is_reaped_and_dropped(self) -> None:
+        self.superseded_rows()
+        with redirect_stderr(io.StringIO()):
+            result = dispatch.reap_all(dispatch.config())
+        self.assertEqual([c["task_id"] for c in result["closed"]], ["rt-wt"])
+        self.assertEqual(self.closed, ["workspace:40"])
+        self.assertFalse(self.path.exists())
+        self.assertEqual(self._git("branch", "--list", self.branch).strip(), "")
+        self.assertEqual(self.row()["superseded_by_landed"], "rt-heir")
+        self.assertTrue(self.row()["superseded_branch_tip"])
+        self.assertNotIn("worktree_preserved", self.row())
+
+    def test_superseded_branch_stays_while_the_continuation_runs_or_has_not_landed(self) -> None:
+        for status, landed in (("active", "HEAD"), ("done", None), ("failed", "HEAD")):
+            with self.subTest(status=status, landed=landed):
+                self.superseded_rows(heir_status=status, landed=landed, note=f"{status}-{landed}")
+                result = dispatch.reap_all(dispatch.config())
+                self.assertEqual(result["skipped"], [{"task_id": "rt-wt", "reason": f"branch {self.branch} has not landed on main"}])
+                self.assertTrue(self.path.is_dir())
+
+    def test_superseded_branch_with_uncommitted_edits_is_parked_not_deleted(self) -> None:
+        self.superseded_rows()
+        self.workspaces = []
+        (self.path / "b.md").write_text("unsaved\n")
+        with redirect_stderr(io.StringIO()):
+            dispatch.reap_all(dispatch.config())
+        self.assertTrue(self.path.is_dir())                  # "commits and uncommitted edits": kept as before
+        self.assertEqual((self.path / "b.md").read_text(), "unsaved\n")
+        self.assertNotIn("superseded_by_landed", self.row())
+
+    def test_a_row_kept_by_an_earlier_reap_is_dropped_once_its_continuation_lands(self) -> None:
+        self.superseded_rows(reaped_at=self.stale, worktree_preserved=str(self.path), worktree_holds="commits")
+        self.workspaces = []
+        with redirect_stderr(io.StringIO()):
+            dispatch.reap_all(dispatch.config())
+        self.assertFalse(self.path.exists())
+        self.assertNotIn("worktree_preserved", self.row())
+        self.assertEqual(self.row()["superseded_by_landed"], "rt-heir")
+
+    def test_superseded_kill_switch_keeps_the_branch(self) -> None:
+        self.superseded_rows()
+        with patch.dict(os.environ, {"SWITCHBOARD_REAP_SUPERSEDED": "off"}):
+            result = dispatch.reap_all(dispatch.config())
+        self.assertEqual(result["skipped"], [{"task_id": "rt-wt", "reason": f"branch {self.branch} has not landed on main"}])
+
     def test_other_terminal_rows_still_wait_for_their_report(self) -> None:
         # No summary on the row: the report still lives only in the tab, so neither
         # a waiter nor the loop could replay it. The tab stays.
@@ -1931,8 +2093,9 @@ class ReapSettlesCancelledAndUnlandedTests(HermeticRepo):
         self.assertEqual(result["skipped"], [{"task_id": "rt-wt", "reason": "report not delivered yet"}])
         self.assertEqual(self.closed, [])
 
-    # Swap pressure: done worker tabs must not sit behind "report not delivered
-    # yet" while a detached report-waiter.sh already holds each report and the
+    # Swap pressure review:
+    # eleven done worker tabs (≈9 GB resident) sat behind "report not delivered
+    # yet" while a detached report-waiter.sh already held each report and the
     # command-center loop retries every terminal row with a summary on each tick.
     # A done row whose report is carried that way closes; the row's summary and
     # report_delivered flag are untouched so the carrier still delivers it.
@@ -2165,8 +2328,8 @@ class DecideTests(HermeticRepo):
 
 
 class WorkerTabIdentityTests(HermeticRepo):
-    """Worker tabs are titled like the owner tab
-    plus a slot number ("⚖️ Meal Planner 2") and carry the description
+    """rt-00000000022a: worker tabs are titled like the owner tab
+    plus a slot number ("⚖️ Billing Revamp 2") and carry the description
     "switchboard worker <task-id>". Wrong impls: a renamed owner tab passes as a worker
     because its title ends in a digit; one worker reaps another's tab; two
     concurrent workers of one workstream take the same slot; a tab whose row has
@@ -2742,7 +2905,8 @@ class StaleRunningStampTests(HermeticRepo):
         self.assertIsNone(dispatch.thread_idle_since_export({"messages": [ended, {"role": "user", "createdAt": "2026-10-15T05:57:25Z"}]}),
                           "a user message last is a prompt or tool result the agent has not answered")
         self.assertIsNone(dispatch.thread_idle_since_export({"messages": [{"role": "assistant", "state": {"type": "streaming"}}]}))
-        # The assistant "completed" by calling shell_command; the tool ran for 60 s before its result message existed.
+        # A worker at 06:18:54Z: the assistant "completed" by
+        # calling shell_command; the tool ran for 60 s before its result message existed.
         tool_pending = {"role": "assistant", "state": {"type": "complete", "stopReason": "tool_use"}, "createdAt": "2026-10-15T06:18:54.045Z",
                         "content": [{"type": "tool_use", "name": "shell_command"}]}
         self.assertIsNone(dispatch.thread_idle_since_export({"messages": [ended, tool_pending]}),
@@ -3307,6 +3471,27 @@ class StuckRouteTests(HermeticRepo):
         self.assertEqual([(s["task_id"], s["status_was"]) for s in result["stuck"]], [("rt-q", "queued")])
         self.assertIn("stuck: queued for 45m with no live thread (no worker tab", self.notified[-1][2])
 
+    def test_queued_row_held_by_the_usage_limit_or_by_this_release_pass_is_not_stuck(self) -> None:
+        # rt-000000000210 a1: queued 37 min behind capacity, then the usage limit;
+        # a slot freed at 6:13 PM PT while release still held it on the limit, and the stuck
+        # rule flagged it. Wrong impl: the stuck rule knows capacity and memory but not the
+        # holds release_queued applies first.
+        queued = {"id": "rt-q", "status": "queued", "origin": "cos", "workstream": "switchboard-maintenance", "prompt": "later",
+                  "attempt": 1, "attempt_id": "rt-q.a1.aaa", "agent": "claude",
+                  "created_at": iso(datetime.now(timezone.utc) - timedelta(minutes=37))}
+        write_ledger(queued)
+        with patch.object(dispatch, "usage_limit_until", return_value=datetime.now(timezone.utc) + timedelta(minutes=17)):
+            self.assertTrue(dispatch.queue_pause_hold(queued).startswith("usage limit until"))
+            self.assertEqual(dispatch.flag_stuck_routes(self.CFG)["stuck"], [], "held by the usage limit")
+        release = 'log line\n{"started": [], "held": [{"task_id": "rt-q", "waiting_on": "capacity"}]}'
+        self.assertEqual(dispatch.released_held_ids(release), ["rt-q"])
+        self.assertEqual(dispatch.released_held_ids("not json"), [])
+        self.assertEqual(dispatch.flag_stuck_routes(self.CFG, held=dispatch.released_held_ids(release))["stuck"], [],
+                         "held by this sweep's release pass")
+        self.assertEqual(self.notified, [])
+        self.assertEqual([s["task_id"] for s in dispatch.flag_stuck_routes(self.CFG, held=[])["stuck"]], ["rt-q"],
+                         "nothing holds it: stuck as before")
+
     def test_rule_is_off_at_zero_and_skips_an_empty_session_store(self) -> None:
         write_ledger(self.routing_row(60))
         self.assertEqual(dispatch.flag_stuck_routes({**self.CFG, "stuck_routing_minutes": 0})["stuck"], [])
@@ -3461,6 +3646,183 @@ class WedgedWorkerTests(HermeticRepo):
         self.assertEqual(dispatch.thread_last_activity_export({"messages": [{"usage": {"timestamp": "2026-10-23T18:00:00Z"}}]}),
                          datetime(2026, 10, 23, 18, 0, tzinfo=timezone.utc))
         self.assertIsNone(dispatch.thread_last_activity_export({}))
+
+
+class ClaudeWorkerWedgeTests(HermeticRepo):
+    """rt-000000000216: the sweep flagged the Example Notes worker (a Claude
+    session in a wmux tab) "wedged: no tool result for 3h, last thread message 2h ago, no cmux
+    stamp". Its turn had ended at 7:08 PM PT, parked on the owner's Allow click; at 8:03 PM PT
+    Claude Code compacted the idle session, writing a summary user record, which the
+    transcript reader took for a turn in flight. On this laptop the heartbeat hook is stripped
+    and wmux keeps no lifecycle stamp, so nothing else spoke. The owner's steer at 10:36 PM PT
+    woke it, and the label stayed up while it worked, because only a heartbeat lifted it.
+    Wrong impls: read a compaction summary as a turn; judge a Claude worker on the heartbeat
+    when its transcript, sub-agent files or background-task output move; flag a worker whose
+    turn ended (that is idle) or one waiting on the owner; keep the mark once it works again;
+    restart, close or re-dispatch anything on a wedge."""
+
+    SID = "5306bb21-1233-4796-98b7-0891de51cf00"
+    CFG = {**dispatch.DEFAULTS, "wedged_hours": 2}
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.now = datetime.now(timezone.utc)
+        self.projects = Path(self.tmp.name) / "projects"
+        self.task_temp = Path(self.tmp.name) / "claude-temp"
+        self.task_temp.mkdir()
+        for p in (patch.dict(os.environ, {"SWITCHBOARD_TEST_SANDBOX": "1"}),
+                  patch.object(dispatch, "CLAUDE_PROJECTS", self.projects),
+                  patch.object(dispatch, "CLAUDE_TASK_TEMP", self.task_temp),
+                  patch.object(dispatch, "read_tab_screen", lambda ref, lines=50: None)):
+            p.start()
+            self.addCleanup(p.stop)
+        # wmux: the session store binds the tab, with no lifecycle stamp.
+        self.agents[self.SID] = {"workspace_id": "w-40", "title": "🧰 Example Notes 1"}
+        self.path_file = self.projects / "C--worktree-example-notes" / f"{self.SID}.jsonl"
+        self.path_file.parent.mkdir(parents=True)
+
+    def ago(self, hours: float) -> str:
+        return iso(self.now - timedelta(hours=hours))
+
+    def records(self, *rows: dict) -> None:
+        self.path_file.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        old = (self.now - timedelta(hours=3)).timestamp()
+        os.utime(self.path_file, (old, old))
+
+    def launch(self) -> dict:
+        return {"type": "user", "timestamp": self.ago(5), "message": {"role": "user", "content": "Read the launch prompt"}}
+
+    def tool_call(self, hours: float) -> list[dict]:
+        return [{"type": "assistant", "timestamp": self.ago(hours),
+                 "message": {"role": "assistant", "stop_reason": "tool_use",
+                             "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}]}},
+                {"type": "user", "timestamp": self.ago(hours),
+                 "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}}]
+
+    def parked(self, hours: float) -> dict:
+        return {"type": "assistant", "timestamp": self.ago(hours),
+                "message": {"role": "assistant", "stop_reason": "end_turn",
+                            "content": [{"type": "text", "text": "Stopping here until you click Allow in Brave."}]}}
+
+    def idle_compaction(self, hours: float) -> list[dict]:
+        return [{"type": "system", "subtype": "compact_boundary", "timestamp": self.ago(hours), "content": "Conversation compacted"},
+                {"type": "user", "timestamp": self.ago(hours), "isCompactSummary": True, "isVisibleInTranscriptOnly": True,
+                 "message": {"role": "user", "content": "This session is being continued from a previous conversation"}},
+                {"type": "system", "subtype": "informational", "timestamp": self.ago(hours),
+                 "content": "Compacted while idle, before the prompt cache expired"}]
+
+    def claude_row(self, **extra) -> dict:
+        return self.worker_row(thread_id=self.SID, session_id=self.SID, agent="claude", workspace_ref="workspace:516",
+                               started_at=self.ago(5), heartbeat_at=self.ago(3), updated_at=self.ago(3), **extra)
+
+    def ledger_row(self) -> dict:
+        return ledger.find_task(ledger.load_payload(), "rt-wt")
+
+    def flag(self) -> dict:
+        return dispatch.flag_wedged_workers(self.CFG)   # the real readers: thread_last_activity and claude_liveness
+
+    def assert_no_sweep_action(self) -> None:
+        row = self.ledger_row()
+        for key in ("wedged_at", "wedged", "recovery_action"):
+            self.assertNotIn(key, row)
+        self.assertEqual((row["status"], row["attempt_id"]), ("active", "rt-wt.a1.aaa"), "never re-dispatched")
+        self.assertEqual((self.notified, self.closed), ([], []), "no alert and no tab closed")
+
+    def test_the_incident_a_parked_worker_compacted_while_idle_is_not_wedged(self) -> None:
+        self.records(self.launch(), *self.tool_call(3.1), self.parked(3), *self.idle_compaction(2))
+        tail = dispatch.claude_transcript_tail(self.SID)
+        self.assertEqual((tail["last_role"], tail["stop_reason"]), ("assistant", "end_turn"),
+                         "the compaction summary is not the last turn")
+        self.assertIsNotNone(dispatch.thread_idle_since(self.SID), "parked at its prompt reads idle")
+        write_ledger(self.claude_row())
+        self.assertEqual(self.flag()["wedged"], [])
+        self.assert_no_sweep_action()
+
+    def test_a_worker_making_tool_calls_is_never_wedged_whatever_the_heartbeat_says(self) -> None:
+        self.records(self.launch(), *self.tool_call(0.1), *self.tool_call(0.05)[:1])
+        write_ledger(self.claude_row())
+        self.assertEqual(self.flag()["wedged"], [], "foreground tool calls 3 to 6 minutes ago")
+        self.assert_no_sweep_action()
+
+    def test_background_task_activity_counts_as_work(self) -> None:
+        self.records(self.launch(), *self.tool_call(3.1)[:1])   # mid-turn, last record 3 h old
+        output = self.task_temp / "84585c1a6f0e4052" / self.SID / "tasks" / "bwjfayh1x.output"
+        output.parent.mkdir(parents=True)
+        output.write_text("still building\n", encoding="utf-8")
+        write_ledger(self.claude_row())
+        self.assertEqual(self.flag()["wedged"], [], "a background task wrote output minutes ago")
+        output.unlink()
+        self.records(self.launch(), *self.tool_call(3.1)[:1],
+                     {"type": "queue-operation", "operation": "dequeue", "timestamp": self.ago(0.2),
+                      "content": "<task-notification>sleep 600 done"})
+        self.assertEqual(self.flag()["wedged"], [], "a background timer's notice taken by the main loop is work")
+        sub = self.path_file.parent / self.SID / "subagents" / "agent-1.jsonl"
+        sub.parent.mkdir(parents=True)
+        self.records(self.launch(), *self.tool_call(3.1)[:1])
+        sub.write_text("{}\n", encoding="utf-8")
+        self.assertEqual(self.flag()["wedged"], [], "a sub-agent writing its transcript is work")
+        self.assert_no_sweep_action()
+
+    def test_a_row_waiting_on_the_owner_is_not_wedged(self) -> None:
+        self.records(self.launch(), *self.tool_call(3.1)[:1])
+        write_ledger(self.claude_row(needs_ruling=True, needs_ruling_at=self.ago(3)))
+        self.assertEqual(self.flag()["wedged"], [])
+        self.assert_no_sweep_action()
+
+    def test_a_turn_truly_stuck_on_one_tool_call_is_still_flagged_once_and_nothing_else_fires(self) -> None:
+        self.records(self.launch(), *self.tool_call(3.1)[:1])   # tool_use 3 h ago, never answered, nothing since
+        write_ledger(self.claude_row())
+        result = self.flag()
+        self.assertEqual([w["task_id"] for w in result["wedged"]], ["rt-wt"])
+        self.assertTrue(self.notified[0][2].startswith("wedged: no tool result for 3h, last thread message 3h ago, no cmux stamp"),
+                        self.notified[0][2])
+        self.assertEqual(self.flag()["wedged"], [], "flagged once")
+        # CoS steers the stuck worker: Claude only enqueues the line while the turn hangs.
+        self.records(self.launch(), *self.tool_call(3.1)[:1],
+                     {"type": "queue-operation", "operation": "enqueue", "timestamp": iso(datetime.now(timezone.utc)),
+                      "content": "Same-task steer for rt-wt from cos"})
+        self.assertEqual(self.flag()["lifted"], [], "a steer typed into a hung turn is not the worker working")
+        row = self.ledger_row()
+        self.assertEqual((row["status"], row["attempt_id"], self.closed), ("active", "rt-wt.a1.aaa", []),
+                         "a wedge is a label and one line: no restart, re-dispatch or close")
+
+    def test_the_mark_lifts_once_the_worker_works_again_and_the_origin_hears_it_once(self) -> None:
+        self.records(self.launch(), *self.tool_call(3.1)[:1])
+        write_ledger(self.claude_row())
+        self.flag()
+        self.assertTrue(self.ledger_row().get("wedged_at"))
+        # The steer wakes it: new tool calls in the transcript, still no heartbeat or stamp.
+        later = datetime.now(timezone.utc) + timedelta(seconds=5)
+        self.records(self.launch(), *self.tool_call(3.1)[:1],
+                     {"type": "user", "timestamp": iso(later),
+                      "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}},
+                     {"type": "assistant", "timestamp": iso(later),
+                      "message": {"role": "assistant", "stop_reason": "tool_use",
+                                  "content": [{"type": "tool_use", "id": "t2", "name": "Bash", "input": {}}]}})
+        # The sweep runs expire-leases first: transcript life lifts only its stale mark, and the
+        # wedge stays for this step, which tells the origin.
+        with patch.dict(os.environ, {"CLAUDE_PROJECTS_DIR": str(self.projects), "REPO_ROOT": str(self.repo)}):
+            out = dispatch.run([sys.executable, str(SCRIPTS / "running-task-state.py"), "expire-leases"])
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(self.ledger_row()["status"], "active")
+        self.assertTrue(self.ledger_row().get("wedged_at"), "expire-leases leaves the wedge to the step that announced it")
+        result = self.flag()
+        self.assertEqual([(i["task_id"], i["why"]) for i in result["lifted"]], [("rt-wt", "it is making tool calls again")])
+        row = self.ledger_row()
+        for key in ("wedged_at", "wedged", "recovery_action"):
+            self.assertNotIn(key, row)
+        self.assertEqual(len(self.notified), 2)
+        self.assertTrue(self.notified[1][2].startswith("no longer wedged: it is making tool calls again"), self.notified[1][2])
+        self.assertEqual(self.flag()["lifted"], [], "told once")
+        self.assertEqual(len(self.notified), 2)
+
+    def test_a_flagged_worker_whose_turn_then_ended_is_idle_not_wedged(self) -> None:
+        stamp = self.ago(0.5)
+        write_ledger(self.claude_row(wedged_at=stamp, wedged={"since": stamp, "reason": "wedged: old"}, recovery_action="wedged: old"))
+        self.records(self.launch(), *self.tool_call(3.1), self.parked(3), *self.idle_compaction(2))
+        self.assertEqual([i["task_id"] for i in self.flag()["lifted"]], ["rt-wt"])
+        self.assertNotIn("recovery_action", self.ledger_row())
+        self.assertEqual(self.closed, [])
 
 
 class LaunchFixture(HermeticRepo):
@@ -4826,6 +5188,19 @@ class QueueOrderTests(unittest.TestCase):
         self.assertEqual([h["task_id"] for h in result["held"]], ["rt-old-fix", "rt-young-fix"])
         self.assertTrue(all(h["waiting_on"] == "capacity" for h in result["held"]))
 
+    def test_held_rows_get_a_current_waiting_line_each_release(self) -> None:
+        # the example-notes key update kept "waiting on rt-000000000213" after that
+        # task finished; CoS saw a free slot and a stale blocker. Each pass rewrites the line.
+        stale = {**self.queued("rt-sheet", 3, workstream="reading-list"),
+                 "summary": "waiting on 📊 Switchboard Maintenance because 3 workers are already running"}
+        write_ledger(*self.live, self.queued("rt-first", 9, workstream="reading-list"), stale)
+        self.release()
+        summary = ledger.find_task(ledger.load_payload(), "rt-sheet")["summary"]
+        self.assertNotIn("rt-000000000213", summary)
+        self.assertIn("workers are already running", summary)
+        live_ids = {t["id"] for t in self.live} | {"rt-first"}
+        self.assertTrue(any(tid in summary for tid in live_ids), summary)
+
     def test_strict_fifo_when_owner_first_is_off(self) -> None:
         write_ledger(*self.live, self.queued("rt-young-fix", 5), self.queued("rt-sheet", 3, workstream="reading-list"))
         result = self.release({**self.CAP, "queue_owner_first": False})
@@ -5604,6 +5979,28 @@ class QueuedSteerDeliveryTests(unittest.TestCase):
         self.assertIn("Recolor the thumbnails.", self.cos_lines[0])
         self.assertTrue(all(e.get("dropped_at") for e in self.queue()))
         self.assertEqual(dispatch.pending_steers(ledger.find_task(ledger.load_payload(), self.TID)), [])
+
+    def test_deferred_row_holds_its_queue_and_delivers_when_it_resumes(self) -> None:
+        # rt-00000000020f: CoS deferred a queued row and its scope steer was
+        # dropped as if the row had ended. A deferred or blocked row comes back on the same row.
+        for status in ("deferred", "blocked"):
+            with self.subTest(status=status):
+                self.messages.clear()
+                self.cos_lines.clear()
+                write_ledger(self.row(status, 3))
+                first = dispatch.deliver_queued_steers(self.TID)
+                second = dispatch.deliver_queued_steers(self.TID)
+                self.assertEqual((first["dropped"], second["dropped"], self.messages), ([], [], []))
+                self.assertEqual(len(self.cos_lines), 1, "CoS hears once that the steers are held")
+                self.assertIn("held", self.cos_lines[0])
+                self.assertEqual(len(dispatch.pending_steers(ledger.find_task(ledger.load_payload(), self.TID))), 2)
+                # The redispatched worker starts: the held steers reach it in order.
+                stamp = iso(datetime.now(timezone.utc))
+                write_ledger({**ledger.find_task(ledger.load_payload(), self.TID), "status": "active",
+                              "thread_id": self.SID, "started_at": stamp, "heartbeat_at": stamp})
+                result = dispatch.deliver_queued_steers(self.TID)
+                self.assertEqual(len(result["delivered"]), 2)
+                self.assertIn("Recolor the thumbnails.", self.messages[0][1])
 
     def test_amp_worker_queue_goes_to_the_origin_with_the_thread(self) -> None:
         # An Amp thread reads native messages only, which a script cannot send.
@@ -6414,6 +6811,65 @@ class DeferredScaffoldTests(unittest.TestCase):
         self.assertEqual((payload["slug"], payload["exists"], payload["dry_run"]), (slug, False, True))
         self.assertFalse(target.exists(), "dry run created the folder")
 
+
+class NewWorkstreamCallTests(unittest.TestCase):
+    """rt-00000000020c: "Workstream: google-calendar-export" logged "new-workstream.py
+    --dry-run gave no workstream for google-calendar-export: usage: new-workstream.py ..." and the task
+    queued under a hash placeholder. The cause was the naming rule (google read as a URL fragment),
+    reported through argparse's usage block, which the 200-character log cut before the reason. The
+    prompt now follows "--", so one that opens with "-" is still the ask, and the log names the reason."""
+
+    PROMPT = "- Where the folder lives\nWorkstream: google-calendar-export\nFind out why the backup fails."
+
+    def test_real_dry_run_plans_the_product_name(self) -> None:
+        target = REPO_ROOT / "workstreams" / "google-calendar-export"
+        self.assertFalse(target.exists())
+        plan = dispatch.plan_workstream(self.PROMPT, "google-calendar-export")
+        self.assertEqual(plan, {"slug": "google-calendar-export", "name": "Google Calendar Export", "quality": "name",
+                                "exists": False, "proposed": True})
+        self.assertFalse(target.exists(), "dry run created the folder")
+
+    def test_real_dry_run_plans_an_ordinary_word_name(self) -> None:
+        # rt-00000000020d: "app" in offline-media-app read as a URL fragment and the plan was refused.
+        target = REPO_ROOT / "workstreams" / "offline-media-app"
+        plan = dispatch.plan_workstream("Workstream: offline-media-app\nBuild it.", "offline-media-app")
+        self.assertEqual(plan, {"slug": "offline-media-app", "name": "Offline Media App", "quality": "name",
+                                "exists": target.exists(), "proposed": True})
+
+    def test_real_dry_run_with_a_leading_dash_prompt_and_no_name(self) -> None:
+        plan = dispatch.plan_workstream("--name looks like a flag but is the ask about zebra quokka migration")
+        self.assertIsNotNone(plan, "a prompt that opens with '-' was parsed as options")
+
+    def test_refused_name_logs_the_reason_not_the_usage(self) -> None:
+        with patch.object(dispatch, "log") as log:
+            plan = dispatch.plan_workstream(self.PROMPT, "create-doc-thread")
+        self.assertIsNone(plan)
+        line = log.call_args_list[-1].args[0]
+        self.assertIn("starts with a verb or request word (create)", line)
+        self.assertNotIn("usage:", line)
+
+    def test_error_reason_from_argparse_stderr(self) -> None:
+        result = argparse.Namespace(returncode=2, stdout="", stderr=(
+            "usage: new-workstream.py [-h] [--name NAME] [--priority {high,medium,low}]\n"
+            "                         [--json] [--no-render] [--no-inbox] [--no-fetch]\n"
+            "                         [--source-title SOURCE_TITLE] [--dry-run]\n"
+            "                         ask\n"
+            "new-workstream.py: error: unrecognized arguments: --bogus\n"))
+        self.assertEqual(dispatch.new_workstream_error(result), "new-workstream.py: error: unrecognized arguments: --bogus")
+        self.assertEqual(dispatch.new_workstream_error(argparse.Namespace(returncode=1, stdout="", stderr="")),
+                         "exit 1, no output")
+
+    def test_create_puts_the_prompt_after_the_options(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **kw):
+            calls.append([str(c) for c in cmd])
+            return argparse.Namespace(returncode=2, stdout='{"error": "reserved workstream slug: x"}', stderr="")
+
+        with patch.object(dispatch, "run", side_effect=fake_run), patch.object(dispatch, "log"):
+            self.assertEqual(dispatch.create_workstream("-x the ask", "photos-backup"), "")
+        self.assertEqual(calls[0][-2:], ["--", "-x the ask"])
+        self.assertEqual(calls[0][calls[0].index("--name") + 1], "photos-backup")
 
 
 class DeferredLinkedTitleTests(DeferredScaffoldTests):
@@ -8864,6 +9320,204 @@ class RecordOnlySteerTests(HermeticRepo):
         self.assertIn("steer not recorded: ledger lock timeout", result["message"])
         self.assertFalse(self.row()["worker_questions"][0]["answered"])
         self.assertEqual((self.noted, self.retired, self.dispatched), ([], [], []))
+
+class OwnerWaitEndsWhenTheWorkerRunsAgainTests(QueuedSteerDeliveryTests):
+    """the switchboard port worker parked
+    for the owner's go at about 4:20 PM PT, CoS steered the go at about 4:35 PM and the
+    worker resumed, yet the digest and the ledger listed it as "waiting on the owner:
+    Nothing has been pushed yet..." for hours; the Obsidian note-link worker's
+    done report was then read back as a ruling because the flag
+    stuck. Wrong impls: only a terminal report clears the wait; a steer answers the
+    worker question but leaves `needs_ruling` and the parked summary; any heartbeat
+    clears it, including the parked turn's own last one; a sweep notice clears it."""
+
+    WAIT = "waiting on the owner: Nothing has been pushed yet. Rerun the gates now?"
+
+    def setUp(self) -> None:
+        super().setUp()
+        for p in [patch.object(dispatch, "note_owner_action_steer", lambda *a, **k: None),
+                  patch("owner_action_capture.spawn_sync", lambda *a, **k: None)]:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def waiting_row(self, parked_ago: timedelta | None = timedelta(minutes=15), **extra: Any) -> dict:
+        steers = list(extra.pop("pending_steers", []) or [])
+        row = self.row("active", 30, summary=self.WAIT, needs_ruling=True, **extra)
+        row["pending_steers"] = steers
+        if parked_ago is not None:
+            row["needs_ruling_at"] = iso(datetime.now(timezone.utc) - parked_ago)
+        return row
+
+    def current(self) -> dict:
+        return ledger.find_task(ledger.load_payload(), self.TID) or {}
+
+    def steer(self, text: str) -> tuple[int, dict]:
+        args = argparse.Namespace(prompt=[text], origin="cos", task_id=self.TID, no_fallback_dispatch=False)
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            code = dispatch.command_steer(args)
+        return code, json.loads(out.getvalue().strip().splitlines()[-1])
+
+    def ledger_cli(self, *args: str) -> dict:
+        result = subprocess.run([sys.executable, str(SCRIPTS / "running-task-state.py"), *args],
+                                capture_output=True, text=True, timeout=60, env={**os.environ, "SWITCHBOARD_NO_STEER_SPAWN": "1"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout.strip().splitlines()[-1])
+
+    def assert_waiting(self, row: dict) -> None:
+        self.assertTrue(row.get("needs_ruling"), row)
+        self.assertTrue(str(row.get("summary")).startswith("waiting on the owner"), row.get("summary"))
+
+    def test_delivered_steer_ends_the_wait_and_answers_the_question(self) -> None:
+        write_ledger(self.waiting_row(worker_questions=[{"id": "q2", "question": "Rerun?", "answered": False}]))
+        code, result = self.steer("q2 answer from the owner: memory freed, go.")
+        self.assertEqual((code, result["status"]), (0, "delivered"), result)
+        row = self.current()
+        self.assertNotIn("needs_ruling", row)
+        self.assertNotIn("needs_ruling_at", row)
+        self.assertEqual(row["summary"], "running again: the owner's answer reached the worker")
+        self.assertEqual(row["owner_wait_ended_by"], "steer")
+        self.assertTrue(row["worker_questions"][0]["answered"])
+        self.assertEqual(row["status"], "active")
+
+    def test_refused_steer_keeps_the_wait(self) -> None:
+        write_ledger(self.waiting_row())
+        with patch.object(dispatch, "cmux_agent_message", return_value={"ok": False, "reason": "workspace not found"}):
+            self.steer("go")
+        self.assert_waiting(self.current())
+
+    def test_steer_on_a_running_worker_leaves_its_summary(self) -> None:
+        write_ledger({**self.row("active", 30), "pending_steers": [], "summary": "porting the steer change"})
+        self.steer("Also run the kit suite.")
+        row = self.current()
+        self.assertEqual(row["summary"], "porting the steer change")
+        self.assertNotIn("owner_wait_ended_at", row)
+
+    def test_queued_steer_delivered_later_ends_the_wait(self) -> None:
+        steer = {"id": "st-00000001", "origin": "cos", "text": "go", "queued_at": iso(datetime.now(timezone.utc))}
+        write_ledger(self.waiting_row(pending_steers=[steer]))
+        result = dispatch.deliver_queued_steers(self.TID)
+        self.assertEqual(len(result["delivered"]), 1, result)
+        row = self.current()
+        self.assertNotIn("needs_ruling", row)
+        self.assertEqual(row["owner_wait_ended_by"], "steer")
+
+    def test_heartbeat_after_the_grace_ends_the_wait(self) -> None:
+        write_ledger(self.waiting_row(parked_ago=timedelta(seconds=20)))
+        self.assert_waiting(self.ledger_cli("heartbeat", "--task-id", self.TID, "--thread-id", self.SID))   # the parked turn's own last beat
+        write_ledger(self.waiting_row(parked_ago=timedelta(minutes=10)))
+        row = self.ledger_cli("heartbeat", "--task-id", self.TID, "--thread-id", self.SID)
+        self.assertNotIn("needs_ruling", row)
+        self.assertEqual(row["summary"], "running again after waiting on the owner")
+        self.assertEqual(row["owner_wait_ended_by"], "heartbeat")
+
+    def test_legacy_wait_without_a_stamp_ends_only_after_an_answer_on_record(self) -> None:
+        write_ledger(self.waiting_row(parked_ago=None))
+        self.assert_waiting(self.ledger_cli("heartbeat", "--task-id", self.TID, "--thread-id", self.SID))
+        answered = iso(datetime.now(timezone.utc) - timedelta(hours=2))
+        write_ledger(self.waiting_row(parked_ago=None, worker_questions=[
+            {"id": "q2", "question": "Rerun?", "answered": True, "answered_at": answered}]))
+        row = self.ledger_cli("heartbeat", "--task-id", self.TID, "--thread-id", self.SID)
+        self.assertNotIn("needs_ruling", row)
+        self.assertEqual(row["owner_wait_ended_by"], "heartbeat")
+
+    def test_reports_stamp_and_end_the_wait(self) -> None:
+        write_ledger({**self.row("active", 30), "pending_steers": [], "summary": "porting"})
+        first = self.ledger_cli("update", "--task-id", self.TID, "--status", "active", "--needs-ruling",
+                                "--thread-id", self.SID, "--summary", self.WAIT)
+        self.assertTrue(first["needs_ruling_at"])
+        again = self.ledger_cli("update", "--task-id", self.TID, "--status", "active", "--needs-ruling",
+                                "--thread-id", self.SID, "--summary", self.WAIT + " (repeat)")
+        self.assertEqual(again["needs_ruling_at"], first["needs_ruling_at"], "a repeat keeps the wait's start")
+        # A sweep notice (dispatch.notify: no thread id) is not the worker's progress.
+        notice = self.ledger_cli("update", "--task-id", self.TID, "--status", "active",
+                                 "--summary", "waiting on a question in its tab for 12m")
+        self.assertTrue(notice["needs_ruling"])
+        progress = self.ledger_cli("update", "--task-id", self.TID, "--status", "active", "--thread-id", self.SID,
+                                   "--summary", "gates passed; installing from a clean clone")
+        self.assertNotIn("needs_ruling", progress)
+        self.assertEqual(progress["summary"], "gates passed; installing from a clean clone")
+        self.assertEqual(progress["owner_wait_ended_by"], "report")
+
+    def test_final_report_without_the_flag_is_not_read_back_as_a_ruling(self) -> None:
+        # rt-00000000022b: a parked ask earlier in the task made report-to-cos.sh read the
+        # flag back for the done report, which became a "Decide the next step" to-do.
+        write_ledger(self.waiting_row())
+        done = self.ledger_cli("update", "--task-id", self.TID, "--status", "done", "--thread-id", self.SID,
+                               "--summary", "Fixed. Follow-up: the owner clicks the next note link.")
+        self.assertEqual(done["status"], "done")
+        self.assertNotIn("needs_ruling", done)
+        write_ledger(self.waiting_row())
+        ruled = self.ledger_cli("update", "--task-id", self.TID, "--status", "blocked", "--needs-ruling",
+                                "--thread-id", self.SID, "--summary", "blocked: pick one. Options: (a) x; (b) y. Lean: a because x.")
+        self.assertTrue(ruled["needs_ruling"], "a report that asks keeps the flag")
+
+    def test_same_ask_parked_again_after_the_wait_ended_marks_the_row_waiting_without_a_second_callback(self) -> None:
+        # A background job woke the parked worker (its heartbeat ended the wait) and the turn
+        # parked again on the same text: CoS already has that ask, the row must read waiting.
+        import hashlib
+        import turn_wait
+        text = "The gates passed. Should I push now?"
+        digest = hashlib.sha256(text.strip().encode("utf-8")).hexdigest()[:16]
+        state = Path(os.environ["SWITCHBOARD_STATE_DIR"]) / "worker-dispatch" / "turn-wait.json"
+        state.write_text(json.dumps({self.TID: {"hash": digest, "at": iso(datetime.now(timezone.utc))}}))
+        self.addCleanup(state.unlink, missing_ok=True)
+        write_ledger({**self.row("active", 30), "pending_steers": [], "summary": "running again after waiting on the owner"})
+        with patch.object(turn_wait, "_report", side_effect=AssertionError("no second callback")):
+            result = turn_wait.park(self.SID, text)
+        self.assertEqual(result["rows"][0]["reason"], "already sent for this text")
+        self.assertTrue(result["rows"][0]["rewaited"])
+        self.assert_waiting(self.current())
+        with patch.object(turn_wait, "_report", side_effect=AssertionError("no second callback")):
+            again = turn_wait.park(self.SID, text)
+        self.assertNotIn("rewaited", again["rows"][0], "a row already waiting is left alone")
+
+    def test_parked_ask_todo_closes_once_the_wait_ended(self) -> None:
+        import owner_action_capture
+        raised = datetime.now(timezone.utc) - timedelta(minutes=30)
+        item = {"created_at": iso(raised), "source_ref": f"switchboard://owner-action/{self.TID}/waiting/abc"}
+        row = {**self.row("active", 30), "owner_wait_ended_at": iso(raised + timedelta(minutes=5)), "owner_wait_ended_by": "steer"}
+        self.assertIn("running again", owner_action_capture.close_reason(item, "waiting", "abc", row, {}, self.TID))
+        earlier = {**row, "owner_wait_ended_at": iso(raised - timedelta(minutes=5))}
+        self.assertEqual(owner_action_capture.close_reason(item, "waiting", "abc", earlier, {}, self.TID), "",
+                         "a wait that ended before this ask was raised says nothing about it")
+        # A heartbeat only shows a running turn (a background job can wake a parked worker),
+        # and a row parked again is still asking: both keep the owner's to-do open.
+        woke = {**row, "owner_wait_ended_by": "heartbeat"}
+        self.assertEqual(owner_action_capture.close_reason(item, "waiting", "abc", woke, {}, self.TID), "")
+        parked_again = {**row, "needs_ruling": True}
+        self.assertEqual(owner_action_capture.close_reason(item, "waiting", "abc", parked_again, {}, self.TID), "")
+
+    def test_amp_queued_steer_handed_to_the_origin_keeps_the_wait(self) -> None:
+        # On Amp the origin still has to forward the text; until the worker runs, it is parked.
+        steer = {"id": "st-00000001", "origin": "cos", "text": "go", "queued_at": iso(datetime.now(timezone.utc))}
+        write_ledger(self.waiting_row(pending_steers=[steer], agent="", thread_id="T-amp-thread"))
+        result = dispatch.deliver_queued_steers(self.TID)
+        self.assertEqual([d["via"] for d in result["delivered"]], ["origin native message"], result)
+        self.assert_waiting(self.current())
+
+    def test_late_needs_ruling_report_never_flags_a_finished_row(self) -> None:
+        write_ledger({**self.row("active", 30), "pending_steers": [], "status": "done",
+                      "finished_at": iso(datetime.now(timezone.utc)), "summary": "Fixed."})
+        late = self.ledger_cli("update", "--task-id", self.TID, "--status", "active", "--needs-ruling",
+                               "--thread-id", self.SID, "--summary", self.WAIT)
+        self.assertTrue(late.get("_late_active_report"), late)
+        row = self.current()
+        self.assertEqual(row["status"], "done")
+        self.assertNotIn("needs_ruling", row)
+        self.assertNotIn("needs_ruling_at", row)
+
+    def test_steer_that_lands_just_before_the_park_still_ends_the_wait_at_the_next_heartbeat(self) -> None:
+        # The steer reaches the worker as its turn ends; turn_wait.py writes the wait a moment later.
+        write_ledger({**self.row("active", 30), "pending_steers": [], "summary": "porting"})
+        self.steer("go")
+        self.assertTrue(self.current().get("owner_answered_at"))
+        self.ledger_cli("update", "--task-id", self.TID, "--status", "active", "--needs-ruling",
+                        "--thread-id", self.SID, "--summary", self.WAIT)
+        row = self.ledger_cli("heartbeat", "--task-id", self.TID, "--thread-id", self.SID)
+        self.assertNotIn("needs_ruling", row)
+        self.assertEqual(row["owner_wait_ended_by"], "heartbeat")
+
 
 if __name__ == "__main__":
     unittest.main()

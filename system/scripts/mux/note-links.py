@@ -6,7 +6,11 @@ browser panel (Settings, Browser, Links), so the file:// and obsidian:// links
 in CoS reports did nothing there. review_surface.note_link_mode() picks
 ``http`` on wmux and renders each note link as
 
-    http://127.0.0.1:7472/n/<id>
+    http://obsidian.localhost:7472/n/<id>
+
+Browsers (wmux's own included) resolve every *.localhost name to this
+machine, so the link reaches this server, which still binds 127.0.0.1; links
+stopped naming 127.0.0.1, and old 127.0.0.1 links keep working.
 
 a 10-character id of the vault-relative path (review_surface.note_link_id), short
 enough that Claude Code never wraps it. The older long form
@@ -14,15 +18,20 @@ http://127.0.0.1:7472/open?file=<vault-relative path>.md still works.
 
 This small server answers that link: it opens the note in the Obsidian app
 (obsidian://open?vault=switchboard&file=...) and, on Windows, brings Obsidian's window
-to the front, because a hidden server's launch otherwise leaves it behind wmux
-. The panel shows a small "Opened in Obsidian" page with the
-note's text one click away, or the whole note when Obsidian did not open.
+to the front, because a hidden server's launch otherwise leaves it behind wmux.
+The click itself opens nothing in wmux: a hidden "link catcher" tab in the CoS
+pane takes it (ensure_catcher). Only when that tab is missing does a split
+appear, and it closes again once Obsidian has the note (dismiss_click_panel,
+the fallback). When Obsidian did not open, the page shows the whole note.
+/catcher is the catcher tab's own page.
 /view?file= shows the note without opening Obsidian.
 
 Safety: binds 127.0.0.1 only, GET only, serves only .md files inside the vault
 (no path traversal, no worktrees), sends no CORS headers, and never writes.
 
-Compare pages: ``/c/<id>`` serves an image_compare.py compare page (an .html
+Compare pages: ``/c/<id>`` opens the page's Obsidian compare note (the .md
+image_compare.py writes beside the page) in Obsidian, like a /n/ link, once
+that note is on main. Until then it serves an image_compare.py compare page (an .html
 in a ``compare`` folder, review_surface.compare_rel_ok) with its local images
 inlined, because a wmux pane opens only http(s) links and the page's file://
 link did nothing. The id is review_surface.compare_link_id of
@@ -52,16 +61,21 @@ Usage:
     python3 system/scripts/mux/note-links.py ensure [--port P]   start detached unless the port answers
     python3 system/scripts/mux/note-links.py status [--port P]   exit 0 when the server answers
 
-Environment: SWITCHBOARD_NOTE_LINK_PORT (default 7472), SWITCHBOARD_VAULT_ROOT, SWITCHBOARD_VAULT_NAME.
+Environment: SWITCHBOARD_NOTE_LINK_PORT (default 7472), SWITCHBOARD_VAULT_ROOT, SWITCHBOARD_VAULT_NAME,
+SWITCHBOARD_NOTE_LINK_CATCHER=off (no hidden catcher tab in CoS),
+SWITCHBOARD_NOTE_LINK_CLOSE_PANEL=off (keep a split a click opened).
 Windows starts it at sign-in as the \\switchboard\\com.switchboard.note-links scheduled task.
 """
 from __future__ import annotations
 
 import argparse
 import html
+import json
+import secrets
 import http.client
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -79,9 +93,16 @@ DEFAULT_PORT = 7472
 # 3 brings the Obsidian window to the front on Windows;
 # 4 never sends a key and cancels the raise on any key press after the click
 #; 5 serves /c/<id> compare pages;
-# a server that sends no header is protocol 1. ensure replaces an older server,
+# 6 ignores the mouse and Shift, Ctrl and Alt, cancels on a typed key, another
+# key after the first second, or a switch to another app, raises a running
+# Obsidian without waiting for its title, and shows an "Opened in Obsidian"
+# page; 7 accepts the Host obsidian.localhost, the name links
+# carry now, and opens a /c/<id> page's Obsidian compare note in Obsidian
+#; 8 keeps a hidden "link catcher" tab in the CoS pane so a click opens
+# nothing in wmux, and closes a split when the catcher is missing; a server that sends no header is
+# protocol 1. ensure replaces an older server,
 # and review_surface renders the long /open?file= form while one still answers.
-PROTOCOL = "5"
+PROTOCOL = "8"
 PROTOCOL_HEADER = "X-Note-Links-Protocol"
 
 
@@ -173,6 +194,19 @@ def resolve_page(name: str) -> Path | None:
 
 
 COMPARE_CSP = PAGE_CSP + "; sandbox allow-scripts"
+# The name rendered links carry (review_surface.NOTE_LINK_PUBLIC_HOST): browsers
+# resolve every *.localhost name to this machine, and the server still binds HOST.
+PUBLIC_HOST = "obsidian.localhost"
+
+
+def compare_note_for(page_path: Path) -> Path | None:
+    """The Obsidian compare note beside a compare page (image_compare.note_path_for)
+    when it is a vault note on main, so Obsidian can open it; else None."""
+    try:
+        rel = page_path.resolve().relative_to(vault_root()).as_posix()
+    except (ValueError, OSError):
+        return None
+    return resolve_note(rel.rsplit(".", 1)[0] + ".md")
 COMPARE_MAX_BYTES = 150 * 1024 * 1024
 
 
@@ -219,52 +253,131 @@ def open_in_obsidian(rel: str) -> bool:
 
 RAISE_WAIT_SECONDS = 8.0
 IS_WINDOWS = os.name == "nt"
-# Virtual keys the raise guard watches: the mouse buttons (1, 2, 4, 5, 6) and every
-# keyboard key (8 to 254). Plain mouse movement is not a key, so it never cancels.
-MOUSE_BUTTONS = frozenset((1, 2, 4, 5, 6))
-WATCHED_KEYS = (*sorted(MOUSE_BUTTONS), *range(8, 255))
+# The raise guard. The owner's own click, and keys that arrive
+# with it, never cancel the raise: keys in the first GRACE_SECONDS are ignored,
+# and mouse movement and buttons are not watched at all. A keystroke after that
+# cancels the raise, and so does the owner switching to another window (a click
+# elsewhere shows up as that). The raise also waits until no key has been down
+# for QUIET_SECONDS, so Obsidian never comes up in the middle of a burst of typing.
+GRACE_SECONDS = 1.0
+QUIET_SECONDS = 0.4
+# Keys that never put text in a note or run a note command: Shift, Ctrl and Alt
+# alone (the Ctrl of a Ctrl+click), the lock keys, browser, volume and media keys,
+# and reserved, gamepad and vendor codes (laptop hotkey drivers send 0xFF).
+NOT_KEYSTROKES = frozenset((
+    0x10, 0x11, 0x12, *range(0xA0, 0xA6),
+    0x14, 0x90, 0x91,
+    *range(0xA6, 0xB8),
+    0x0A, 0x0B, 0x0E, 0x0F, *range(0x3A, 0x41), 0x5E, *range(0x88, 0x90), *range(0x97, 0xA0),
+    0xB8, 0xB9, *range(0xC3, 0xDB), 0xE0, 0xE8, 0xFF))
+WATCHED_KEYS = tuple(vk for vk in range(8, 255) if vk not in NOT_KEYSTROKES)
+
+
+def keystroke_label(vk: int) -> str:
+    """How the log names a key: never which letter, digit or symbol was typed."""
+    if (0x30 <= vk <= 0x5A or 0x60 <= vk <= 0x6F or 0xBA <= vk <= 0xE2
+            or vk in (0x08, 0x09, 0x0D, 0x20, 0xE5, 0xE7)):
+        return "a typing key"
+    return f"key 0x{vk:02X}"
 
 
 class KeyWatch:
-    """Notices a key or mouse-button press after the click.
+    """Notices a keystroke after the click.
 
-    A raised Obsidian takes every keystroke that follows, so any press after the
-    click cancels the raise, at any point, with no grace period. On 2026-11-26 a
-    stray "[]()" (Obsidian's Ctrl+K, Insert Markdown link) landed in the Windows
-    issue log while Obsidian held focus after a raise test. Keys already down at
-    the click (the click's own button, the Ctrl of a Ctrl+click) count only once
-    they are released and pressed again. Mouse buttons count only after the
-    double-click time, so the second click of a double-click never cancels.
+    A raised Obsidian takes every keystroke that follows. Once a stray
+    "[]()" (Obsidian's Ctrl+K, Insert Markdown link) landed in the Windows issue
+    log while Obsidian held focus. The first guard cancelled on any key or
+    mouse-button press with no grace, and the owner's own clicks tripped it every
+    time (note-links.server.log: "opened (owner moved
+    on)" after 360 to 6985 ms). Now:
+
+    - mouse movement and buttons are not watched (the foreground check in
+      raise_obsidian covers a click in another window);
+    - keys down at the click never cancel; each counts once released and
+      pressed again;
+    - a typing key (letters, digits, symbols, space, Enter, Tab, Backspace)
+      cancels at any time; other keys (arrows, F-keys, Esc, Win) cancel only
+      after the first ``grace_s`` seconds;
+    - ``quiet()`` is false while a watched key is down or for ``quiet_s`` seconds
+      after the last one, and the raise waits for it.
+
     ``state`` is GetAsyncKeyState: bit 0x8000 means down now, bit 0x0001 pressed
-    since the last call."""
+    since the last call. ``foreground`` returns the foreground window, read once
+    at the click."""
 
-    def __init__(self, state, double_click_s: float = 0.5, clock=None) -> None:
+    def __init__(self, state, grace_s: float = GRACE_SECONDS, quiet_s: float = QUIET_SECONDS,
+                 clock=None, foreground=None) -> None:
         import time
 
         self.state = state
         self.clock = clock or time.monotonic
-        self.mouse_from = self.clock() + double_click_s
+        self.started = self.clock()
+        self.grace_until = self.started + grace_s
+        self.quiet_s = quiet_s
         self.pressed = False
+        self.why = ""
+        self.ignored = 0
+        self.last_key: float | None = None
+        self.fg_at_click = 0
+        if foreground is not None:
+            try:
+                self.fg_at_click = int(foreground() or 0)
+            except Exception:
+                self.fg_at_click = 0
         # Reading every key clears its "pressed since the last call" bit.
         self.held = {vk for vk in WATCHED_KEYS if self.state(vk) & 0x8000}
+        # Keys down at the click and never released: a missed key-up (after a UAC
+        # prompt or remote desktop) must not block every raise, so quiet() skips them.
+        self.from_click = set(self.held)
+        self.down = set(self.held)
 
     def poll(self) -> bool:
-        """True once the owner has pressed a key or mouse button since the click."""
+        """True once the owner has pressed a key after the grace period."""
         if self.pressed:
             return True
-        mouse_counts = self.clock() >= self.mouse_from
+        now = self.clock()
+        in_grace = now < self.grace_until
+        down = set()
         for vk in WATCHED_KEYS:
             bits = self.state(vk) & 0xFFFF
+            if bits & 0x8000:
+                down.add(vk)
             if vk in self.held:
                 if bits & 0x8000:
-                    continue  # still held since the click (auto-repeat sets bit 0x0001 too)
-                self.held.discard(vk)  # released: its next press counts
-                bits &= 0x0001  # released and pressed again within one poll
-            if vk in MOUSE_BUTTONS and not mouse_counts:
+                    continue  # still held since the click or the grace period (auto-repeat sets 0x0001 too)
+                # Released: its next press counts. Bit 0x0001 here is usually the last
+                # auto-repeat, so it never cancels; the quiet timer restarts instead.
+                self.held.discard(vk)
+                self.from_click.discard(vk)
+                self.last_key = now
                 continue
-            if bits & 0x8001:
-                self.pressed = True
+            if not bits & 0x8001:
+                continue
+            # A typing key cancels at any time: only
+            # other keys get the grace period.
+            if in_grace and keystroke_label(vk) != "a typing key":
+                self.ignored += 1
+                self.last_key = now
+                if bits & 0x8000:
+                    self.held.add(vk)  # counts only once released and pressed again
+                continue
+            self.pressed = True
+            self.why = f"owner typed: {keystroke_label(vk)} at {int((now - self.started) * 1000)} ms"
+            break
+        self.down = down
         return self.pressed
+
+    def quiet(self) -> bool:
+        """No watched key is down (keys down since the click aside), and none was
+        pressed in the last ``quiet_s`` seconds. A small epsilon keeps float
+        rounding from costing an extra poll.
+
+        Bit 0x0001 of GetAsyncKeyState is shared by every program and Microsoft
+        calls it unreliable; the 50 ms poll of the down bit (0x8000) is the guard
+        this relies on, and 0x0001 only adds taps shorter than one poll."""
+        if self.down - self.from_click:
+            return False
+        return self.last_key is None or self.clock() - self.last_key >= self.quiet_s - 1e-9
 
 
 def key_watch() -> "KeyWatch | None":
@@ -277,10 +390,20 @@ def key_watch() -> "KeyWatch | None":
 
         user32 = ctypes.WinDLL("user32")
         user32.GetAsyncKeyState.argtypes, user32.GetAsyncKeyState.restype = (ctypes.c_int,), ctypes.c_short
-        user32.GetDoubleClickTime.argtypes, user32.GetDoubleClickTime.restype = (), ctypes.c_uint
-        return KeyWatch(user32.GetAsyncKeyState, double_click_s=min(user32.GetDoubleClickTime(), 2000) / 1000)
+        user32.GetForegroundWindow.argtypes, user32.GetForegroundWindow.restype = (), ctypes.c_void_p
+        return KeyWatch(user32.GetAsyncKeyState, foreground=user32.GetForegroundWindow)
     except Exception:
         return None
+
+
+def focus_moved(at_click: int, now: int, target: int, is_obsidian, same_app=None) -> bool:
+    """True when the owner switched to another app after the click: the
+    foreground is not the window they clicked in, another window of that app
+    (``same_app``, a wmux popup), or Obsidian. An unknown window (0) on either
+    side never counts."""
+    if not at_click or not now or now in (at_click, target):
+        return False
+    return not is_obsidian(now) and not (same_app is not None and same_app(now))
 
 
 def input_tick() -> int:
@@ -295,8 +418,8 @@ def input_tick() -> int:
 def after_open(rel: str, watch: "KeyWatch | None") -> str:
     """What happened after a launch: "front" when Obsidian came to the front
     showing the note, "opened" when the front is unconfirmed, "opened (owner
-    moved on)" when the owner pressed a key or mouse button after the click, so
-    Obsidian was left where it was.
+    typed: ...)" or "opened (owner switched to ...)" when the owner moved on
+    after the click (KeyWatch, focus_moved), so Obsidian was left where it was.
 
     Windows: the owner clicks the link in wmux, but this server
     runs hidden, so Windows let no window come forward and Obsidian switched to
@@ -306,10 +429,273 @@ def after_open(rel: str, watch: "KeyWatch | None") -> str:
    ."""
     if not IS_WINDOWS or watch is None:
         return "opened"
+    click = next_click()
     try:
-        return raise_obsidian(Path(rel).stem, vault_name(), watch)
+        return raise_obsidian(Path(rel).stem, vault_name(), watch,
+                              superseded=lambda: latest_click() != click)
     except Exception:  # best effort: the note is already open in Obsidian
         return "opened"
+
+
+# Clicks that open nothing in wmux. wmux 2.69 and 2.70 (the
+# same renderer) handle a clicked http(s) link in their own UI before any
+# request reaches this server: a workspace with no browser gets a new browser
+# split, and one with a browser has the first one navigated, without bringing it
+# forward. file:// and obsidian:// links are not clickable at all, a file path
+# opens wmux's own markdown pane, and the only setting sends every link to the
+# system browser. So the server keeps a "link catcher": one browser tab in the
+# CoS pane, behind the terminal. A click then loads in that hidden tab, this
+# server opens Obsidian, and nothing appears in wmux (ensure_catcher, run by
+# `ensure` every 10 minutes and after any click a split had to absorb).
+# Fallback when the catcher is missing: the click's split is closed again
+# (dismiss_click_panel), found by the one-time key in this click's redirect.
+CLOSE_PANEL_ENV = "SWITCHBOARD_NOTE_LINK_CLOSE_PANEL"
+CATCHER_ENV = "SWITCHBOARD_NOTE_LINK_CATCHER"
+CATCHER_PATH = "/catcher"
+CLOSE_PANEL_WAIT_SECONDS = 6.0
+CLOSE_PANEL_POLL_SECONDS = 0.3
+BACK_POLL_SECONDS = 0.3
+BACK_EXTRA_SECONDS = 4.0   # a step back may finish after the search window
+BACK_MAX_STEPS = 5
+WMUX_CALL_TIMEOUT = 8.0
+BRIDGE_HOSTS = (HOST, "localhost", PUBLIC_HOST)
+COS_TITLE = re.compile(r"(?<![\w-])CoS(?![\w-])")
+
+
+def close_panel_enabled() -> bool:
+    return (os.environ.get(CLOSE_PANEL_ENV) or "").strip().lower() not in ("off", "0", "false", "no")
+
+
+def catcher_enabled() -> bool:
+    return (os.environ.get(CATCHER_ENV) or "").strip().lower() not in ("off", "0", "false", "no")
+
+
+def wmux_json(args: list[str], timeout: float = WMUX_CALL_TIMEOUT, caller: str | None = None):
+    """Run one wmux CLI verb and return its JSON, or None. Never under
+    SWITCHBOARD_TEST_SANDBOX=1, and with no console window: the server runs hidden,
+    and a window flashing up would take the owner's focus. `caller` runs the verb
+    as that surface (WMUX_SURFACE_ID), which places a new surface in its workspace."""
+    import lib.mux as mux
+
+    if mux.sandboxed():
+        return None
+    argv, extra = mux.wmux_cli()
+    if not argv:
+        return None
+    env = {**os.environ, **extra}
+    env.pop("WMUX_SURFACE_ID", None)
+    env.pop("CMUX_SURFACE_ID", None)
+    if caller:
+        env["WMUX_SURFACE_ID"] = caller
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0
+    try:
+        result = subprocess.run(mux.runnable([*argv, *args]), capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=timeout,
+                                stdin=subprocess.DEVNULL, env=env, creationflags=flags)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    try:
+        return json.loads(result.stdout or "null")
+    except ValueError:
+        return None
+
+
+def leaves(tree) -> list[dict]:
+    """The leaf panes of a wmux split tree, left to right (wmux's own order)."""
+    if not isinstance(tree, dict):
+        return []
+    if tree.get("type") == "leaf":
+        return [tree]
+    out: list[dict] = []
+    for child in tree.get("children") or []:
+        out += leaves(child)
+    return out
+
+
+def browser_surfaces(call=wmux_json) -> list[tuple[str, bool]] | None:
+    """(surface id, shown) for every browser in every workspace's split tree, the
+    active workspace's first (a click lands there); shown is False for a tab
+    behind another tab in its pane. None when wmux does not answer."""
+    listing = call(["list-workspaces"])
+    if not isinstance(listing, dict):
+        return None
+    spaces = [w for w in listing.get("workspaces") or [] if isinstance(w, dict) and w.get("id")]
+    spaces.sort(key=lambda w: not w.get("isActive"))
+    found: list[tuple[str, bool]] = []
+    for space in spaces:
+        tree = call(["tree", "--workspace", str(space["id"])])
+        for leaf in leaves(tree.get("tree") if isinstance(tree, dict) else None):
+            surfaces = [s for s in leaf.get("surfaces") or [] if isinstance(s, dict)]
+            active = leaf.get("activeSurfaceIndex") or 0
+            for i, surface in enumerate(surfaces):
+                if surface.get("type") == "browser" and surface.get("id"):
+                    found.append((str(surface["id"]), i == active))
+    return found
+
+
+def surface_page(surface: str, call=wmux_json) -> tuple[str, int] | None:
+    """(location.href, history.length) of one browser surface, or None (also for a
+    reply of an unexpected shape, so one odd surface never ends the search)."""
+    out = call(["browser", "eval", "JSON.stringify([location.href, history.length])", "--surface", surface])
+    if not isinstance(out, dict):
+        return None
+    try:
+        href, length = json.loads(out.get("result") or "null")
+        return str(href), int(length)
+    except (TypeError, ValueError):
+        return None
+
+
+def is_opened_page(href: str, key: str | None = None) -> bool:
+    """True when href is this server's "Opened in Obsidian" page; with key, only
+    the page of the click that carried that one-time key."""
+    parts = urlsplit(href)
+    if parts.path != "/view" or (parts.hostname or "") not in BRIDGE_HOSTS:
+        return False
+    query = parse_qs(parts.query)
+    if (query.get("opened") or [""])[0] != "1":
+        return False
+    return key is None or (query.get("k") or [""])[0] == key
+
+
+def is_blank(href: str) -> bool:
+    """A page that holds nothing of the owner's: about:blank and wmux's empty start."""
+    return urlsplit(href).scheme in ("about", "") or href in ("about:blank", "")
+
+
+def step_back(surface: str, href: str, call, clock, sleep, deadline: float) -> str:
+    """Step a browser that held pages before the click back past every opened
+    page. "back" when it shows another page, "blank" when it reached an empty
+    start (closing is then safe), "back pending" when it did not move in time
+    (a slow site or an error page): the pane is left alone, never closed."""
+    for _ in range(BACK_MAX_STEPS):
+        if call(["browser", "back", "--surface", surface]) is None:
+            return "back pending"
+        while True:
+            sleep(BACK_POLL_SECONDS)
+            after = surface_page(surface, call)
+            if after is not None and after[0] != href:
+                break
+            if clock() >= deadline:
+                return "back pending"
+        href = after[0]
+        if is_blank(href):
+            return "blank"
+        if not is_opened_page(href):
+            return "back"
+    return "back pending"
+
+
+def dismiss_click_panel(key: str, wait: float = CLOSE_PANEL_WAIT_SECONDS, call=wmux_json,
+                        clock=None, sleep=None) -> str:
+    """Where this click's opened page landed, and what was done about it.
+    "caught" when a hidden tab (the link catcher) holds it: nothing showed, so
+    nothing is touched. For a shown browser (the fallback): "closed" when its
+    split was closed, "back" when it held pages before the click and shows one
+    of them again, "back pending" when it did not step back in time (it stays as
+    it is). "not found" when no wmux browser showed the page within wait (a
+    Ctrl+click to the system browser, or another terminal), "unavailable" when
+    wmux never answered, "kept (off)" when SWITCHBOARD_NOTE_LINK_CLOSE_PANEL=off.
+    One hard deadline covers every wmux call."""
+    import time
+
+    clock = clock or time.monotonic
+    sleep = sleep or time.sleep
+    if not close_panel_enabled():
+        return "kept (off)"
+    deadline = clock() + wait
+    hard = deadline + BACK_EXTRA_SECONDS
+
+    def bounded(args: list[str]):
+        left = hard - clock()
+        if left <= 0:
+            return None
+        return call(args, timeout=min(WMUX_CALL_TIMEOUT, left)) if call is wmux_json else call(args)
+
+    answered = False
+    while True:
+        surfaces = browser_surfaces(bounded)
+        answered = answered or surfaces is not None
+        for surface, shown in surfaces or []:
+            if clock() >= hard:
+                break
+            state = surface_page(surface, bounded)
+            if state is None or not is_opened_page(state[0], key):
+                continue
+            if not shown:
+                return "caught"
+            if state[1] > 1:
+                stepped = step_back(surface, state[0], bounded, clock, sleep, hard)
+                if stepped != "blank":
+                    return stepped
+            return "closed" if bounded(["close-surface", surface]) is not None else "close failed"
+        if clock() >= deadline:
+            return "not found" if answered else "unavailable"
+        sleep(CLOSE_PANEL_POLL_SECONDS)
+
+
+def ensure_catcher(call=wmux_json, port_: int | None = None) -> str:
+    """Keep one hidden browser tab in the CoS pane so a note-link click opens
+    nothing in wmux. "present" when the first browser wmux would use in the CoS
+    workspace is already a hidden tab, "added" when one was added (behind the
+    terminal), "shown browser first" when a visible browser split comes first
+    (clicks go there; left alone), "no CoS" or "unavailable" otherwise, "off"
+    when SWITCHBOARD_NOTE_LINK_CATCHER=off."""
+    if not catcher_enabled():
+        return "off"
+    listing = call(["list-workspaces"])
+    if not isinstance(listing, dict):
+        return "unavailable"
+    cos = next((w for w in listing.get("workspaces") or []
+                if isinstance(w, dict) and w.get("id") and COS_TITLE.search(str(w.get("title") or ""))), None)
+    if cos is None:
+        return "no CoS"
+    tree = call(["tree", "--workspace", str(cos["id"])])
+    panes = leaves(tree.get("tree") if isinstance(tree, dict) else None)
+    terminal = None
+    for leaf in panes:
+        surfaces = [s for s in leaf.get("surfaces") or [] if isinstance(s, dict)]
+        active = leaf.get("activeSurfaceIndex") or 0
+        for i, surface in enumerate(surfaces):
+            if surface.get("type") == "browser":
+                return "present" if i != active else "shown browser first"
+            if surface.get("type") == "terminal" and terminal is None and i == active:
+                terminal = str(surface.get("id") or "")
+    if not terminal:
+        return "no CoS"
+    made = call(["new-surface", "--type", "browser"], caller=terminal)
+    call(["focus-surface", terminal])   # the terminal stays in front
+    surface = str(made.get("surfaceId") or "") if isinstance(made, dict) else ""
+    if not surface:
+        return "add failed"
+    call(["browser", "open", f"http://{PUBLIC_HOST}:{port_ or port()}{CATCHER_PATH}", "--surface", surface])
+    return "added"
+
+
+def dismiss_in_background(key: str, rel: str) -> threading.Thread:
+    """Find where the click landed, close a split if one showed, and make sure the
+    next click lands in the catcher. Logs what happened."""
+    def run() -> None:
+        try:
+            outcome = dismiss_click_panel(key)
+            if outcome in ("closed", "back", "back pending", "close failed"):
+                outcome += f"; catcher {ensure_catcher()}"
+        except Exception as exc:  # best effort: Obsidian already has the note
+            outcome = f"error {type(exc).__name__}"
+        log(f"panel {rel}: {outcome}")
+
+    thread = threading.Thread(target=run, name="note-links-dismiss", daemon=True)
+    thread.start()
+    return thread
+
+
+def catcher_page() -> bytes:
+    return page("Link catcher", "<p>This tab stays behind the CoS terminal. A click on an Open in Obsidian link "
+                "loads here, out of sight, so wmux opens no panel. Switch back to the terminal tab; closing this "
+                "tab brings the panel back until the next 10-minute check adds it again.</p>",
+                heading="Link catcher")
 
 
 def match_obsidian_title(title: str, stem: str, vault: str) -> str:
@@ -327,32 +713,72 @@ def match_obsidian_title(title: str, stem: str, vault: str) -> str:
     return "note" if head[:-len(f" - {vault}")] == stem else "vault"
 
 
-def wait_for_window(find, wait: float, clock=None, sleep=None, cancelled=None):
-    """Poll ``find`` (returning (note_window, vault_window)) until the note's
-    window shows or ``wait`` seconds pass; then the note's window, else the
-    vault's, else None. None at once when ``cancelled()`` turns true (the owner
-    pressed a key). Polls every 50 ms so a short key tap is still seen."""
+# How long the vault's window may show another note before it is raised anyway.
+# A running Obsidian behind wmux took more than 2.9 s to retitle its window for
+# the new note, and the owner had started typing
+# by then; raising the window first lets it switch notes in front.
+NOTE_SETTLE_SECONDS = 0.3
+
+
+def wait_for_window(find, wait: float, clock=None, sleep=None, cancelled=None,
+                    settle: float = NOTE_SETTLE_SECONDS):
+    """Poll ``find`` (returning (note_window, vault_window)). The note's window
+    as soon as it shows; the vault's window once it has shown for ``settle``
+    seconds without the note (Obsidian is running on another note); at ``wait``
+    seconds whatever there is, else None. None at once when ``cancelled()``
+    turns true (the owner moved on). Polls every 50 ms so a short key tap is
+    still seen."""
     import time
 
     clock = clock or time.monotonic
     sleep = sleep or time.sleep
     cancelled = cancelled or (lambda: False)
     deadline = clock() + wait
+    vault_since = None
     while True:
         if cancelled():
             return None
         hwnd, fallback = find()
-        if hwnd or clock() >= deadline:
-            return hwnd or fallback
+        if hwnd:
+            return hwnd
+        now = clock()
+        if fallback and vault_since is None:
+            vault_since = now
+        if fallback and now - vault_since >= settle:
+            return fallback
+        if now >= deadline:
+            return fallback
         sleep(0.05)
 
 
-def raise_obsidian(stem: str, vault: str, watch: KeyWatch, wait: float | None = None) -> str:
+def wait_for_quiet(watch: KeyWatch, wait: float, clock=None, sleep=None, cancelled=None) -> bool:
+    """Poll until ``watch.quiet()`` (no key down, none in the last moment). False
+    when ``cancelled()`` turns true or ``wait`` seconds pass first."""
+    import time
+
+    clock = clock or time.monotonic
+    sleep = sleep or time.sleep
+    cancelled = cancelled or watch.poll
+    deadline = clock() + wait
+    while True:
+        if cancelled():
+            return False
+        if watch.quiet():
+            return True
+        if clock() >= deadline:
+            return False
+        sleep(0.05)
+
+
+def raise_obsidian(stem: str, vault: str, watch: KeyWatch, wait: float | None = None,
+                   superseded=None) -> str:
     """Bring the Obsidian window for ``vault`` to the front once it shows ``stem``
     (see after_open). Waits up to ``wait`` seconds for the note (a cold start
     takes a few); when the title never names it, the vault's window is raised
-    anyway. Any key or mouse-button press after the click (``watch``) cancels
-    the raise, before or after the window shows. Windows only."""
+    anyway. A keystroke after the grace period (``watch``), or a switch to
+    another window, cancels the raise, before or after the window shows. The
+    raise waits for a pause in typing that started inside the grace period.
+    Windows only."""
     import ctypes
     from ctypes import wintypes
 
@@ -407,13 +833,92 @@ def raise_obsidian(stem: str, vault: str, watch: KeyWatch, wait: float | None = 
         user32.EnumWindows(enum_proc(visit), 0)
         return found.get("note"), found.get("vault")
 
-    hwnd = wait_for_window(find, RAISE_WAIT_SECONDS if wait is None else wait, cancelled=watch.poll)
-    # Checked again just before the raise: a press after the window showed counts too.
-    if watch.poll():
-        return "opened (owner moved on)"
+    def pid_of(hwnd) -> int:
+        pid = DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return pid.value
+
+    click_pid = pid_of(watch.fg_at_click) if watch.fg_at_click else 0
+
+    def same_app(hwnd) -> bool:
+        return bool(click_pid) and pid_of(hwnd) == click_pid
+
+    def exe_name(hwnd) -> str:
+        handle = kernel32.OpenProcess(0x1000, False, pid_of(hwnd))
+        if not handle:
+            return "another window"
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = DWORD(len(buf))
+            ok = kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size))
+            return Path(buf.value).name if ok else "another window"
+        finally:
+            kernel32.CloseHandle(handle)
+
+    return raise_when_ready(
+        find, watch, lambda: user32.GetForegroundWindow() or 0, is_obsidian, same_app, exe_name,
+        lambda hwnd: bring_to_front(user32, kernel32, hwnd),
+        RAISE_WAIT_SECONDS if wait is None else wait, superseded=superseded)
+
+
+def raise_when_ready(find, watch: KeyWatch, foreground, is_obsidian, same_app, exe_name, bring,
+                     wait: float, clock=None, sleep=None, superseded=None) -> str:
+    """The raise's control flow, apart from Windows calls so it can be tested:
+    wait for Obsidian's window (wait_for_window), then for a pause in typing
+    (wait_for_quiet), check once more, and ``bring`` the window forward. A
+    keystroke (``watch``), a switch to another app (focus_moved) or a newer
+    click (``superseded``) stops it at any point, and the outcome says which."""
+    import time
+
+    clock = clock or time.monotonic
+    sleep = sleep or time.sleep
+    superseded = superseded or (lambda: False)
+    target = [0]
+    why = [""]
+
+    def stop() -> bool:
+        if watch.poll():
+            why[0] = watch.why
+            return True
+        if superseded():
+            why[0] = "a newer click took over"
+            return True
+        fg = foreground() or 0
+        if focus_moved(watch.fg_at_click, fg, target[0], is_obsidian, same_app):
+            why[0] = f"owner switched to {exe_name(fg)}"
+            return True
+        return False
+
+    began = clock()
+    hwnd = wait_for_window(find, wait, clock, sleep, cancelled=stop)
+    if why[0]:
+        return f"opened ({why[0]})"
     if not hwnd:
         return "opened"
-    return "front" if bring_to_front(user32, kernel32, hwnd) else "opened"
+    target[0] = hwnd
+    if not wait_for_quiet(watch, max(wait - (clock() - began), 1.0), clock, sleep, cancelled=stop):
+        return f"opened ({why[0] or 'owner still typing'})"
+    # Checked again just before the raise: a key or a switch after the window showed counts too.
+    if stop():
+        return f"opened ({why[0]})"
+    return "front" if bring(hwnd) else "opened"
+
+
+_CLICKS = [0]
+_CLICKS_LOCK = threading.Lock()
+
+
+def next_click() -> int:
+    """A number per click; the raise for an older click stops once a newer one
+    starts, so two clicks close together never both raise."""
+    with _CLICKS_LOCK:
+        _CLICKS[0] += 1
+        return _CLICKS[0]
+
+
+def latest_click() -> int:
+    with _CLICKS_LOCK:
+        return _CLICKS[0]
 
 
 def bring_to_front(user32, kernel32, hwnd) -> bool:
@@ -439,13 +944,31 @@ def bring_to_front(user32, kernel32, hwnd) -> bool:
     return user32.GetForegroundWindow() == hwnd
 
 
-def page(title: str, body: str, status_line: str = "") -> bytes:
+def page(title: str, body: str, status_line: str = "", heading: str | None = None) -> bytes:
     return ("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
             f"<title>{html.escape(title)}</title>"
             "<style>body{font:15px/1.5 system-ui,sans-serif;margin:16px;max-width:860px;color:#1b1b1b;background:#fff}"
             "pre{white-space:pre-wrap;word-wrap:break-word;font:14px/1.5 ui-monospace,Consolas,monospace}"
             ".s{color:#555;font-size:13px}@media(prefers-color-scheme:dark){body{background:#1b1b1b;color:#e8e8e8}.s{color:#aaa}}</style>"
-            f"<h3>{html.escape(title)}</h3><p class=s>{html.escape(status_line)}</p>{body}").encode("utf-8")
+            f"<h3>{html.escape(title if heading is None else heading)}</h3>"
+            + (f"<p class=s>{html.escape(status_line)}</p>" if status_line or heading is None else "")
+            + body).encode("utf-8")
+
+
+def opened_page(rel: str, text: str) -> bytes:
+    """What the wmux panel shows after a click: a short
+    confirmation, not the bare /view page, with the note's text one click away
+    and a link that opens and raises it again."""
+    import review_surface
+
+    name = Path(rel).stem
+    again = f"/n/{review_surface.note_link_id(rel)}"
+    body = (f"<p><b>{html.escape(name)}</b></p>"
+            f"<p class=s>{html.escape(rel)}</p>"
+            f"<p class=s>Not in front? <a href=\"{again}\">Open it in Obsidian again</a>"
+            " or click Obsidian on the taskbar.</p>"
+            f"<details><summary>Show the note here</summary>{text}</details>")
+    return page(f"Opened in Obsidian: {name}", body, heading="Opened in Obsidian")
 
 
 _REFUSALS_LOGGED: dict[str, float] = {}
@@ -505,7 +1028,7 @@ class Handler(BaseHTTPRequestHandler):
         only as a top-level document navigation, never a fetch, image, or frame."""
         port_ = self.server.server_address[1]
         host = (self.headers.get("Host") or "").strip().lower()
-        if host not in (f"127.0.0.1:{port_}", f"localhost:{port_}"):
+        if host not in (f"127.0.0.1:{port_}", f"localhost:{port_}", f"{PUBLIC_HOST}:{port_}"):
             return False
         site = (self.headers.get("Sec-Fetch-Site") or "none").lower()
         if site in ("none", "same-origin"):
@@ -531,6 +1054,11 @@ class Handler(BaseHTTPRequestHandler):
         found = compare_for_id(link_id)
         if found is None:
             return self.send(404, page("Compare page not found", "", f"No compare page with id {link_id or '(empty)'}"))
+        note = compare_note_for(found[0])
+        if note is not None:
+            # The page's Obsidian compare note is on main: open that in Obsidian,
+            # like a /n/ link, instead of serving the page into a narrow wmux split.
+            return self.open_note(note)
         try:
             body = compare_body(*found)
         except OSError:
@@ -558,6 +1086,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.serve_page(parts.path[len("/page/"):])
         if parts.path.startswith("/c/"):
             return self.serve_compare(parts.path[len("/c/"):])
+        if parts.path == CATCHER_PATH:
+            return self.send(200, catcher_page())
         if parts.path == "/health":
             return self.send(200, b"ok", "text/plain; charset=utf-8", extra={PROTOCOL_HEADER: PROTOCOL})
         short = parts.path.startswith("/n/")
@@ -574,14 +1104,19 @@ class Handler(BaseHTTPRequestHandler):
             if parts.path != "/view":
                 log(f"not found {parts.path[:80]}")
             return self.send(404, page("Note not found", "", f"No vault note at {rel or '(empty path)'}"))
+        if parts.path == "/view":
+            rel_path = note.relative_to(vault_root()).as_posix()
+            text = f"<pre>{html.escape(note.read_text(encoding='utf-8', errors='replace'))}</pre>"
+            if (parse_qs(parts.query).get("opened") or [""])[0] == "1":
+                return self.send(200, opened_page(rel_path, text))
+            return self.send(200, page(rel_path, text))
+        return self.open_note(note)
+
+    def open_note(self, note: Path) -> None:
+        """Open a vault note in Obsidian, answer with a redirect to its /view page,
+        then bring Obsidian forward (Windows)."""
         rel_path = note.relative_to(vault_root()).as_posix()
         text = f"<pre>{html.escape(note.read_text(encoding='utf-8', errors='replace'))}</pre>"
-        if parts.path == "/view":
-            if (parse_qs(parts.query).get("opened") or [""])[0] == "1":
-                # A small page: the note is in Obsidian now, and its text stays one click away.
-                return self.send(200, page(rel_path, f"<details><summary>Show the note here</summary>{text}</details>",
-                                           "Opened in Obsidian."))
-            return self.send(200, page(rel_path, text))
         started = input_tick()
         watch = key_watch()  # before the launch, so a press while Obsidian starts counts
         if not open_in_obsidian(rel_path):
@@ -590,10 +1125,51 @@ class Handler(BaseHTTPRequestHandler):
         # Answer first, then raise: the panel never waits on Obsidian, and the
         # redirect leaves a /view URL behind, so a reload or a restored panel tab
         # never opens Obsidian again.
-        self.send(303, b"", extra={"Location": f"/view?file={quote(rel_path, safe='/')}&opened=1"})
+        # The one-time key k names this click's page, so only the browser this
+        # click opened is closed afterwards (dismiss_click_panel).
+        key = secrets.token_hex(6)
+        self.send(303, b"", extra={"Location": f"/view?file={quote(rel_path, safe='/')}&opened=1&k={key}"})
+        dismiss_in_background(key, rel_path)
         outcome = after_open(rel_path, watch)
         took = (input_tick() - started) & 0xFFFFFFFF
-        log(f"open {rel_path}: {outcome}" + (f" after {took} ms" if IS_WINDOWS else ""))
+        ignored = getattr(watch, "ignored", 0)
+        log(f"open {rel_path}: {outcome}" + (f" after {took} ms" if IS_WINDOWS else "")
+            + (f" ({ignored} key press{'es' if ignored != 1 else ''} in the first second ignored)" if ignored else ""))
+
+
+# How long ensure waits on a server that holds the port but did not answer the short
+# probe. Windows trims an idle server's memory, so its first request after a quiet
+# spell took 5 to 18 s on the owner's laptop under memory pressure.
+SLOW_ANSWER_SECONDS = 30.0
+
+
+class NoteLinksServer(ThreadingHTTPServer):
+    """The bridge's server: one per port.
+
+    HTTPServer binds with SO_REUSEADDR, and on Windows that lets a second socket
+    listen on a port already in use. Every ensure whose probe missed a slow server
+    started another, and connections then landed on any of them: eight were
+    listening on 7472 at once. SO_EXCLUSIVEADDRUSE makes a second
+    bind fail instead. POSIX SO_REUSEADDR never allows two listeners, so it stays."""
+
+    daemon_threads = True
+    if os.name == "nt":
+        allow_reuse_address = False
+
+        def server_bind(self) -> None:
+            self.socket.setsockopt(socket.SOL_SOCKET, getattr(socket, "SO_EXCLUSIVEADDRUSE", -5), 1)
+            super().server_bind()
+
+
+def port_held(p: int, timeout: float = 0.5) -> bool:
+    """True when something accepts TCP connections on port ``p``. The kernel completes
+    the handshake from the listen backlog, so this is fast even while the server's
+    process is paged out and its /health reply is slow."""
+    try:
+        with socket.create_connection((HOST, p), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 def answers(p: int, timeout: float = 1.5) -> bool:
@@ -646,8 +1222,7 @@ def stop_stale(p: int) -> list[str]:
 
 def serve(p: int) -> int:
     vault_root()  # resolve before serving
-    server = ThreadingHTTPServer((HOST, p), Handler)
-    server.daemon_threads = True
+    server = NoteLinksServer((HOST, p), Handler)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -667,6 +1242,13 @@ def server_log():
 
 def ensure(p: int) -> int:
     running = protocol(p)
+    if running is None and port_held(p):
+        # A server holds the port but missed the short probe: wait for it rather
+        # than start a second one beside it.
+        running = protocol(p, SLOW_ANSWER_SECONDS)
+        if running is None:
+            stopped = stop_stale(p)
+            print(f"note links: replacing a server that holds the port but does not answer ({', '.join(stopped) or 'no process found'})")
     if running is not None and _protocol_number(running) >= _protocol_number(PROTOCOL):
         # The same or a newer server: an older checkout's ensure never replaces it.
         print(f"note links: already serving on http://{HOST}:{p}")
@@ -688,7 +1270,7 @@ def ensure(p: int) -> int:
     kwargs: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": server_log(), "close_fds": True}
     if os.name == "nt":
         # A hidden console its children share (DETACHED_PROCESS left git without one
-        # and every request stalled; see commit 6f0428e).
+        # and every request stalled; see commit 920479f).
         kwargs["creationflags"] = 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
     else:
         kwargs["start_new_session"] = True
@@ -716,7 +1298,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "serve":
         return serve(args.port)
     if args.command == "ensure":
-        return ensure(args.port)
+        rc = ensure(args.port)
+        if rc == 0:
+            # The link catcher (ensure_catcher): one hidden browser tab in the CoS pane,
+            # so a note-link click opens nothing in wmux. Best effort, never fails ensure.
+            try:
+                outcome = ensure_catcher(port_=args.port)
+            except Exception as exc:
+                outcome = f"error {type(exc).__name__}"
+            print(f"note links: catcher {outcome}")
+        return rc
     ok = answers(args.port)
     print(f"note links: {'serving' if ok else 'not running'} on http://{HOST}:{args.port}")
     return 0 if ok else 1

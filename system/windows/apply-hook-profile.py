@@ -9,9 +9,13 @@ Why: a kernel leak on some Windows machines keeps every exited process until reb
 Claude Code starts each hook through bash: bash, a conhost, a forked bash, then the program. A Bash tool call ran
 eight hooks, about 38 leaked processes, before its own command. Two of them have no effect here:
 
-- cmux-heartbeat.py exits at once when wmux's own Claude hooks are installed (its docstring says so). It is removed
-  from the installed copy of the switchboard plugin only while settings.json holds those hooks. The repo's hooks.json is
-  what macOS reads, and it does not change.
+- cmux-heartbeat.py was its own hook on every tool call. This step removes it from the installed copy of the switchboard
+  plugin while settings.json holds wmux's own hooks. It never took effect here: Claude Code loads the plugin in place
+  from the repo's directory marketplace, not from that copy. Since rt-000000000202 the heartbeat
+  has no hook of its own anywhere: amp-bridge.ts starts it only when a send is due (hooks/heartbeat-gate.ts), so a
+  throttled tool call starts no program for it, and this step is a no-op on a current copy. It stays for an
+  installed copy made before that change. The heartbeat is not a no-op on wmux: through the cmux shim it binds a
+  hand-started session to its tab.
 - The hookify plugin runs python on every tool call to read its rule files. It is turned off only when no rule file
   exists. Writing a rule later means turning it back on with --undo.
 

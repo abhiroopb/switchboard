@@ -52,6 +52,11 @@ profile must never be signed in to anything sensitive.
   owner_browser.py agent start|stop|status  the agent profile's Brave, never the owner's
   owner_browser.py proxy [--profile agent|owner] --mcp-version V   run the MCP proxy (agent by default)
   owner_browser.py broker --mcp-version V   run the owner's shared connection (a proxy starts it when needed)
+
+The broker's chrome-devtools-mcp grows with the owner's tabs (1.05 GB, rt-000000000218). Past
+SWITCHBOARD_BROKER_MAX_MB (500) it restarts that server, never mid-lease: only with no call in flight, no live lease, no
+session holding a tab it opened, and no request for SWITCHBOARD_BROKER_IDLE_SECONDS (120). The next owner-browser call
+after a restart raises Brave's Allow dialog once, because it is a new connection.
 """
 from __future__ import annotations
 
@@ -84,6 +89,10 @@ SHUTDOWN_DRAIN_SECONDS = 3
 SHUTDOWN_CLOSE_SECONDS = 8
 BROKER_START_SECONDS = 30
 RECONNECTED_METHOD = "notifications/switchboard/reconnected"
+TABS_METHOD = "notifications/switchboard/tabs"  # a session tells the broker how many tabs it holds open
+BROKER_MAX_MB = 500  # restart the shared server past this, when idle (SWITCHBOARD_BROKER_MAX_MB; 0 turns it off)
+BROKER_CHECK_SECONDS = 60
+BROKER_IDLE_SECONDS = 120
 NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW
 RELINKS = 3
 APPROVAL_ARG = "ownerApproved"
@@ -987,6 +996,7 @@ class Proxy:
         self.child_gone = False
         self.done = threading.Event()
         self.closing: dict = {}
+        self.tabs_sent = 0
 
     def _send(self, message: dict | bytes) -> None:
         data = message if isinstance(message, bytes) else (json.dumps(message) + "\n").encode("utf-8")
@@ -1239,10 +1249,21 @@ class Proxy:
         self._log(decision="broker-relinked")
         return True
 
+    def _report_tabs(self) -> None:
+        """The broker restarts its server only while no session holds a tab it opened (broker mode only)."""
+        if not self.connect:
+            return
+        count = len(self.policy.opened)
+        if count != self.tabs_sent:
+            self.tabs_sent = count
+            self._to_child({"jsonrpc": "2.0", "method": TABS_METHOD, "params": {"open": count}})
+
     def _read_child(self) -> None:
         while True:
             for line in self.proc.stdout:
                 self._safely(self.handle_child_line, line)
+                self._report_tabs()
+            self.tabs_sent = 0  # a new broker knows nothing of this session's tabs
             if not self._relink():
                 break
         self.child_gone = True
@@ -1535,6 +1556,76 @@ def connect_broker(version: str, env: Mapping[str, str] | None = None,
             pass
 
 
+def tree_private_mb(pid: int) -> float | None:
+    """Private memory of a process and every descendant, in MB, read in-process: a helper process would leak.
+
+    Windows only (the broker runs only where SWITCHBOARD_OWNER_BROWSER is on); None elsewhere or when unreadable.
+    """
+    if os.name != "nt" or not pid:
+        return None
+    import ctypes
+    from ctypes import wintypes as w
+
+    class Entry(ctypes.Structure):
+        _fields_ = [("dwSize", w.DWORD), ("cntUsage", w.DWORD), ("pid", w.DWORD), ("heap", ctypes.c_size_t),
+                    ("module", w.DWORD), ("threads", w.DWORD), ("ppid", w.DWORD), ("pri", ctypes.c_long),
+                    ("flags", w.DWORD), ("exe", ctypes.c_wchar * 260)]
+
+    class Counters(ctypes.Structure):
+        _fields_ = [("cb", w.DWORD), ("faults", w.DWORD)] + [(name, ctypes.c_size_t) for name in (
+            "peak_ws", "ws", "peak_paged", "paged", "peak_nonpaged", "nonpaged", "pagefile", "peak_pagefile",
+            "private")]
+
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateToolhelp32Snapshot.restype = w.HANDLE
+    k.CreateToolhelp32Snapshot.argtypes = [w.DWORD, w.DWORD]
+    k.Process32FirstW.argtypes = [w.HANDLE, ctypes.POINTER(Entry)]
+    k.Process32NextW.argtypes = [w.HANDLE, ctypes.POINTER(Entry)]
+    k.OpenProcess.restype = w.HANDLE
+    k.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+    k.CloseHandle.argtypes = [w.HANDLE]
+    k.K32GetProcessMemoryInfo.argtypes = [w.HANDLE, ctypes.c_void_p, w.DWORD]
+    k.K32GetProcessMemoryInfo.restype = w.BOOL
+    children: dict[int, list[int]] = {}
+    snap = k.CreateToolhelp32Snapshot(0x2, 0)
+    if not snap or snap == w.HANDLE(-1).value:
+        return None
+    try:
+        entry = Entry()
+        entry.dwSize = ctypes.sizeof(Entry)
+        more = k.Process32FirstW(snap, ctypes.byref(entry))
+        while more:
+            children.setdefault(int(entry.ppid), []).append(int(entry.pid))
+            more = k.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        k.CloseHandle(snap)
+    total, seen, todo = 0, set(), [pid]
+    while todo:
+        current = todo.pop()
+        if current in seen or current in (0, 4):
+            continue
+        seen.add(current)
+        todo.extend(children.get(current, []))
+        handle = k.OpenProcess(0x1000 | 0x0010, False, current) or k.OpenProcess(0x1000, False, current)
+        if not handle:
+            continue
+        try:
+            counters = Counters()
+            counters.cb = ctypes.sizeof(Counters)
+            if k.K32GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+                total += counters.private
+        finally:
+            k.CloseHandle(handle)
+    return round(total / (1 << 20), 1) if total else None
+
+
+def _env_number(env: Mapping[str, str], key: str, default: float) -> float:
+    try:
+        return float(env.get(key) or default)
+    except ValueError:
+        return default
+
+
 class Broker:
     """The one chrome-devtools-mcp every session shares, so the browser asks Allow once per launch.
 
@@ -1560,6 +1651,16 @@ class Broker:
         self.init_done = threading.Event()
         self.init_lock = threading.Lock()
         self.gone = threading.Event()
+        self.init_params: dict | None = None
+        self.restarting = False
+        self.last_request = time.monotonic()
+        self.tabs: dict = {}  # socket -> tabs that session opened and still holds
+        self.max_mb = _env_number(env, "SWITCHBOARD_BROKER_MAX_MB", BROKER_MAX_MB)
+        self.check_seconds = _env_number(env, "SWITCHBOARD_BROKER_CHECK_SECONDS", BROKER_CHECK_SECONDS)
+        self.idle_seconds = _env_number(env, "SWITCHBOARD_BROKER_IDLE_SECONDS", BROKER_IDLE_SECONDS)
+        self.measure = tree_private_mb
+        self.restarts = 0
+        self.resumed = threading.Condition(self.lock)  # requests wait here while the server is replaced
 
     def _child_send(self, message: dict) -> None:
         self.to_child.put((json.dumps(message) + "\n").encode("utf-8"))
@@ -1570,10 +1671,13 @@ class Broker:
                 data = self.to_child.get(timeout=1)
             except queue.Empty:
                 continue
+            proc = self.proc
             try:
-                self.proc.stdin.write(data)
-                self.proc.stdin.flush()
+                proc.stdin.write(data)
+                proc.stdin.flush()
             except (OSError, ValueError):
+                if self.restarting or proc is not self.proc:
+                    continue  # the old server is being replaced; the new one gets the next line
                 self.gone.set()
                 return
 
@@ -1599,6 +1703,7 @@ class Broker:
 
     def _drop(self, client: socket.socket) -> None:
         outbox = self.clients.pop(client, None)
+        self.tabs.pop(client, None)
         if outbox is not None:
             outbox.put(None)
         with self.lock:
@@ -1615,16 +1720,106 @@ class Broker:
             if self.init_result is None:
                 if self.init_done.is_set():
                     return None
-                self._child_send({"jsonrpc": "2.0", "id": "broker-init", "method": "initialize",
-                                  "params": {**params, "capabilities": {}}})
-                if not self.init_done.wait(120) or self.init_result is None:
+                self.init_params = {**params, "capabilities": {}}
+                if not self._send_init():
                     self.gone.set()  # the next session starts a fresh broker
                     return None
-                self._child_send({"jsonrpc": "2.0", "method": "notifications/initialized"})
             return self.init_result
 
-    def _read_child(self) -> None:
-        for line in self.proc.stdout:
+    def _send_init(self) -> bool:
+        self._child_send({"jsonrpc": "2.0", "id": "broker-init", "method": "initialize", "params": self.init_params})
+        if not self.init_done.wait(120) or self.init_result is None:
+            return False
+        self._child_send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        return True
+
+    def _spawn_child(self) -> subprocess.Popen:
+        flags = NO_WINDOW if sys.platform == "win32" else 0  # a console window would steal focus
+        proc = subprocess.Popen(self.child_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, env=dict(self.env), creationflags=flags)
+        threading.Thread(target=self._read_child, args=(proc,), daemon=True).start()
+        return proc
+
+    def idle_for_restart(self) -> str | None:
+        """Why a restart must wait, or None when nothing is using the shared server."""
+        with self.lock:
+            if self.routes:
+                return "call in flight"
+        if time.monotonic() - self.last_request < self.idle_seconds:
+            return "recent call"
+        if any(self.tabs.get(client, 0) for client in list(self.clients)):
+            return "a session holds tabs"
+        lease = Lease(lease_path(self.env), "broker", "the broker", os.getpid())
+        try:
+            if lease._live(lease.read()):
+                return "lease held"
+        except (OSError, ValueError, TypeError):
+            return "lease unreadable"
+        return None
+
+    def restart_child(self, size_mb: float | None = None) -> bool:
+        """Replace the shared server with a fresh one. Sessions stay connected and forget their tab ids.
+
+        The flag is set under the routing lock only while no request is routed, and new requests wait on it, so
+        nothing is ever written to the server being ended. Returns False when a request got in first."""
+        with self.init_lock:
+            with self.lock:
+                if self.routes:
+                    return False
+                self.restarting = True
+            ok = True
+            try:
+                old = self.proc
+                if old.poll() is None:
+                    end_tree(old.pid)
+                self.init_result = None
+                self.init_done.clear()
+                self.proc = self._spawn_child()
+                if self.init_params is not None:
+                    ok = self._send_init()
+            except OSError as error:
+                log_event(self.env, decision="broker-child-restart-failed", why=type(error).__name__)
+                ok = False
+            finally:
+                with self.lock:
+                    self.restarting = False
+                    self.resumed.notify_all()
+        self.restarts += 1
+        for client in list(self.clients):
+            self._client_send(client, {"jsonrpc": "2.0", "method": RECONNECTED_METHOD})
+        log_event(self.env, decision="broker-child-restarted", pid=os.getpid(), mb=size_mb, ok=ok)
+        if not ok:
+            self.gone.set()  # the next session starts a fresh broker
+        return ok
+
+    def _watch_memory(self) -> None:
+        waiting = None
+        while not self.gone.wait(self.check_seconds):
+            if self.max_mb <= 0:
+                continue
+            try:
+                size = self.measure(self.proc.pid)
+            except Exception:
+                size = None
+            if size is None or size < self.max_mb:
+                waiting = None
+                continue
+            why = self.idle_for_restart()
+            if why:
+                if why != waiting:
+                    log_event(self.env, decision="broker-restart-waits", why=why, mb=size)
+                waiting = why
+                continue
+            waiting = None
+            try:
+                self.restart_child(size)
+            except Exception as error:  # noqa: BLE001  (a failed restart must never end the watch silently)
+                log_event(self.env, decision="broker-child-restart-failed", why=type(error).__name__)
+                self.gone.set()
+
+    def _read_child(self, proc: subprocess.Popen | None = None) -> None:
+        proc = proc or self.proc
+        for line in proc.stdout:
             try:
                 message = json.loads(line)
             except ValueError:
@@ -1653,7 +1848,8 @@ class Broker:
                         self._client_send(other, {"jsonrpc": "2.0", "method": RECONNECTED_METHOD})
             if route:
                 self._client_send(owner, {**message, "id": route[1]})
-        self.gone.set()
+        if proc is self.proc and not self.restarting:
+            self.gone.set()
 
     def _serve_client(self, client: socket.socket) -> None:
         try:
@@ -1694,6 +1890,10 @@ class Broker:
                     reply = ({"result": result} if result is not None else
                              {"error": {"code": -32603, "message": "the browser tools did not start"}})
                     self._client_send(client, {"jsonrpc": "2.0", "id": message.get("id"), **reply})
+                elif method == TABS_METHOD:
+                    params = message.get("params") if isinstance(message.get("params"), dict) else {}
+                    count = params.get("open")
+                    self.tabs[client] = count if isinstance(count, int) and not isinstance(count, bool) else 1
                 elif method == "notifications/cancelled":
                     params = message.get("params") if isinstance(message.get("params"), dict) else {}
                     with self.lock:
@@ -1701,7 +1901,9 @@ class Broker:
                     if mine:
                         self._child_send({**message, "params": {**params, "requestId": mine[0]}})
                 elif method and "id" in message:
+                    self.last_request = time.monotonic()
                     with self.lock:
+                        self.resumed.wait_for(lambda: not self.restarting, timeout=150)
                         self.count += 1
                         self.routes[self.count] = (client, message["id"])
                         number = self.count
@@ -1716,11 +1918,9 @@ class Broker:
                 pass
 
     def serve(self) -> int:
-        flags = NO_WINDOW if sys.platform == "win32" else 0  # a console window would steal focus
-        self.proc = subprocess.Popen(self.child_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.DEVNULL, env=dict(self.env), creationflags=flags)
-        threading.Thread(target=self._read_child, daemon=True).start()
+        self.proc = self._spawn_child()
         threading.Thread(target=self._write_child, daemon=True).start()
+        threading.Thread(target=self._watch_memory, daemon=True).start()
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         server.bind(("127.0.0.1", 0))
         server.listen(16)

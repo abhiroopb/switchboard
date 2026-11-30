@@ -64,6 +64,28 @@ CIG_CMUX="${CMUX:-${CMUX_BIN:-$(command -v cmux 2>/dev/null || echo /Application
 [[ "${SWITCHBOARD_TEST_SANDBOX:-0}" == "1" && -z "${CMUX:-}${CMUX_BIN:-}" ]] && CIG_CMUX="/nonexistent/switchboard-test-sandbox/cmux"
 CIG_READ_LINES="${CIG_READ_LINES:-40}"
 
+# A Claude composer rule: ten or more `─`, or that
+# run followed by one short label and a closing `─` run. Claude Code 2.1.332 draws
+# the effort level inside the top rule (`────…── ◉ xhigh · /effort ─`); a bare-`─`
+# test read every CoS screen as "none", and every guarded send was refused. The
+# loops strip whole `─` sequences, so the check holds in a byte locale too.
+# Same rule as Shim.COMPOSER_RULE in mux/cmux-shim.py.
+CIG_AWK_RULE='
+function cig_rule(s,   t, n, d) {
+  if (s ~ /^[[:space:]]*─{10,}[[:space:]]*$/) return 1
+  d = "─"; t = s
+  sub(/^[[:space:]]+/, "", t); sub(/[[:space:]]+$/, "", t)
+  n = 0
+  while (substr(t, 1, length(d)) == d) { t = substr(t, length(d) + 1); n++ }
+  if (n < 10) return 0
+  if (t == "") return 1
+  n = 0
+  while (length(t) >= length(d) && substr(t, length(t) - length(d) + 1) == d) { t = substr(t, 1, length(t) - length(d)); n++ }
+  if (n < 1 || t == "" || index(t, d) || length(t) > 180) return 0
+  return 1
+}
+'
+
 # TRUE if the agent is mid-turn / actively working. Reads a screen dump on stdin.
 #
 # Matches the Amp Neo TUI's live-turn indicators. The two most reliable are:
@@ -107,8 +129,8 @@ screen_is_busy() {
   # directly under a rule) scopes the region from six lines above it, which
   # covers a two-line spinner, the blank, the "● high · /effort" line and the
   # rule. A dump with neither is scanned in full.
-  awk '{ l[NR] = $0 } /╭.*╮/ { top = NR }
-       /^[[:space:]]*(❯|>([^>]|$))/ { if (NR > 1 && l[NR-1] ~ /^[[:space:]]*─{10,}[[:space:]]*$/) ctop = NR }
+  awk "$CIG_AWK_RULE"'{ l[NR] = $0 } /╭.*╮/ { top = NR }
+       /^[[:space:]]*(❯|>([^>]|$))/ { if (NR > 1 && cig_rule(l[NR-1])) ctop = NR }
        END {
          if (top) s = (top > 2 ? top - 2 : 1)
          else if (ctop) s = (ctop > 6 ? ctop - 6 : 1)
@@ -131,12 +153,12 @@ screen_is_busy() {
 # be visible: a long multiline draft can push the bottom rule out of the sample
 # and must read as none, never empty.
 cig_composer_state() {
-  awk '
+  awk "$CIG_AWK_RULE"'
     { line[NR] = $0 }
     /╭.*╮/ { top = NR; bot = 0 }          # new box-top -> reset bottom
     /╰.*╯/ { if (top && !bot) bot = NR }  # first box-bottom after that top
-    /^[[:space:]]*(❯|>([^>]|$))/ { if (NR > 1 && line[NR-1] ~ /^[[:space:]]*─{10,}[[:space:]]*$/) { ctop = NR; cbot = 0 } }
-    /^[[:space:]]*─{10,}[[:space:]]*$/ { if (ctop && NR > ctop && !cbot) cbot = NR }
+    /^[[:space:]]*(❯|>([^>]|$))/ { if (NR > 1 && cig_rule(line[NR-1])) { ctop = NR; cbot = 0 } }
+    cig_rule($0) { if (ctop && NR > ctop && !cbot) cbot = NR }
     END {
       if (top) {
         if (!bot || bot <= top) { print "none"; exit }
@@ -251,10 +273,10 @@ cig_flatten() {
 # Whitespace-free text of the live Claude composer (between its two rules);
 # empty when no fenced Claude composer is on the screen (stdin).
 cig_claude_draft() {
-  awk '
+  awk "$CIG_AWK_RULE"'
     { line[NR] = $0 }
-    /^[[:space:]]*(❯|>([^>]|$))/ { if (NR > 1 && line[NR-1] ~ /^[[:space:]]*─{10,}[[:space:]]*$/) { ctop = NR; cbot = 0 } }
-    /^[[:space:]]*─{10,}[[:space:]]*$/ { if (ctop && NR > ctop && !cbot) cbot = NR }
+    /^[[:space:]]*(❯|>([^>]|$))/ { if (NR > 1 && cig_rule(line[NR-1])) { ctop = NR; cbot = 0 } }
+    cig_rule($0) { if (ctop && NR > ctop && !cbot) cbot = NR }
     END {
       if (!ctop || !cbot) exit
       body = ""

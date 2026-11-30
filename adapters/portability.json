@@ -1,9 +1,9 @@
 {
  "counts": {
-  "adapter": 156,
-  "amp-only": 98,
-  "cmux-only": 76,
-  "portable": 892
+  "adapter": 159,
+  "amp-only": 103,
+  "cmux-only": 77,
+  "portable": 914
  },
  "files": {
   ".agents/skills/asd-ste100/LICENSE": {
@@ -838,6 +838,14 @@
    "class": "amp-only",
    "reason": "Amp plugin bundle"
   },
+  "system/amp-plugins/switchboard/dropbox-clone.test.ts": {
+   "class": "amp-only",
+   "reason": "Amp plugin bundle"
+  },
+  "system/amp-plugins/switchboard/dropbox-clone.ts": {
+   "class": "amp-only",
+   "reason": "Amp plugin bundle"
+  },
   "system/amp-plugins/switchboard/ephemeral-close.py": {
    "class": "amp-only",
    "reason": "Amp plugin bundle"
@@ -870,6 +878,10 @@
    "class": "amp-only",
    "reason": "Amp plugin bundle"
   },
+  "system/amp-plugins/switchboard/heartbeat-gate.test.ts": {
+   "class": "amp-only",
+   "reason": "Amp plugin bundle"
+  },
   "system/amp-plugins/switchboard/install-bundle.test.ts": {
    "class": "amp-only",
    "reason": "Amp plugin bundle"
@@ -899,6 +911,10 @@
    "reason": "Amp plugin bundle"
   },
   "system/amp-plugins/switchboard/organize-execute.ts": {
+   "class": "amp-only",
+   "reason": "Amp plugin bundle"
+  },
+  "system/amp-plugins/switchboard/phone-push-gate.test.ts": {
    "class": "amp-only",
    "reason": "Amp plugin bundle"
   },
@@ -955,6 +971,10 @@
    "reason": "Amp plugin bundle"
   },
   "system/amp-plugins/switchboard/wmux-pane-identity.test.ts": {
+   "class": "amp-only",
+   "reason": "Amp plugin bundle"
+  },
+  "system/amp-plugins/switchboard/worker-closed-gate.test.ts": {
    "class": "amp-only",
    "reason": "Amp plugin bundle"
   },
@@ -1238,11 +1258,23 @@
    "class": "adapter",
    "reason": "Claude Code plugin: hooks, slash commands and reviewer agents"
   },
+  "system/claude-marketplace/plugins/switchboard/hooks/heartbeat-gate.ts": {
+   "class": "adapter",
+   "reason": "Claude Code plugin: hooks, slash commands and reviewer agents"
+  },
   "system/claude-marketplace/plugins/switchboard/hooks/hooks.json": {
    "class": "adapter",
    "reason": "Claude Code plugin: hooks, slash commands and reviewer agents"
   },
+  "system/claude-marketplace/plugins/switchboard/hooks/phone-push-gate.ts": {
+   "class": "adapter",
+   "reason": "Claude Code plugin: hooks, slash commands and reviewer agents"
+  },
   "system/claude-marketplace/plugins/switchboard/hooks/surface-context.py": {
+   "class": "adapter",
+   "reason": "Claude Code plugin: hooks, slash commands and reviewer agents"
+  },
+  "system/claude-marketplace/plugins/switchboard/hooks/worker-closed-gate.ts": {
    "class": "adapter",
    "reason": "Claude Code plugin: hooks, slash commands and reviewer agents"
   },
@@ -1299,6 +1331,10 @@
    "reason": "no harness dependency found"
   },
   "system/config/workspace-emoji-pool.yaml": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/config/workstream-blocked-words.txt": {
    "class": "portable",
    "reason": "no harness dependency found"
   },
@@ -1594,6 +1630,14 @@
    "class": "portable",
    "reason": "no harness dependency found"
   },
+  "system/scripts/cos_outbox.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/cos_phone_push.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/cos_review_actions.py": {
    "class": "cmux-only",
    "reason": "drives cmux or wmux workspaces"
@@ -1626,9 +1670,13 @@
    "class": "portable",
    "reason": "no harness dependency found"
   },
+  "system/scripts/dropbox_hardlinks.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/emit-workspace-update.py": {
    "class": "cmux-only",
-   "reason": "no harness dependency found"
+   "reason": "drives cmux or wmux workspaces"
   },
   "system/scripts/end-of-day-close.sh": {
    "class": "cmux-only",
@@ -1743,6 +1791,10 @@
    "reason": "no harness dependency found"
   },
   "system/scripts/launch-cos.sh": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/lazy_mcp.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },
@@ -1990,6 +2042,10 @@
    "class": "portable",
    "reason": "no harness dependency found"
   },
+  "system/scripts/restart-cos.sh": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/review_surface.py": {
    "class": "adapter",
    "reason": "no harness dependency found"
@@ -2198,6 +2254,10 @@
    "class": "amp-only",
    "reason": "uses the Amp plugin API, amp-mem or the amp CLI"
   },
+  "system/scripts/test_archived_context_writes.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/test_ask_cos.py": {
    "class": "portable",
    "reason": "no harness dependency found"
@@ -2250,6 +2310,10 @@
    "class": "cmux-only",
    "reason": "uses the Amp plugin API, amp-mem or the amp CLI"
   },
+  "system/scripts/test_cmux_wrapper_pathconv.py": {
+   "class": "cmux-only",
+   "reason": "drives cmux or wmux workspaces"
+  },
   "system/scripts/test_command_center_action_wmux.py": {
    "class": "portable",
    "reason": "no harness dependency found"
@@ -2262,11 +2326,23 @@
    "class": "portable",
    "reason": "no harness dependency found"
   },
+  "system/scripts/test_cos_ack.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/test_cos_autobind.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },
+  "system/scripts/test_cos_outbox.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/test_cos_phase0.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_cos_phone_push.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },
@@ -2291,6 +2367,14 @@
    "reason": "no harness dependency found"
   },
   "system/scripts/test_draft_pr_check.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_dropbox_hardlink_guard.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_emit_workspace_update_close.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },
@@ -2334,11 +2418,19 @@
    "class": "portable",
    "reason": "no harness dependency found"
   },
+  "system/scripts/test_lazy_mcp.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/test_lint_workstream_metadata.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },
   "system/scripts/test_local_backup.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_lock_helper_no_root.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },
@@ -2358,11 +2450,19 @@
    "class": "portable",
    "reason": "no harness dependency found"
   },
+  "system/scripts/test_no_loopback_links.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/test_no_window.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },
   "system/scripts/test_note_links.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_obsidian_compare_notes.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },
@@ -2402,6 +2502,10 @@
    "class": "portable",
    "reason": "no harness dependency found"
   },
+  "system/scripts/test_process_starts.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/test_queue_real_next_step.py": {
    "class": "portable",
    "reason": "no harness dependency found"
@@ -2414,8 +2518,16 @@
    "class": "portable",
    "reason": "no harness dependency found"
   },
+  "system/scripts/test_render_workstreams_readme.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/test_report_delivery.py": {
    "class": "adapter",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_report_dry_run.py": {
+   "class": "portable",
    "reason": "no harness dependency found"
   },
   "system/scripts/test_report_queue.py": {
@@ -2423,6 +2535,10 @@
    "reason": "no harness dependency found"
   },
   "system/scripts/test_report_settlement.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_restart_cos.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },
@@ -2558,6 +2674,10 @@
    "class": "portable",
    "reason": "no harness dependency found"
   },
+  "system/scripts/test_workstream_archive.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/turn_wait.py": {
    "class": "adapter",
    "reason": "no harness dependency found"
@@ -2601,6 +2721,10 @@
   "system/scripts/workspace-session-state.py": {
    "class": "cmux-only",
    "reason": "drives cmux or wmux workspaces"
+  },
+  "system/scripts/workstream_archive.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
   },
   "system/scripts/workstream_metadata.py": {
    "class": "portable",

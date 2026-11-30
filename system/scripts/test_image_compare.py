@@ -9,9 +9,10 @@ worktree path as the link (gone after reap); a description or caption that
 is not escaped or not verbatim; an --image after a --group landing outside
 that group; a page auto-built for one image or when a compare link is already
 there; the compare link sorting after the per-image links; a draft's image
-paths counted as report images; a link to a main path that does not exist yet;
-an opener that runs twice for one page version, or opens a page that is not
-there; a bare `assets/...html` page that draws "⚠️ Image not linked".
+paths counted as report images; a link to a main path that does not exist yet
+(an event page, rt-00000000022c); an opener that runs twice for one page
+version, or opens a page that is not there; a bare `assets/...html` page that
+draws "⚠️ Image not linked" (an event-page done report, rt-00000000022d).
 """
 from __future__ import annotations
 
@@ -409,17 +410,45 @@ class ReviewSurfaceCompare(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(review_surface.missing_image_links(text), [])
 
-    def test_real_poster_and_image_mentions_stay_flagged(self):
-        for text, found in (("The poster shows the launch date.", ["poster"]),
-                            ("Two posters are attached below.", ["posters"]),
-                            ("The new poster uses the brand palette.", ["poster"]),
-                            ("The poster and the flyer are ready.", ["poster"]),
-                            ("The screenshots of the job page are ready.", ["screenshots"]),
-                            # Picture verbs, modifiers, and labels.
-                            ("The final poster now reads Grand opening on Nov 20.", ["poster"]),
-                            ("The poster calls out the launch date in red.", ["poster"]),
-                            ("The new poster holds the brand palette and logo.", ["poster"]),
-                            ("Two posters ran in the newsletter.", ["posters"]),
+    def test_poster_without_an_image_file_is_not_an_image(self):
+        # two done reports drew "Image not linked ("poster")".
+        # The Reddit poster and the live digest poster.
+        reddit = ("Forum method: the poster didn't reinstall anything. They changed the app's "
+                  "privacy settings and loaded a small web app in developer mode, watching the screen through a "
+                  "phone camera. Ranked options are in the review note "
+                  "2000-01-01-forum-method-and-ranked-options.md, which the skeptic reviewer checked.")
+        digest = ("The seen check now finds a > box and needs its closing rule. **Dry run.** The live poster "
+                  "for Mon 10:00 AM PT, with the send stubbed, posted to workspace:358 by agent message. "
+                  "Nothing went out on Saturday. Review: 2026-11-12-windows-cos-issues.md, issue 44.")
+        for report in (reddit, digest):
+            with self.subTest(report=report[:40]):
+                self.assertEqual(review_surface.missing_image_links(report), [])
+                self.assertEqual(review_surface.evaluate([report], status="done").image_unlinked, [])
+        # With no image file beside it, "poster" is never guessed to be a picture.
+        for text in ("The poster shows the launch date.",
+                     "Two posters are attached below.",
+                     "The final poster now reads Grand opening on Nov 20.",
+                     "The Reddit poster asked again in the thread.",
+                     "The PNG export is done.\nThe poster ticks every 30 minutes."):
+            with self.subTest(text=text):
+                self.assertEqual(review_surface.missing_image_links(text), [])
+
+    def test_poster_with_an_image_file_beside_it_stays_flagged(self):
+        for text, found in (("The poster is saved as poster-v2.png in the event folder.", ["poster"]),
+                            ("Two posters (launch-a.jpg, launch-b.jpg) are ready.", ["posters"]),
+                            ("The PNG poster uses the brand palette.", ["poster"])):
+            with self.subTest(text=text):
+                self.assertEqual(review_surface.missing_image_links(text), found)
+        # A real missing-image report still gets the warning end to end.
+        report = "The launch poster is done as poster-final.png, and two screenshots show the event page."
+        verdict = review_surface.evaluate([report], status="done")
+        self.assertEqual(verdict.image_unlinked, ["poster", "screenshots"])
+        # The same report with a clickable link is clean.
+        linked = report + " [poster-final.png](file:///C:/x/workstreams/events/assets/poster-final.png)"
+        self.assertEqual(review_surface.missing_image_links(linked), [])
+
+    def test_real_image_mentions_stay_flagged(self):
+        for text, found in (("The screenshots of the job page are ready.", ["screenshots"]),
                             ("The screenshot step 3 shows the error.", ["screenshot"]),
                             ("The headshot and config.json are updated.", ["headshot"]),
                             ("Here are the three screenshots.", ["screenshots"])):
@@ -666,7 +695,7 @@ class DefaultOpener(unittest.TestCase):
                 self.assertIsNone(image_compare._browser_cold(root / "image.png"))
 
     def test_focus_guard_hands_focus_back(self) -> None:
-        """Chrome raises itself after `open -g`: the
+        """Chrome raised itself after `open -g` (a 2026-11-03 steer): the
         guard re-activates the app the owner was in, and leaves a deliberate switch."""
         from unittest import mock
         ran: list[list[str]] = []

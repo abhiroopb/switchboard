@@ -7,11 +7,17 @@
 #
 # Usage: archive-workstream.sh <slug>
 #
-# Idempotent: if the slug is already archived or doesn't exist, exits 0.
+# Also run by command-center-action.sh archive. Idempotent: an archived slug
+# gets its status and any uncommitted move fixed; a missing slug exits 0.
 
 set -euo pipefail
 
-SWITCHBOARD_DIR="${SWITCHBOARD_DIR:-${SWITCHBOARD_ROOT:-$HOME/Development/switchboard}}"
+SWITCHBOARD_DIR="${SWITCHBOARD_DIR:-${SWITCHBOARD_ROOT:-$(git rev-parse --show-toplevel 2>/dev/null || printf '%s' "$HOME/Development/switchboard")}}"
+# On Windows the lock blocks below import flock_compat from this script's folder.
+# Without it the fallback was $SWITCHBOARD_ROOT or ~/Development/switchboard, so an install
+# elsewhere with no root set (a fresh kit install) failed the import. pwd -W gives
+# the C:/ form native Python can open.
+LOCK_SCRIPTS_DIR="${SWITCHBOARD_SCRIPTS_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && { pwd -W 2>/dev/null || pwd; })}"
 LOG_FILE="$SWITCHBOARD_DIR/.state/archive-workstream.log"
 mkdir -p "$(dirname "$LOG_FILE")"
 
@@ -28,22 +34,32 @@ fi
 src="$SWITCHBOARD_DIR/workstreams/$slug"
 dst_root="$SWITCHBOARD_DIR/workstreams/_archive"
 
-if [ ! -d "$src" ]; then
-  log "skip: $slug not found at $src"
+if [ ! -d "$src" ] && [ ! -f "$dst_root/$slug/CONTEXT.md" ]; then
+  log "skip: $slug not found at $src or in _archive"
   exit 0
 fi
 
-if [ -d "$dst_root/$slug" ]; then
-  log "skip: $slug already in _archive"
-  exit 0
+# Status done (config.yaml and the CONTEXT status line), the move, the README
+# re-render, and on the main checkout one commit of exactly those paths
+# (workstream_archive.py). An archived slug whose move was left uncommitted is
+# repaired here (example-list 2026-11-28, example-scans 2026-11-15). A name
+# conflict refuses with nothing moved.
+if ! archive_out="$(python3 "$LOCK_SCRIPTS_DIR/workstream_archive.py" archive "$slug" --root "$SWITCHBOARD_DIR" --json)"; then
+  log "refused: $slug: $archive_out"
+  echo "archive-workstream: $slug not archived: $archive_out" >&2
+  exit 1
 fi
+log "archived: $slug → _archive/ ($archive_out)"
 
-mkdir -p "$dst_root"
-mv "$src" "$dst_root/$slug"
-log "archived: $slug → _archive/"
+# Shared state lives on the main checkout. Run from a task worktree (the owner's
+# done emit inside a worker), its own system/state copy never lands.
+MAIN_DIR="$SWITCHBOARD_DIR"
+if common="$(git -C "$SWITCHBOARD_DIR" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" && [ -n "$common" ]; then
+  [ -d "$(dirname "$common")/system/state" ] && MAIN_DIR="$(dirname "$common")"
+fi
 
 # Keep open todos visible after their owning workstream leaves the active tree.
-TODO_FILE="${TODO_FILE:-${SWITCHBOARD_ROOT:-$HOME/Development/switchboard}/system/state/todo.json}"
+TODO_FILE="${TODO_FILE:-$MAIN_DIR/system/state/todo.json}"
 if [ -f "$TODO_FILE" ]; then
   python3 - "$TODO_FILE" "$slug" <<'PY' >> "$LOG_FILE" 2>&1
 import json
@@ -76,10 +92,10 @@ fi
 # Drop the workstream's entries from sidebar-publisher state so
 # publish-workspace-status.sh stops retrying a closed workspace forever.
 for STATE_FILE in \
-  "$SWITCHBOARD_DIR/system/state/sources/workspace-updates.json" \
-  "$SWITCHBOARD_DIR/system/state/sources/workspace-status-published.json"; do
+  "$MAIN_DIR/system/state/sources/workspace-updates.json" \
+  "$MAIN_DIR/system/state/sources/workspace-status-published.json"; do
   if [ -f "$STATE_FILE" ]; then
-    python3 - "$STATE_FILE" "$slug" <<'PY' >> "$LOG_FILE" 2>&1
+    SWITCHBOARD_SCRIPTS_DIR="$LOCK_SCRIPTS_DIR" python3 - "$STATE_FILE" "$slug" <<'PY' >> "$LOG_FILE" 2>&1
 try:
     import fcntl
 except ImportError:  # Windows: flock() over msvcrt, system/scripts/flock_compat.py
@@ -128,13 +144,6 @@ PY
   fi
 done
 
-# Refresh the workstreams README table
-if [ -x "$SWITCHBOARD_DIR/system/scripts/render-workstreams-readme.py" ] || \
-   [ -f "$SWITCHBOARD_DIR/system/scripts/render-workstreams-readme.py" ]; then
-  python3 "$SWITCHBOARD_DIR/system/scripts/render-workstreams-readme.py" --root "$SWITCHBOARD_DIR" --write >> "$LOG_FILE" 2>&1 || \
-    log "warn: render-workstreams-readme.py failed (non-fatal)"
-fi
-
 # Drop a one-line note in today's daily log if the directory exists
 TODAY="$(date +%Y-%m-%d)"
 DAILY="$SWITCHBOARD_DIR/notes/daily/$TODAY.md"
@@ -142,4 +151,4 @@ if [ -d "$SWITCHBOARD_DIR/notes/daily" ] && [ -f "$DAILY" ]; then
   printf '\n- Archived workstream: %s (auto, via switchboard-guardrails plugin)\n' "$slug" >> "$DAILY"
 fi
 
-echo "Archived $slug"
+echo "Archived $slug: $archive_out"

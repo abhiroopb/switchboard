@@ -89,9 +89,9 @@ test('steer: quoted prose arguments that quote a delete command are data', () =>
   const prose = "the owner just hit a confirm prompt from your own smoke test: 'Allow destructive delete of /outside/example'. " +
     'Your Bash heredoc wrote test strings containing rm -rf, and the live guardrail is still the old one.'
   for (const cmd of [
-    `bash system/scripts/router-dispatch.sh --origin cos --steer rt-00000000000d "${prose}"`,
-    `bash C:/Users/tester/Development/switchboard/system/scripts/router-dispatch.sh --origin cos --steer rt-00000000000d -c "rm -rf ~/x and the live guardrail"`,
-    `cmux agent message --reply-to da5a0b9a "${prose}"`,
+    `bash system/scripts/router-dispatch.sh --origin cos --steer rt-000000000204 "${prose}"`,
+    `bash C:/Users/tester/Development/switchboard/system/scripts/router-dispatch.sh --origin cos --steer rt-000000000204 -c "rm -rf ~/x and the live guardrail"`,
+    `cmux agent message --reply-to 4cd19c9a "${prose}"`,
     `git commit -m "Trash outside targets instead of rm -rf ~/scratch"`,
     `gh pr comment 12 --body "Run rm -rf node_modules; then rm -rf ~/cache to reset"`,
     `printf '%s\\n' "rm -rf /outside/example and; the live guardrail"`,

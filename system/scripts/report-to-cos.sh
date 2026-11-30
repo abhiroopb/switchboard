@@ -6,6 +6,9 @@
 #       [--status done|blocked|failed|cancelled|deferred|active|routing]
 #       [--delivery auto|direct|digest] [--urgent] [--needs-ruling]
 #       [--evidence URL]... [--handles rt-...]... [--create-if-missing] '<one-line summary>'
+#   report-to-cos.sh ... --dry-run '<summary>'   (also --probe): check the call and print what
+#       would be sent, then exit 0 with nothing written, landed, or delivered. The flag may
+#       sit before or after the summary. Any other option after the summary is refused.
 #
 # --handles rt-...: an earlier task row whose Needs-you ask this done report
 # settles (the owner ruled in chat); its CoS Review rows move to Past as handled.
@@ -80,7 +83,7 @@ fi
 ORIGINAL_ARGS=("$@")   # a deferred terminal report is replayed verbatim by its waiter
 
 TASK_ID="" ATTEMPT_ID="" ORIGIN="" WORKSTREAM="" THREAD_ID="" WORKSPACE_REF="" STATUS="done" DELIVERY="auto"
-URGENT="false" NEEDS_RULING="false" CREATE_IF_MISSING="false" REPORT_KIND=""
+URGENT="false" NEEDS_RULING="false" CREATE_IF_MISSING="false" REPORT_KIND="" DRY_RUN="false"
 EVIDENCE=()
 HANDLES=()   # --handles rt-...: earlier task rows whose Needs-you ask this report settles (the owner ruled)
 while (( $# )); do
@@ -101,11 +104,30 @@ while (( $# )); do
         --report-kind) REPORT_KIND="$2"; shift 2 ;;   # "workspace": an owner-tab turn mirror (digest by default)
         --source-workspace|--wait-seconds|--expected-report-revision) shift 2 ;;  # legacy, ignored
         --replace-report) shift ;;  # legacy, ignored
+        --dry-run|--probe) DRY_RUN="true"; shift ;;   # check only: nothing written, landed, or delivered
         -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
         --*) echo "error: unknown option: $1" >&2; exit 2 ;;
         *) break ;;
     esac
 done
+# Words after the summary: a --dry-run or --probe there still means a dry run, and
+# any other option there is refused, never read as part of the summary. rt-00000000021d
+# ran `... --status done "probe" --dry-run`; the loop above stopped at
+# "probe", "--dry-run" joined the summary, and "probe --dry-run" went out as its real
+# done report: the branch landed, the ledger and CONTEXT card kept it, CoS got it.
+POSITIONAL=()
+for arg in "$@"; do
+    case "$arg" in
+        --dry-run|--probe) DRY_RUN="true" ;;
+        --task-id|--handles|--attempt-id|--origin|--workstream|--thread-id|--workspace-ref|--status|--delivery        |--urgent|--needs-ruling|--evidence|--create-if-missing|--report-kind|--replace-report|--source-workspace        |--wait-seconds|--expected-report-revision)
+            echo "error: option $arg comes after the summary; put every option before the quoted summary" >&2
+            printf '{"task_id": "%s", "status": "rejected", "delivered": false, "duplicate": false, "reason": "option_after_summary"}
+' "$TASK_ID"
+            exit 2 ;;
+        *) POSITIONAL+=("$arg") ;;
+    esac
+done
+set -- "${POSITIONAL[@]}"
 # Real newlines become " ⏎ " (not spaces) so a fenced draft block keeps its
 # line breaks through the one-line transport; ⏎ is not whitespace, so the
 # collapse below leaves it alone and report_text re-expands it.
@@ -130,12 +152,36 @@ for w in json.load(sys.stdin).get("workspaces", []):
     fi
 fi
 [[ -n "$SUMMARY" ]] || { echo "error: a one-line summary is required" >&2; exit 2; }
+CALLER_SUMMARY="$SUMMARY"
 case "$STATUS" in done|blocked|failed|cancelled|deferred|active|routing) ;; *) echo "error: bad --status $STATUS" >&2; exit 2 ;; esac
 case "$DELIVERY" in auto|direct|digest) ;; *) echo "error: --delivery must be auto, direct, or digest" >&2; exit 2 ;; esac
 terminal="false"
 case "$STATUS" in done|blocked|failed|cancelled|deferred) terminal="true" ;; esac
 
 json_field() { python3 -c 'import json,sys; v=json.load(sys.stdin).get(sys.argv[1]); print("" if v is None else (str(v).lower() if isinstance(v,bool) else v))' "$1"; }
+
+# Dry run: show what the call would do, then stop before any ledger write, landing,
+# card, or delivery. The gate and the placeholder check run read-only so a worker can
+# see a rejection without sending anything.
+if [[ "$DRY_RUN" == "true" ]]; then
+    dry_gate=(check --status "$STATUS" --text "$SUMMARY")
+    [[ "$NEEDS_RULING" == "true" ]] && dry_gate+=(--needs-ruling)
+    [[ -n "$TASK_ID" ]] && dry_gate+=(--task-id "$TASK_ID")
+    dry_json="$(python3 "$SCRIPTS/review_surface.py" "${dry_gate[@]}" 2>/dev/null)" || true
+    DRY_GATE="$dry_json" DRY_SUMMARY="$SUMMARY" DRY_TASK="$TASK_ID" DRY_STATUS="$STATUS" DRY_TERMINAL="$terminal"     PYTHONPATH="$SCRIPTS${PYTHONPATH:+:$PYTHONPATH}" python3 -c '
+import json, os
+import review_surface as rs
+try:
+    gate = json.loads(os.environ.get("DRY_GATE") or "{}")
+except ValueError:
+    gate = {}
+placeholder = rs.placeholder_report(os.environ["DRY_SUMMARY"]) if os.environ["DRY_TERMINAL"] == "true" else None
+ok = bool(gate.get("ok", True)) and not placeholder
+print(json.dumps({"task_id": os.environ["DRY_TASK"] or None, "status": os.environ["DRY_STATUS"], "dry_run": True,
+                  "would_send": ok, "delivered": False, "duplicate": False, "summary": os.environ["DRY_SUMMARY"],
+                  "placeholder": placeholder, "review_gate": gate}))'
+    exit 0
+fi
 
 # A replay: the row is already terminal, so the ledger keeps its report unchanged and the send
 # below uses that text. A loop pass or waiter replaying it must not run the checks again, because
@@ -157,6 +203,22 @@ print(json.dumps({"task_id": t.get("id"), "status": t.get("status"), "origin": t
                   "duplicate": True, "batched": False, "ignored": True, "reason": os.environ["MOOT_NOTE"]}))'
         exit 0
     fi
+fi
+
+# A terminal report that is only a probe word, a placeholder, or a flag is refused
+# before anything is written (rt-00000000021d: "probe --dry-run" became a done report).
+# A replay keeps the row's stored text, so it skips this.
+if [[ "$terminal" == "true" && "$replay" != "true" ]]     && placeholder_reason="$(PYTHONPATH="$SCRIPTS${PYTHONPATH:+:$PYTHONPATH}" python3 -c '
+import sys, review_surface as rs
+r = rs.placeholder_report(sys.argv[1])
+print(r or "")
+raise SystemExit(0 if r else 1)' "$SUMMARY")"; then
+    echo "error: refused: the summary is $placeholder_reason. Send the real one-line report; use --dry-run to test the call." >&2
+    PLACEHOLDER="$placeholder_reason" python3 -c '
+import json, os, sys
+print(json.dumps({"task_id": sys.argv[1] or None, "status": "rejected", "delivered": False, "duplicate": False,
+                  "reason": "placeholder_report", "detail": os.environ["PLACEHOLDER"]}))' "$TASK_ID"
+    exit 2
 fi
 
 # Review-surface gate: a deliverable the owner must review has to be a note inside the
@@ -473,6 +535,11 @@ if [[ "$duplicate" == "true" ]]; then
     # stale caller still says blocked) and carries the row's summary.
     STATUS="$(printf '%s' "$task_json" | json_field status)"
     row_summary="$(printf '%s' "$task_json" | json_field summary)"; [[ -n "$row_summary" ]] && SUMMARY="$row_summary"
+    if [[ -n "$row_summary" && "$row_summary" != "$CALLER_SUMMARY" ]]; then
+        # rt-00000000021d retried with --replace-report and its real text, and saw "delivered"
+        # while CoS got the stored stray line again. Say so plainly.
+        echo "warning: $TASK_ID is already settled; its stored report was resent and your new text was not. To correct the stored report: python3 system/scripts/running-task-state.py update --task-id $TASK_ID --status $STATUS --summary '<text>' --replace-report" >&2
+    fi
 fi
 
 # The one line the origin sees. Its lead names the workstream (named_refs.py
@@ -701,11 +768,60 @@ subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log, close_fd
 PY
 }
 
+# CoS outbox for terminal reports. Reap closes a worker tab
+# only once its report is delivered, so while CoS refused every typed line three
+# maintenance tabs stayed open until CoS marked them delivered by hand. A CoS report that
+# is refused, deferred, or has no CoS tab is parked in the outbox (cos_outbox.py): the CoS
+# prompt hook shows it on the next CoS prompt and marks the row delivered, so reap
+# proceeds. A pass that finds it parked claims it before typing, so CoS never gets both.
+outbox_key="report-$TASK_ID"; outbox_claimed="false"
+outbox_ok() {
+    # A test run (SWITCHBOARD_TEST_SANDBOX=1) parks only into its own SWITCHBOARD_COS_OUTBOX_DIR, never the live one.
+    [[ "$terminal" == "true" && "$source_key" == "switchboard" && -n "$TASK_ID" && "$quiet" != "true" \
+        && "${REPORT_TO_COS_NO_OUTBOX:-0}" != "1" \
+        && ( "${SWITCHBOARD_TEST_SANDBOX:-0}" != "1" || -n "${SWITCHBOARD_COS_OUTBOX_DIR:-}" ) ]]
+}
+outbox_parked() {
+    local dir="${SWITCHBOARD_COS_OUTBOX_DIR:-$REPO_ROOT/.state/cos-outbox}"
+    [[ -e "$dir/$outbox_key.json" || -e "$dir/$outbox_key.sending" ]]
+}
+outbox_park() {
+    outbox_ok || return 0
+    if [[ "$outbox_claimed" == "true" ]]; then
+        python3 "$SCRIPTS/cos_outbox.py" release --key "$outbox_key" --reason "$1" >/dev/null 2>&1 || true
+        outbox_claimed="false"
+        return 0
+    fi
+    printf '%s' "$report_line" | python3 "$SCRIPTS/cos_outbox.py" park --key "$outbox_key" --kind report \
+        --sender "switchboard report" --task-id "$TASK_ID" --reason "$1" --decode-marks >/dev/null 2>&1 \
+        || echo "warning: could not park the report in the CoS outbox" >&2
+}
+outbox_settle_sent() {
+    [[ "$outbox_claimed" == "true" ]] || return 0
+    python3 "$SCRIPTS/cos_outbox.py" drop --key "$outbox_key" >/dev/null 2>&1 || true
+    outbox_claimed="false"
+}
+
 delivered="false"; outcome="not-attempted"
 [[ "$(printf '%s' "$task_json" | json_field report_delivery_unknown)" == "true" ]] && outcome="unknown"
 if [[ "$terminal" == "true" && "$direct" == "true" && "$quiet" != "true" && -z "$destination_ref" && -n "$TASK_ID" \
       && "$already_delivered" != "true" && "$outcome" != "unknown" ]]; then
     python3 "$LEDGER" report-not-attempted --task-id "$TASK_ID" --no-destination >/dev/null 2>&1 || true
+    outbox_park "no CoS tab open"
+fi
+# Parked by an earlier pass: claim it before typing. Another sender holding it means skip
+# this pass; nothing parked any more means the CoS hook took it and settled the row.
+outbox_skip=""
+if outbox_ok && [[ "$already_delivered" != "true" && -n "$destination_ref" ]] && outbox_parked; then
+    claim_rc=0
+    python3 "$SCRIPTS/cos_outbox.py" claim --key "$outbox_key" >/dev/null 2>&1 || claim_rc=$?
+    case "$claim_rc" in
+        0) outbox_claimed="true" ;;
+        2) outbox_skip="busy" ;;
+        *) if [[ "$(python3 "$LEDGER" show --task-id "$TASK_ID" 2>/dev/null | json_field report_delivered)" == "true" ]]; then
+               already_delivered="true"
+           fi ;;
+    esac
 fi
 
 # Claude destination: proven delivery. On wmux the shim types the line, so
@@ -717,7 +833,7 @@ fi
 # would type the full text and truncate it again; the waiter retries instead.
 claude_result=""; claude_note=""; report_marker="$lead $STATUS:"
 if [[ "$quiet" != "true" && "$already_delivered" != "true" && "$direct" == "true" && "$outcome" != "unknown" \
-      && -n "$destination_ref" && "$destination_agent" == "claude" ]]; then
+      && -n "$destination_ref" && "$destination_agent" == "claude" && -z "$outbox_skip" ]]; then
     if [[ "$terminal" == "true" ]] \
         && seen_json="$(python3 "$SCRIPTS/owner_tabs.py" seen --ref "$destination_ref" --marker "$report_marker" 2>/dev/null)"; then
         claude_result="seen"
@@ -771,8 +887,15 @@ elif [[ "$claude_result" == "seen" || "$claude_result" == "delivered" ]]; then
     # shim proves it on the prompt log. A cmux refusal (no agent, unreachable)
     # falls through to the guarded idle-only paste below.
     delivered="true"; outcome="delivered"
+    outbox_settle_sent
     [[ "$terminal" == "true" ]] && python3 "$LEDGER" report-delivered --task-id "$TASK_ID" --note "$claude_note" >/dev/null
+elif [[ "$outbox_skip" == "busy" ]]; then
+    # The outbox flush (or another pass) is typing this report right now: it settles it.
+    outcome="deferred"
+    [[ "$terminal" == "true" ]] && spawn_waiter
 elif [[ "$claude_result" == "unproven" ]]; then
+    # Typed: the parked copy goes, or the hook would show CoS the same report a second time.
+    outbox_settle_sent
     # Typed and accepted (a busy Claude queues it) but not proven yet: not
     # delivered, so reap keeps the worker tab; the waiter's next pass finds it on
     # the prompt log (seen) or sends it again.
@@ -786,6 +909,7 @@ elif [[ "$claude_result" == "refused" ]]; then
     echo "warning: report to $destination_ref deferred: $claude_note" >&2
     if [[ "$terminal" == "true" ]]; then
         python3 "$LEDGER" report-not-attempted --task-id "$TASK_ID" >/dev/null
+        outbox_park "$claude_note"
         spawn_waiter
     fi
 elif [[ "$direct" == "true" && "$outcome" != "unknown" && -n "$destination_ref" ]]; then
@@ -797,6 +921,7 @@ elif [[ "$direct" == "true" && "$outcome" != "unknown" && -n "$destination_ref" 
     cig_safe_send "$destination_ref" "$report_line" "$WAIT_SECONDS" 1 || rc=$?
     case "$rc" in
         0) delivered="true"; outcome="delivered"
+           outbox_settle_sent
            [[ "$terminal" == "true" ]] && python3 "$LEDGER" report-delivered --task-id "$TASK_ID" >/dev/null ;;
         3) # cmux returned nonzero. Its exit status is not the outcome: the screen is.
            # Seen on the screen -> delivered. Idle, empty box, line absent -> nothing
@@ -807,6 +932,7 @@ elif [[ "$direct" == "true" && "$outcome" != "unknown" && -n "$destination_ref" 
            transport_errors="$(printf '%s' "$task_json" | json_field report_transport_errors)"
            if [[ "$verify_rc" == 0 ]]; then
                delivered="true"; outcome="delivered"
+               outbox_settle_sent
                [[ "$terminal" == "true" ]] && python3 "$LEDGER" report-delivered --task-id "$TASK_ID" \
                    --note "cmux send returned an error; the line was verified on $destination_ref" >/dev/null
            elif [[ "$verify_rc" == 2 && "${transport_errors:-0}" -lt 1 ]]; then
@@ -814,16 +940,19 @@ elif [[ "$direct" == "true" && "$outcome" != "unknown" && -n "$destination_ref" 
                echo "warning: send to $destination_ref returned an error; screen shows nothing pasted, one retry allowed" >&2
                if [[ "$terminal" == "true" ]]; then
                    python3 "$LEDGER" report-not-attempted --task-id "$TASK_ID" --transport-error >/dev/null
+                   outbox_park "send to CoS returned an error; nothing pasted"
                    spawn_waiter
                fi
            else
                outcome="unknown"
+               outbox_settle_sent   # it may be on the CoS screen: never shown twice
                [[ "$terminal" == "true" ]] && python3 "$LEDGER" report-unknown --task-id "$TASK_ID" >/dev/null
                echo "warning: send to $destination_ref returned an error; delivery outcome unknown" >&2
            fi ;;
         *) outcome="deferred"   # nothing was pasted: the waiter (and the next loop pass) try again
            if [[ "$terminal" == "true" ]]; then
                python3 "$LEDGER" report-not-attempted --task-id "$TASK_ID" >/dev/null
+               outbox_park "CoS busy or not idle"
                spawn_waiter
            fi ;;
     esac

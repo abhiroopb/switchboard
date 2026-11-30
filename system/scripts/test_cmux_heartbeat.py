@@ -11,13 +11,16 @@ a heartbeat on every tool call (doubles the cmux feed), a throttle that is not
 cleared on Stop (a Stop-hook continuation would wait out the throttle with ⚡
 off), a heartbeat for AskUserQuestion or ExitPlanMode (a second feed card),
 sending outside cmux, a hook that writes stdout or exits non-zero, a retry loop
-with no time bound, and hooks.json not registering the hook for every tool.
+with no time bound, and hooks.json not running the bridge on the events the heartbeat needs (it is no longer its own hook,
+rt-000000000202).
 """
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -211,23 +214,70 @@ class CmuxHeartbeatTests(unittest.TestCase):
         self.run_hook("pre-tool-use")
         self.assertEqual(self.calls(), [])
 
-    def test_hooks_json_registers_every_tool_and_turn_edges(self) -> None:
+    def test_hooks_json_runs_the_heartbeat_through_the_bridge(self) -> None:
+        # rt-000000000202: the heartbeat is no longer its own hook (four program starts per tool
+        # call on Windows); the bridge runs it, so the bridge must cover the events it needs.
         hooks = json.loads(HOOKS_JSON.read_text())["hooks"]
-
-        def entries(event: str) -> list[dict]:
-            return [m for m in hooks[event] if any("cmux-heartbeat.py" in h["command"] for h in m["hooks"])]
-
-        pre = entries("PreToolUse")
-        self.assertEqual(len(pre), 1)
-        self.assertIn(pre[0].get("matcher", ""), ("", "*"), "the heartbeat must run for every tool")
-        self.assertTrue(any("pre-tool-use" in h["command"] for h in pre[0]["hooks"]))
-        self.assertEqual(len(entries("Stop")), 1)
-        self.assertEqual(len(entries("UserPromptSubmit")), 1)
-        for event in ("PreToolUse", "Stop", "UserPromptSubmit"):
-            for m in entries(event):
+        for event, groups in hooks.items():
+            for m in groups:
                 for h in m["hooks"]:
-                    if "cmux-heartbeat.py" in h["command"]:
-                        self.assertLessEqual(h.get("timeout", 60), 10)
+                    self.assertNotIn("cmux-heartbeat.py", h["command"], f"{event} still starts the heartbeat itself")
+
+        def bridge(event: str, tool: str | None = None) -> list[dict]:
+            out = []
+            for m in hooks.get(event, []):
+                if tool is not None and not re.fullmatch(m.get("matcher") or ".*", tool):
+                    continue
+                out += [h for h in m["hooks"] if f"amp-bridge.ts\" {BRIDGE_ARG[event]}" in h["command"]]
+            return out
+
+        for event in ("UserPromptSubmit", "Stop"):
+            self.assertEqual(len(bridge(event)), 1, f"{event} must run the bridge, which clears the throttle")
+        # The tools a worker spends its turns in: each one reaches the bridge on one side or the other.
+        for tool in ("Bash", "Edit", "Write", "Read", "Grep", "Glob", "WebFetch", "Agent", "Monitor", "TaskOutput", "mcp__x__y"):
+            self.assertTrue(bridge("PreToolUse", tool) or bridge("PostToolUse", tool), tool)
+        # The bridge waits up to 4.5 s for a due heartbeat: its hook timeouts must leave room.
+        for event in ("PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop"):
+            for h in bridge(event):
+                self.assertGreaterEqual(h.get("timeout", 60), 10)
+
+    def test_no_cmux_cli_backs_off(self) -> None:
+        # The bridge's gate reads the fail stamp; without it the script would start on every tool call.
+        if "CMUX_SURFACE_ID" not in self.env:
+            self.skipTest("cmux pane case")
+        self.env.pop("CMUX_CLAUDE_HOOK_CMUX_BIN")
+        self.env["PATH"] = str(self.tmp / "empty")
+        result = subprocess.run([sys.executable, str(HOOK), "pre-tool-use"], text=True, capture_output=True,
+                                input=json.dumps({"session_id": SESSION, "tool_name": "Bash"}), env=self.env,
+                                timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.tmp / "stamps" / f"{SESSION}.fail").exists())
+
+    def test_switchboard_shim_runs_without_its_launcher(self) -> None:
+        spec = importlib.util.spec_from_file_location("cmux_heartbeat", HOOK)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cmd = REPO / "system" / "windows" / "cmux.CMD"
+        bash = REPO / "system" / "scripts" / "mux" / "cmux"
+        shim = REPO / "system" / "scripts" / "mux" / "cmux-shim.py"
+        self.assertEqual(mod.cli_argv(str(cmd)), [sys.executable, str(shim)])
+        self.assertEqual(mod.cli_argv(str(bash)), [sys.executable, str(shim)])
+        self.assertEqual(mod.cli_argv("/Applications/cmux.app/Contents/Resources/bin/cmux"),
+                         ["/Applications/cmux.app/Contents/Resources/bin/cmux"])
+        self.assertEqual(mod.cli_argv(str(self.fake)), [str(self.fake)])
+        old = os.environ.get("SWITCHBOARD_RUNTIME")
+        os.environ["SWITCHBOARD_RUNTIME"] = "wsl"
+        try:
+            self.assertEqual(mod.cli_argv(str(cmd)), [str(cmd)])
+        finally:
+            if old is None:
+                os.environ.pop("SWITCHBOARD_RUNTIME")
+            else:
+                os.environ["SWITCHBOARD_RUNTIME"] = old
+
+
+BRIDGE_ARG = {"PreToolUse": "pre-tool-use", "PostToolUse": "post-tool-use",
+              "UserPromptSubmit": "user-prompt-submit", "Stop": "stop"}
 
 
 class WmuxHeartbeatTests(CmuxHeartbeatTests):

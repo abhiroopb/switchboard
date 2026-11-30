@@ -1,0 +1,7 @@
+# Words no workstream name may hold, one per line, matched as a whole word of the slug,
+# case-insensitive; "#" starts a comment. Read by system/scripts/new-workstream.py
+# (blocked_words). An explicit name (a "Workstream:" line or --name) that holds one is
+# refused with the word named; a name derived from free text drops the word.
+# This file ships with the kit, so keep it generic. Words specific to one owner, such as
+# an employer's names, go in the gitignored local/workstream-blocked-words.txt, which is
+# read too.
