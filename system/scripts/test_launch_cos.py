@@ -63,6 +63,7 @@ READY = "❯ \n  ⏵⏵ bypass permissions on (shift+tab to cycle)"
 def helper(expr: str, **env: str) -> str:
     """Run `expr` in a bash that sourced cmux-helpers.sh; returns stdout."""
     base = {k: v for k, v in os.environ.items() if not k.startswith(("SWITCHBOARD_COS", "SWITCHBOARD_PHONE", "CMUX", "WMUX"))}
+    base.update({"COS_REMOTE_CONTROL_DEFAULT": "on", "COS_PHONE_PUSH_DEFAULT": "on"})   # a shared copy ships them off
     base.update({"SWITCHBOARD_TEST_SANDBOX": "1", "SWITCHBOARD_AGENT": "claude", "REPO_ROOT": str(ROOT).replace("\\", "/"),
                  "SWITCHBOARD_LOCAL_DIR": env.pop("SWITCHBOARD_LOCAL_DIR", str(ROOT / "no-such-local")), "SWITCHBOARD_MACHINE": "TESTBOX"})
     base.update(env)
@@ -170,6 +171,7 @@ class Launcher(unittest.TestCase):
 
     def run_launch(self, *args: str, **extra: str) -> subprocess.CompletedProcess:
         env = {k: v for k, v in os.environ.items() if not k.startswith(("SWITCHBOARD_COS", "CMUX", "WMUX", "CLAUDE_"))}
+        env.update({"COS_REMOTE_CONTROL_DEFAULT": "on", "COS_PHONE_PUSH_DEFAULT": "on"})   # a shared copy ships them off
         env.update({"SWITCHBOARD_TEST_SANDBOX": "1", "SWITCHBOARD_AGENT": "claude", "CMUX_BIN": str(self.stub).replace("\\", "/"),
                     "STUB_STATE": str(self.state), "STUB_LOG": str(self.log), "COS_SURFACE_FILE": str(self.registration),
                     "CC_CMUX_SESSION_JSON": str(self.tmp / "no-store.json"), "SWITCHBOARD_PYTHON": sys.executable.replace("\\", "/"),

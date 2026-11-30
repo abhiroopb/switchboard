@@ -2023,7 +2023,7 @@ class ReapSettlesCancelledAndUnlandedTests(HermeticRepo):
         self.assertFalse(result["closed"][0]["was_open"])
         self.assertTrue(self._git("branch", "--list", self.branch).strip())
 
-    # rt-000000000209: the failed Galaxy Tab row's continuation landed its work as
+    # rt-000000000209: the failed Example Device row's continuation landed its work as
     # its own commit, so the old branch never "landed" and reap kept the tab, the worktree, and
     # a commit holding a private identifier forever. Wrong impls: keep a superseded branch
     # forever; drop it while the continuation is still running or has not landed; drop
@@ -3473,7 +3473,7 @@ class StuckRouteTests(HermeticRepo):
 
     def test_queued_row_held_by_the_usage_limit_or_by_this_release_pass_is_not_stuck(self) -> None:
         # rt-000000000210 a1: queued 37 min behind capacity, then the usage limit;
-        # a slot freed at 6:13 PM PT while release still held it on the limit, and the stuck
+        # a slot freed while release still held it on the limit, and the stuck
         # rule flagged it. Wrong impl: the stuck rule knows capacity and memory but not the
         # holds release_queued applies first.
         queued = {"id": "rt-q", "status": "queued", "origin": "cos", "workstream": "switchboard-maintenance", "prompt": "later",
@@ -3651,10 +3651,10 @@ class WedgedWorkerTests(HermeticRepo):
 class ClaudeWorkerWedgeTests(HermeticRepo):
     """rt-000000000216: the sweep flagged the Example Notes worker (a Claude
     session in a wmux tab) "wedged: no tool result for 3h, last thread message 2h ago, no cmux
-    stamp". Its turn had ended at 7:08 PM PT, parked on the owner's Allow click; at 8:03 PM PT
+    stamp". Its turn had ended, parked on the owner's Allow click; later
     Claude Code compacted the idle session, writing a summary user record, which the
-    transcript reader took for a turn in flight. On this laptop the heartbeat hook is stripped
-    and wmux keeps no lifecycle stamp, so nothing else spoke. The owner's steer at 10:36 PM PT
+    transcript reader took for a turn in flight. On that machine the heartbeat hook was stripped
+    and wmux keeps no lifecycle stamp, so nothing else spoke. The owner's steer
     woke it, and the label stayed up while it worked, because only a heartbeat lifted it.
     Wrong impls: read a compaction summary as a turn; judge a Claude worker on the heartbeat
     when its transcript, sub-agent files or background-task output move; flag a worker whose
@@ -6456,6 +6456,83 @@ class ConflictGraceTests(HermeticRepo):
         self.assertEqual(dispatch.expire_conflict_windows(dispatch.config()), {"landed": [], "failed": [], "open": []})
         self.assertEqual(len(self.notified), 1)
 
+    def test_a_window_never_lapses_while_the_worker_is_paused_and_restarts_at_the_resume(self) -> None:
+        # A worker that hits the usage limit while resolving its conflict is paused by the
+        # sweep; failing it on the lapsed window is wrong, since it cannot type until the reset.
+        self.finish()
+        self.hold_report()
+        start = datetime.now(timezone.utc)
+        ledger.locked_mutation(lambda p: ledger.find_task(p, "rt-wt").update(
+            usage_limit={"error_at": iso(start), "resets_at": iso(start + timedelta(hours=1)), "capped": False},
+            paused="paused: usage limit, resumes at 5:10 PM PT"))
+        self.clock = start + timedelta(minutes=70)
+        self.assertEqual(dispatch.expire_conflict_windows(dispatch.config()), {"landed": [], "failed": [], "open": ["rt-wt"]})
+        self.assertEqual((self.notified, self.row()["status"]), ([], "active"), "a paused worker is never failed")
+        # handle_limits resumes it in place: the worker gets a fresh window from the resume.
+        resumed_at = start + timedelta(minutes=72)
+
+        def resume(p):
+            row = ledger.find_task(p, "rt-wt")
+            row.pop("usage_limit", None)
+            row.pop("paused", None)
+            row["usage_limit_resumed_at"] = iso(resumed_at)
+        ledger.locked_mutation(resume)
+        self.clock = resumed_at + timedelta(minutes=5)
+        self.assertEqual(dispatch.expire_conflict_windows(dispatch.config())["open"], ["rt-wt"])
+        self.assertEqual(self.notified, [])
+        self.clock = resumed_at + timedelta(seconds=601)
+        self.assertEqual(dispatch.expire_conflict_windows(dispatch.config())["failed"], ["rt-wt"])
+        self.assertEqual([s for _, s, _ in self.notified], ["failed"])
+
+    def test_a_network_stop_holds_the_window_too(self) -> None:
+        self.finish()
+        self.hold_report()
+        start = datetime.now(timezone.utc)
+        ledger.locked_mutation(lambda p: ledger.find_task(p, "rt-wt").update(
+            network_stop={"error_at": iso(start), "text": "ENOTFOUND", "code": "ENOTFOUND"}))
+        self.clock = start + timedelta(minutes=30)
+        self.assertEqual(dispatch.expire_conflict_windows(dispatch.config())["open"], ["rt-wt"])
+        self.assertEqual(self.notified, [])
+
+    def test_a_relaunch_at_the_reset_is_not_failed_before_it_starts(self) -> None:
+        # Its tab was gone at the reset: handle_limits requeues it on its checkout, which drops
+        # usage_limit but keeps landing; the same sweep's release then launches it.
+        self.finish()
+        self.hold_report()
+        start = datetime.now(timezone.utc)
+        ledger.locked_mutation(lambda p: ledger.find_task(p, "rt-wt").update(status="routing"))
+        self.clock = start + timedelta(minutes=70)
+        self.assertEqual(dispatch.expire_conflict_windows(dispatch.config())["open"], ["rt-wt"])
+        self.assertEqual(self.notified, [])
+        started = start + timedelta(minutes=71)
+        ledger.locked_mutation(lambda p: ledger.find_task(p, "rt-wt").update(status="active", started_at=iso(started)))
+        self.clock = started + timedelta(minutes=5)
+        self.assertEqual(dispatch.expire_conflict_windows(dispatch.config())["open"], ["rt-wt"], "a fresh grace from its start")
+        self.clock = started + timedelta(seconds=601)
+        self.assertEqual(dispatch.expire_conflict_windows(dispatch.config())["failed"], ["rt-wt"])
+
+    def test_a_row_capped_on_the_limit_or_with_the_kill_switch_on_lapses_as_usual(self) -> None:
+        self.finish()
+        self.hold_report()
+        start = datetime.now(timezone.utc)
+        ledger.locked_mutation(lambda p: ledger.find_task(p, "rt-wt").update(
+            usage_limit={"error_at": iso(start), "resets_at": iso(start), "capped": True}))
+        self.clock = start + timedelta(seconds=601)
+        self.assertEqual(dispatch.conflict_window_paused(self.row()), "", "a capped row is the owner's")
+        ledger.locked_mutation(lambda p: ledger.find_task(p, "rt-wt")["usage_limit"].update(capped=False))
+        self.assertEqual(dispatch.conflict_window_paused(self.row()), "usage limit")
+        with patch.dict(os.environ, {"SWITCHBOARD_LIMIT_RESUME": "off"}):
+            self.assertEqual(dispatch.conflict_window_paused(self.row()), "", "nothing would ever clear the mark")
+            self.assertEqual(dispatch.expire_conflict_windows(dispatch.config())["failed"], ["rt-wt"])
+
+    def test_a_resume_before_the_window_opened_buys_no_time(self) -> None:
+        early = iso(datetime.now(timezone.utc) - timedelta(hours=1))
+        ledger.locked_mutation(lambda p: ledger.find_task(p, "rt-wt").update(usage_limit_resumed_at=early))
+        self.finish()
+        self.hold_report()
+        self.clock = datetime.now(timezone.utc) + timedelta(seconds=601)
+        self.assertEqual(dispatch.expire_conflict_windows(dispatch.config())["failed"], ["rt-wt"])
+
     def test_reap_leaves_the_tab_open_during_the_window(self) -> None:
         self.finish()
         self.hold_report()
@@ -8332,6 +8409,46 @@ class LimitResumeTests(HermeticRepo):
         self.assertEqual((self.path / "a.md").read_text(), "half-done\n", "the work stays")
         self.assertIn("paused on the Claude usage limit", dispatch.resume_note(row, self.path, self.branch))
 
+    def test_a_pause_cleared_by_hand_is_stamped(self) -> None:
+        # Someone typed into the tab and it answered: the mark clears, and the clear time
+        # restarts a conflict window's grace (conflict_window_until).
+        answer = {"type": "assistant", "timestamp": iso(self.now), "message": {"role": "assistant", "stop_reason": "end_turn",
+                                                                             "content": [{"type": "text", "text": "Done."}]}}
+        self.transcript(self.S1, answer)
+        write_ledger(self.limited_row("rt-wt", self.S1, self.now - timedelta(hours=3), "workspace:40",
+                                      usage_limit={"error_at": iso(self.now), "resets_at": iso(self.now), "capped": True}))
+        self.assertEqual(dispatch.handle_limits(dispatch.DEFAULTS)["cleared"], ["rt-wt"])
+        self.assertNotIn("usage_limit", self.row())
+        self.assertTrue(self.row().get("usage_limit_cleared_at"))
+
+    def test_work_waiting_on_a_near_reset_keeps_the_machine_awake(self) -> None:
+        # With every worker paused on the limit, keep-awake released, the machine slept, and
+        # the reset launched nothing.
+        cfg = dispatch.DEFAULTS
+        queued = {"id": "rt-next", "status": "queued", "origin": "cos", "workstream": "switchboard-maintenance",
+                  "prompt": "next", "agent": "claude", "created_at": iso(self.now), "attempt": 1, "attempt_id": "rt-next.a1.q"}
+        capped = self.limited_row("rt-capped", self.S2, self.now - timedelta(hours=4), "workspace:41",
+                                  usage_limit={"error_at": iso(self.now), "resets_at": iso(self.now), "capped": True})
+        paused = self.limited_row("rt-wt", self.S1, self.now - timedelta(hours=3), "workspace:40",
+                                  usage_limit={"error_at": iso(self.now), "resets_at": iso(self.now), "capped": False})
+        write_ledger(paused, capped, queued)
+        payload = ledger.load_payload()
+        self.assertEqual(dispatch.limit_reset_wake(payload, cfg), [], "no limit, no hold")
+        dispatch.write_usage_limit_stamp({"resets_at": iso(self.now + timedelta(minutes=40))})
+        self.assertEqual(dispatch.limit_reset_wake(payload, cfg),
+                         ["usage-limit-reset:rt-wt", "usage-limit-reset:rt-next"], "a capped row is the owner's")
+        self.assertEqual(dispatch.limit_reset_wake(payload, {**cfg, "keep_awake_limit_window_minutes": 0}), [])
+        dispatch.write_usage_limit_stamp({"resets_at": iso(self.now + timedelta(hours=3))})
+        self.assertEqual(dispatch.limit_reset_wake(payload, cfg), [], "a far reset lets the machine sleep")
+        # Just past the reset: the paused row still waits on its resume; the queued row is free to launch.
+        dispatch.write_usage_limit_stamp({"resets_at": iso(self.now - timedelta(minutes=10))})
+        self.assertEqual(dispatch.limit_reset_wake(payload, cfg), ["usage-limit-reset:rt-wt"])
+        dispatch.write_usage_limit_stamp({"resets_at": iso(self.now - timedelta(minutes=90))})
+        self.assertEqual(dispatch.limit_reset_wake(payload, cfg), [], "bounded after the reset")
+        with patch.dict(os.environ, {"SWITCHBOARD_LIMIT_RESUME": "off"}):
+            dispatch.write_usage_limit_stamp({"resets_at": iso(self.now + timedelta(minutes=40))})
+            self.assertEqual(dispatch.limit_reset_wake(payload, cfg), [])
+
     def test_a_quiet_window_task_resumes_alone_and_others_wait_for_it(self) -> None:
         resets = self.now - timedelta(minutes=5)
         self.transcript(self.S1, self.usage_error(self.now - timedelta(hours=2), resets), folder="C--a")
@@ -8694,6 +8811,7 @@ class NetworkStopTests(HermeticRepo):
         write_ledger(self.stopped_row(network_stop={"error_at": "x", "text": "API Error", "code": "ENOTFOUND"}))
         self.assertEqual(self.run_once()["cleared"], ["rt-wt"])
         self.assertNotIn("network_stop", self.row())
+        self.assertTrue(self.row().get("network_stop_cleared_at"), "a conflict window restarts its grace from here")
 
     def test_a_session_with_no_transcript_is_read_from_its_screen(self) -> None:
         self.api["up"] = True
@@ -9323,7 +9441,7 @@ class RecordOnlySteerTests(HermeticRepo):
 
 class OwnerWaitEndsWhenTheWorkerRunsAgainTests(QueuedSteerDeliveryTests):
     """the switchboard port worker parked
-    for the owner's go at about 4:20 PM PT, CoS steered the go at about 4:35 PM and the
+    for the owner's go, CoS steered the go and the
     worker resumed, yet the digest and the ledger listed it as "waiting on the owner:
     Nothing has been pushed yet..." for hours; the Obsidian note-link worker's
     done report was then read back as a ruling because the flag

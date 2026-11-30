@@ -177,6 +177,9 @@ pane_shell() {
 }
 
 if (( if_bare )); then
+    # A bare line is only a problem when CoS should run with Remote Control: with it off, a
+    # scripted launch is bare too, and restarting it would change nothing.
+    cos_remote_control_enabled switchboard || finish 0 remote_control_off "Remote Control is off for CoS; nothing to heal"
     kind="$(launch_kind)"
     case "$kind" in
         switchboard) finish 0 already_launched "CoS session $session runs a switchboard launch line (--remote-control); nothing to do" ;;

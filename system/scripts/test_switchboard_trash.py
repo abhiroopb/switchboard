@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -401,6 +402,103 @@ class SwitchboardTrashTest(unittest.TestCase):
                          ("trashed", str(target), "recycle-bin", "rt-000000000007"))
         self.assertIn("Recycle Bin", row["trashed_to"])
         self.assertFalse((self.home / ".switchboard-trash").exists())
+
+    # ── Windows: a busy folder is retried whole, for a short wait ──
+
+    @staticmethod
+    def run_patch(stack):
+        """(index, fake subprocess.run) of the windows() patch list, to wrap it."""
+        index = next(i for i, p in enumerate(stack) if getattr(p, "attribute", None) == "run")
+        return index, stack[index].kwargs["side_effect"]
+
+    BUSY_DIR = 'Exception calling "DeleteDirectory" with "3" argument(s): "This function is not supported on this system"'
+
+    BUSY_DIR = 'Exception calling "DeleteDirectory" with "3" argument(s): "This function is not supported on this system"'
+
+    def refuse_then_move(self, m, stack, refusals: int, *, before_refusal=None, message: str = BUSY_DIR):
+        """Make the fake Recycle Bin refuse `refusals` times (another program holds it open), then take
+        the item. Returns the list of names seen at each call and the recorded sleeps."""
+        index, real_run = self.run_patch(stack)
+        seen: list[list[str]] = []
+        left = {"n": refusals}
+        clock = {"now": 1000.0}
+
+        def run(argv, **kwargs):
+            target = kwargs["env"]["SWITCHBOARD_TRASH_TARGET"]
+            clock["now"] += 1.5   # each PowerShell call takes time too
+            seen.append(sorted(os.listdir(target)) if os.path.isdir(target) else [os.path.basename(target)])
+            if left["n"]:
+                left["n"] -= 1
+                if before_refusal:
+                    before_refusal(target)
+                return subprocess.CompletedProcess(argv, 1, stdout="", stderr=message)
+            return real_run(argv, **kwargs)
+
+        sleeps: list[float] = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            clock["now"] += seconds
+
+        stack[index] = mock.patch.object(m.subprocess, "run", side_effect=run)
+        stack += [mock.patch.object(m.time, "sleep", side_effect=sleep),
+                  mock.patch.object(m.time, "monotonic", side_effect=lambda: clock["now"])]
+        return seen, sleeps
+
+    def scratch_tree(self) -> Path:
+        target = self.home / "work" / "scratch-tree"
+        (target / "sub").mkdir(parents=True)
+        (target / "README.md").write_text("x")
+        return target
+
+    def test_windows_a_busy_folder_is_retried_until_it_moves(self) -> None:
+        for message in (self.BUSY_DIR, 'Exception calling "DeleteDirectory" with "3" argument(s): '
+                                       '"The system call level is not correct"'):
+            with self.subTest(message=message[-40:]):
+                target = self.scratch_tree()
+                m, calls, stack = self.windows()
+                seen, sleeps = self.refuse_then_move(m, stack, 2, message=message)
+                status, err = self.run_windows(stack, m, "-rf", str(target))
+                self.assertEqual(status, 0, err)
+                self.assertFalse(target.exists())
+                self.assertEqual(seen, [["README.md", "sub"]] * 3, "the whole tree each try")
+                self.assertEqual(sleeps, list(m.BUSY_PAUSES_S[:2]))
+                self.assertIn("another program has something open", err)
+                row = self.rows()[-1]
+                self.assertEqual(row["action"], "trashed")
+                self.assertIn("after 3 tries while another program let go of it", row["trashed_to"])
+                shutil.rmtree(Path(self.tmp.name) / "fake-recycle-bin" / "scratch-tree", ignore_errors=True)
+
+    def test_windows_a_busy_folder_gives_up_after_the_short_wait(self) -> None:
+        target = self.scratch_tree()
+        m, calls, stack = self.windows()
+        seen, sleeps = self.refuse_then_move(m, stack, 10**6)
+        status, err = self.run_windows(stack, m, "-rf", str(target))
+        self.assertEqual(status, 1, err)
+        self.assertLessEqual(sum(sleeps), m.BUSY_WAIT_S)
+        self.assertEqual(len(seen), len(sleeps) + 1)
+        self.assertEqual(sorted(os.listdir(target)), ["README.md", "sub"])
+        self.assertIn("another program still had a file or folder inside it open", err)
+        self.assertIn("nothing was deleted", err)
+        self.assertNotIn("Dropbox", err)
+        [row] = self.rows()
+        self.assertEqual(row["action"], "failed")
+
+    def test_windows_any_other_refusal_is_not_retried(self) -> None:
+        target = self.home / "scratch"
+        (target / ".git").mkdir(parents=True)
+        m, calls, stack = self.windows()
+        seen, sleeps = self.refuse_then_move(m, stack, 1, message="Access to the path is denied.")
+        status, err = self.run_windows(stack, m, "-rf", str(target))
+        self.assertEqual(status, 1, err)
+        self.assertEqual((len(seen), sleeps), (1, []))
+        self.assertEqual(os.listdir(target), [".git"])
+
+    def test_busy_wait_override_is_capped(self) -> None:
+        m = self.load()
+        for raw, want in (("inf", m.WAIT_MAX_S), ("nan", m.BUSY_WAIT_S), ("-5", 0.0), ("5", 5.0)):
+            with mock.patch.dict(os.environ, {"SWITCHBOARD_TRASH_BUSY_WAIT_S": raw}):
+                self.assertEqual(m._busy_wait_s(), want, raw)
 
     def assert_windows_fallback(self, status: int, err: str, target: Path, calls: list, *, reason: str, ran_ps: bool) -> None:
         self.assertEqual(status, 1, err)

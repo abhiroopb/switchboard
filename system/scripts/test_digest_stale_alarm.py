@@ -49,8 +49,8 @@ class AlarmLine(unittest.TestCase):
 
 
 class AwakeWorkingTime(unittest.TestCase):
-    """Only loop time counts (the laptop slept four
-    working days and the alarm called the digest 5.0 working days stale)."""
+    """Only loop time counts (a machine that slept four working days must not read as a
+    digest four working days stale)."""
 
     HOURS = {"zone": ZONE, "start": 8 * 60, "end": 18 * 60}
     GAP = stale.timedelta(minutes=45)

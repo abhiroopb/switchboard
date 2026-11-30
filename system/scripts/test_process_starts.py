@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fewer program starts per command-center tick and per agent wait.
 
-Every program start on Windows leaks kernel objects in the AMD graphics driver, so the cuts are:
+Every program start on Windows is expensive (some graphics drivers leak kernel objects on each one), so the cuts are:
 - repo_paths.main_checkout asks git once per path per process (owner_action_capture.py asked 28 times a tick);
 - main_rewrites asks once whether a commit exists (the sweep asked per record per task branch);
 - the Bash guardrail adds a note, never a block, to a shell wait loop that sleeps under a minute.

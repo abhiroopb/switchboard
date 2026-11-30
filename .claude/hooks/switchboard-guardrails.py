@@ -722,9 +722,9 @@ POLL_LOOP_RE = re.compile(r"\b(?:while|until|for)\b[^\n]*?;\s*do\b(?P<body>.*?)\
 POLL_SLEEP_RE = re.compile(r"(?:^|[;&|\s(])sleep\s+(?P<n>\d+(?:\.\d+)?)(?P<unit>[smh]?)\b")
 POLL_LOOP_SECONDS = 60
 POLL_LOOP_NOTE = (
-    "switchboard-guardrails: this loop starts programs on every pass (its test and sleep, every {n}). On the Windows "
-    "laptop every program start leaks kernel memory in the AMD graphics driver, so a wait loop "
-    "like this one costs hundreds of leaked starts an hour. To wait for a file, a log line, or a process, use the "
+    "switchboard-guardrails: this loop starts programs on every pass (its test and sleep, every {n}). On Windows "
+    "every program start is expensive (some graphics drivers leak kernel memory on each one), so a wait loop "
+    "like this one costs hundreds of starts an hour. To wait for a file, a log line, or a process, use the "
     "Monitor tool, or run the long command itself with run_in_background and wait for its completion notice. "
     "The command runs as written.")
 

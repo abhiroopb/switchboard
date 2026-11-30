@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """No 127.0.0.1 bridge link reaches the owner, on any surface.
 
-At 1:13 PM PT, after rt-000000000219 moved links to
+After rt-000000000219 moved links to
 obsidian.localhost, `python3 system/scripts/review_surface.py link
-workstreams/switchboard-maintenance/2026-11-29-obsidian-compare-links.md` in the CoS
+workstreams/example-alpha/2000-01-01-example-note.md` in the CoS
 tab still printed `[Open in Obsidian](http://127.0.0.1:7472/n/c8667c53c2)`, and
 that task's own done report carried 127.0.0.1 note lines. Cause: while the live
 bridge still spoke protocol 6 (the scheduled task replaces it within 10 minutes),
@@ -38,7 +38,7 @@ import cos_outbox  # noqa: E402
 import owner_tabs  # noqa: E402
 import review_surface as rs  # noqa: E402
 
-NOTE = "workstreams/switchboard-maintenance/2026-11-29-obsidian-compare-links.md"
+NOTE = "workstreams/example-alpha/2000-01-01-example-note.md"
 LOOPBACK = ("127.0.0.1", "localhost")
 
 

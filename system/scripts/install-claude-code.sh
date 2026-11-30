@@ -459,7 +459,7 @@ else
   owner_browser="$(python3 "$OWNER_BROWSER_PY" mode 2>/dev/null || echo off)"
   # Windows: each browser entry runs behind lazy_mcp.py, which answers the tool list from a
   # cache and starts the real server on the first tool call (rt-000000000218:
-  # three servers per session cost about 400 MB on a 16 GB laptop, and most sessions never
+  # three servers per session cost about 400 MB on a 16 GB machine, and most sessions never
   # browse). SWITCHBOARD_LAZY_MCP=off at install time registers them without it.
   LAZY_MCP_PY="$ROOT/system/scripts/lazy_mcp.py"
   command -v cygpath >/dev/null 2>&1 && LAZY_MCP_PY="$(cygpath -m "$LAZY_MCP_PY")"

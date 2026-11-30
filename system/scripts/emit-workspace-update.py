@@ -470,7 +470,7 @@ def maybe_close_waiting_workspace(
 
     if not target_ref:
         # An explicit close of a tab that is already gone is done: the
-        # example-tv close-out raised here after
+        # example-alpha close-out raised here after
         # a done update whose tab no longer existed. Gone is decided from one
         # readable listing; an unreadable one, or any line still naming the
         # workstream, stays a failure. An implicit waiting-status close keeps

@@ -245,6 +245,13 @@ DEFAULTS = {
     # own done report exactly once, since conflicts often resolve within minutes. The sweep delivers the failed report when the window lapses.
     # 0 disables the window (failed report at once, as before).
     "conflict_grace_seconds": 600,
+    # Keep a Windows machine awake through a near usage-limit reset when paused or
+    # queued Claude work waits on it (limit_reset_wake): with every worker paused, the hold
+    # released, the machine slept, and the reset launched nothing until someone woke it.
+    # A reset further off than this lets the machine sleep and the first tick after a wake
+    # launches the work (no wake timer exists); this covers a limit hit near its reset,
+    # not a 5-hour wait. 0 disables.
+    "keep_awake_limit_window_minutes": 90,
     "idle_owner_close_hours": 4,   # owner workstream tab idle this long with no live worker -> wrap-up prompt, then close; 0 disables
     # No new worker when something is already open: a new ask whose owner has an open Claude tab is delivered there by cmux
     # agent message (deliver_to_owner_tab); a worker opens only when no owner tab can
@@ -911,7 +918,7 @@ def restore_archived(slug: str, why: str) -> bool:
     and the move committed on main before any worktree is cut (workstream_archive.restore).
     Live work never runs inside _archive/, and no duplicate is scaffolded beside it: a
     `Workstream: example-list` dispatch had scaffolded a second workstreams/example-list
-    (07ac875, rt-00000000020b), and a steer on an archived row became "steer-example-list"
+    (rt-00000000020b), and a steer on an archived row became "steer-example-list"
    . True when `slug` is live afterwards."""
     if workstream_exists(slug):
         return True
@@ -1421,8 +1428,7 @@ def _choose_workstream(prompt: str, cfg: dict[str, Any], continuation_of: str | 
         refused.update(slug=directed, reason=f"{url!r} is a URL, not a workstream name"
                        if DIRECTIVE_URL_SHAPE.search(url) else
                        f"{url!r} is not a kebab-case workstream name (it would be cut to {directed!r})")
-    # A continuation of a misfiled task goes where CoS names it (the owner,
-    # asking again why workers still spawn as Switchboard Maintenance): a first-line `Workstream:
+    # A continuation of a misfiled task goes where CoS names it: a first-line `Workstream:
     # <new-slug>` creates that topic workstream instead of inheriting the parent's. A slug
     # mentioned further down (a quoted parent prompt) still inherits.
     named = first_line_directive(prompt) if continuation_of else ""
@@ -2702,8 +2708,8 @@ def record_decision(task: dict[str, Any], text: str, root: Path, by: str = "owne
     root/workstreams/<slug>/CONTEXT.md, or of the archived CONTEXT.md when the workstream
     was archived (owner_tabs.workstream_context_rel, as the close-out writers do). A
     record-only note on an archived workstream's row once made a stub
-    workstreams/example-tv/CONTEXT.md beside _archive/example-tv, because gitignored
-    leftovers kept the old folder alive (cad1669, rt-00000000020e). Idempotent per
+    workstreams/example-alpha/CONTEXT.md beside _archive/example-alpha, because gitignored
+    leftovers kept the old folder alive (rt-00000000020e). Idempotent per
     (task, text). Never raises for a missing workstream directory, and never creates one."""
     slug = str(task.get("workstream") or "")
     rel = owner_tabs.workstream_context_rel(root, slug)
@@ -5702,7 +5708,7 @@ def queue_pause_hold(task: dict[str, Any]) -> str | None:
     limited = usage_limit_until()
     if limited is not None and str(task.get("agent") or agent_kind()) == "claude":
         # A Claude worker launched now would stop on its first turn (rt-000000000211 and
-        # rt-000000000212 launched into the limit at 1:18 AM PT).
+        # rt-000000000212 launched into the limit).
         return f"usage limit until {usage_limits.pacific(limited)}"
     quiet = [] if limits_disabled() else (usage_limit_stamp().get("quiet_waiting") or [])
     if quiet and task.get("id") not in quiet:
@@ -5998,11 +6004,15 @@ def expire_conflict_windows(cfg: dict[str, Any]) -> dict[str, list[str]]:
             notify(task_id, report or "done", status="done")
             landed.append(task_id)
             continue
-        until = ledger.parse_iso(str(landing.get("until") or ""))
-        if until is None:
-            since = ledger.parse_iso(str(landing.get("since") or "")) or now()
-            until = since + timedelta(seconds=conflict_grace_seconds(cfg))
-        if now() < until:
+        paused = conflict_window_paused(task)
+        if paused:
+            # The worker cannot resolve anything while stopped (one that hit the usage limit
+            # mid-resolve was paused by a sweep and then failed on the lapsed window). The
+            # clock waits for the resume.
+            log(f"{task_id}: conflict window held open while the worker is paused on the {paused}")
+            open_.append(task_id)
+            continue
+        if now() < conflict_window_until(task, landing, cfg):
             open_.append(task_id)
             continue
         summary = f"failed: could not land on main ({landing.get('reason') or 'rebase conflict'}). Worker result stands: {report or '(no report)'}"
@@ -6021,6 +6031,39 @@ def expire_conflict_windows(cfg: dict[str, Any]) -> dict[str, list[str]]:
         notify(task_id, summary, status="failed")
         failed.append(task_id)
     return {"landed": landed, "failed": failed, "open": open_}
+
+
+def conflict_window_paused(task: dict[str, Any]) -> str:
+    """What stops a conflict-window worker from resolving right now, or "": the usage
+    limit (handle_limits owns the row), a network stop the sweep is resuming, or a
+    relaunch on its checkout that has not started yet (requeue_on_checkout at the reset
+    keeps `landing`). A row capped on the limit is the owner's, like a capped network
+    stop, so its window lapses as usual; with the limit kill switch on nothing would
+    ever clear the mark, so it holds nothing."""
+    if task.get("status") != "active":
+        return "relaunch"
+    held = task.get("usage_limit") or {}
+    if held and not held.get("capped") and not limits_disabled():
+        return "usage limit"
+    if network_owned(task):
+        return "network stop"
+    return ""
+
+
+def conflict_window_until(task: dict[str, Any], landing: dict[str, Any], cfg: dict[str, Any]) -> datetime:
+    """When the conflict window lapses: since + grace, or a fresh grace from the moment
+    the worker came back from a usage-limit or network pause inside the window, so a
+    pause never eats the worker's time to resolve. A finish rerun still cannot extend it."""
+    grace = timedelta(seconds=conflict_grace_seconds(cfg))
+    since = ledger.parse_iso(str(landing.get("since") or ""))
+    until = ledger.parse_iso(str(landing.get("until") or "")) or (since or now()) + grace
+    back = [ledger.parse_iso(str(task.get(key) or "")) for key in ("usage_limit_resumed_at", "usage_limit_cleared_at",
+                                                                 "network_stop_cleared_at", "started_at")]
+    back.append(ledger.parse_iso(str(network_resumes_of(task).get("last_at") or "")))
+    for at in back:
+        if at is not None and (since is None or at > since):
+            until = max(until, at + grace)
+    return until
 
 
 def branch_tip_on_main(task: dict[str, Any]) -> str:
@@ -6335,9 +6378,8 @@ def report_carrier(task: dict[str, Any]) -> str | None:
 def landed_heir(task: dict[str, Any], payload: dict[str, Any] | None = None) -> dict[str, Any] | None:
     """The done continuation that carried this row's work onto main, or None.
 
-    Why: the Galaxy Tab worker rt-000000000214 failed with a
-    commit its branch never landed; its continuation rt-000000000215 redid that work and
-    landed it as its own commit (moving device snapshots to a gitignored folder). Reap saw
+    Why: a worker failed with a commit its branch never landed; its continuation redid that
+    work and landed it as its own commit (moving private files to a gitignored folder). Reap saw
     the old branch's commit as "not landed on main", so the tab, the worktree, and a commit
     holding a private identifier stayed forever. A continuation exists to take the work
     over, so once it is done and its own landed commit is on main, the old branch's commits
@@ -6831,8 +6873,8 @@ def wedged_reason(task: dict[str, Any], agent: dict[str, Any], thread_at: dateti
     prompt, on the owner or a background timer, which the idle nudge and the
     owner-wait marks own. `activity_at` (claude_liveness) counts as a tool
     result, so a worker whose only witness is its transcript (wmux: no heartbeat
-    hook, no cmux stamp) reads as working while it works (2026-11-28,
-    rt-000000000216: Example Notes flagged wedged while parked on the owner's
+    hook, no cmux stamp) reads as working while it works
+    (rt-000000000216: Example Notes flagged wedged while parked on the owner's
     Allow click, the label still up an hour after it resumed)."""
     at = at or now()
     if idle_since is not None:
@@ -7701,6 +7743,39 @@ def usage_limit_until(stamp: dict[str, Any] | None = None) -> datetime | None:
     return resets if resets is not None and now() < resets + LIMIT_RESUME_GRACE else None
 
 
+LIMIT_WAKE_AFTER = timedelta(minutes=60)   # after the reset, hold while a paused row still waits on its resume
+
+
+def limit_reset_wake(payload: dict[str, Any], cfg: dict[str, Any]) -> list[str]:
+    """Keep-awake reasons for work that waits on a usage-limit reset, or []. A worker
+    paused on the limit and a queued Claude row held by it both look idle to
+    keep_awake.working, so without this the hold released and the machine slept through
+    the reset. Holds only when the reset
+    (plus the resume grace) is at most keep_awake_limit_window_minutes away, and after
+    it for at most LIMIT_WAKE_AFTER while a paused row still waits. A capped row is the
+    owner's to resume and never holds."""
+    try:
+        window = int(cfg.get("keep_awake_limit_window_minutes", DEFAULTS["keep_awake_limit_window_minutes"]))
+    except (TypeError, ValueError):
+        window = int(DEFAULTS["keep_awake_limit_window_minutes"])
+    if window <= 0 or limits_disabled():
+        return []
+    resets = ledger.parse_iso(usage_limit_stamp().get("resets_at"))
+    if resets is None:
+        return []
+    due, at = resets + LIMIT_RESUME_GRACE, now()
+    if due - at > timedelta(minutes=window) or at >= due + LIMIT_WAKE_AFTER:
+        return []
+    waiting = []
+    for task in payload.get("tasks", []):
+        held = task.get("usage_limit") or {}
+        if task.get("status") == "active" and held and not held.get("capped"):
+            waiting.append(task["id"])
+        elif task.get("status") == "queued" and at < due and queue_hold(task, payload, cfg) == "usage limit":
+            waiting.append(task["id"])
+    return [f"usage-limit-reset:{tid}" for tid in waiting]
+
+
 def session_limit(session_id: str) -> dict[str, Any] | None:
     """The usage or context limit a session is stopped on, else None. A network stop
     is not a limit: handle_network_stops reads it."""
@@ -7791,7 +7866,8 @@ def handle_limits(cfg: dict[str, Any]) -> dict[str, Any]:
         held = task.get("usage_limit") or {}
         if found is None:
             if held:   # the session moved on (someone typed into it): nothing left to resume
-                _update_row(task["id"], task.get("attempt_id"), lambda r: (r.pop("usage_limit", None), r.pop("paused", None)))
+                _update_row(task["id"], task.get("attempt_id"), lambda r: (r.pop("usage_limit", None), r.pop("paused", None),
+                                                                            r.update(usage_limit_cleared_at=ledger.now_iso())))
                 out["cleared"].append(task["id"])
             if task.get("usage_streak"):
                 tail = claude_transcript_tail(session)
@@ -8125,7 +8201,8 @@ def handle_network_stops(cfg: dict[str, Any], probe: Any = None) -> dict[str, An
         held = task.get("network_stop") or {}
         if stop is None:
             if held:   # the session moved on: a resume landed, or someone typed into it
-                _update_row(task["id"], task.get("attempt_id"), lambda r: r.pop("network_stop", None))
+                _update_row(task["id"], task.get("attempt_id"),
+                            lambda r: (r.pop("network_stop", None), r.update(network_stop_cleared_at=ledger.now_iso())))
                 out["cleared"].append(task["id"])
             continue
         if stop["at"] is not None and now() - stop["at"] < NETWORK_SETTLE:
@@ -8254,7 +8331,14 @@ def command_sweep(args: argparse.Namespace) -> int:
     # and one that just launched does. Releases the hold once nothing is live.
     # Only workers that are working hold it: one parked on the owner, or idle in its
     # tab, lets the laptop sleep.
-    awake = keep_awake.sync_rows(live_workers(ledger.load_payload()), tail=ledger.claude_tail)
+    # Work waiting on a near usage-limit reset holds it too, so the reset tick runs.
+    payload = ledger.load_payload()
+    try:
+        waiting_on_reset = limit_reset_wake(payload, cfg)
+    except Exception as error:  # noqa: BLE001  (a keep-awake fault never stops a sweep)
+        log(f"limit reset wake failed: {error}")
+        waiting_on_reset = []
+    awake = keep_awake.sync_rows(live_workers(payload), tail=ledger.claude_tail, extra=waiting_on_reset)
     print(json.dumps({"requeued": requeued, "launch_retypes": retypes, "refs_healed": refs_healed, "limits": limits,
                       "network_stops": network, "launch_holds_told": holds_told, "abandoned": abandoned, "reports_superseded": reports_superseded,
                       "prerequisites_followed": prerequisites_followed, "release": json.loads(release or "{}"),
@@ -9061,7 +9145,7 @@ def capacity_text(snap: dict[str, Any], cfg: dict[str, Any] | None = None) -> st
     cap = snap.get("worker_cap")
     if snap.get("commit_pct") is not None:   # Windows: commit and zombies stand in for compressor and swap
         z = snap.get("zombie_processes")
-        # About 100 is the floor on this laptop: services and System hold handles to exited processes.
+        # A Windows machine idles at about 100: services and System hold handles to exited processes.
         # Read as "climbing" from 91 to 100, so the line says so.
         normal = z is not None and z < ZOMBIE_NORMAL_MAX
         return (f"capacity: {snap['workers']} worker(s) live{'' if cap is None else f' (cap {cap})'}, "

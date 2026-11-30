@@ -52,6 +52,13 @@ class Base(unittest.TestCase):
         })
         self.env.start()
         self.addCleanup(self.env.stop)
+        # Pin the switches' defaults: a shared copy ships them off, and these tests need them on.
+        for name in ("PUSH_DEFAULT", "REMOTE_CONTROL_DEFAULT"):
+            patcher = mock.patch.object(push, name, "on")
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        os.environ.pop("SWITCHBOARD_TZ", None)
+        os.environ.pop("SWITCHBOARD_PHONE_PUSH_QUIET", None)
         os.environ.pop("SWITCHBOARD_PHONE_PUSH", None)
         os.environ.pop("SWITCHBOARD_PHONE_PUSH_LOCKED", None)
         os.environ.pop("SWITCHBOARD_COS_REMOTE_CONTROL", None)
@@ -228,6 +235,43 @@ class Gates(Base):
         seven = self.decide(f"[📊 Switchboard Maintenance · {TASK}] done: seven.", SWITCHBOARD_PHONE_PUSH_NOW="2026-11-17T15:20:00Z")
         self.assertEqual(seven["decision"], "cued")   # 7:20 AM PT, past the window of the 9:59 PM push
 
+    def test_quiet_hours_follow_the_configured_zone_and_hours(self) -> None:
+        # 3:00 AM UTC is 10 PM in New York and 7 PM in Los Angeles.
+        moment = "2026-11-17T03:00:00Z"
+        ny = self.decide(f"[📊 Switchboard Maintenance · {TASK}] done: ny.", session="ny", SWITCHBOARD_PHONE_PUSH_NOW=moment,
+                         SWITCHBOARD_TZ="America/New_York")
+        self.assertEqual(ny["decision"], "quiet")
+        la = self.decide(f"[📊 Switchboard Maintenance · {TASK}] done: la.", session="la", SWITCHBOARD_PHONE_PUSH_NOW=moment)
+        self.assertEqual(la["decision"], "cued")
+        late = "2026-11-17T07:30:00Z"   # 11:30 PM PT
+        off = self.decide(f"[📊 Switchboard Maintenance · {TASK}] done: off.", session="off", SWITCHBOARD_PHONE_PUSH_NOW=late,
+                          SWITCHBOARD_PHONE_PUSH_QUIET="off")
+        self.assertEqual(off["decision"], "cued")
+
+    def test_quiet_window_parsing(self) -> None:
+        with mock.patch.dict(os.environ, {"SWITCHBOARD_PHONE_PUSH_QUIET": "23-6"}):
+            self.assertEqual(push.quiet_window(), (23, 6))
+        with mock.patch.dict(os.environ, {"SWITCHBOARD_PHONE_PUSH_QUIET": "off"}):
+            self.assertIsNone(push.quiet_window())
+        with mock.patch.dict(os.environ, {"SWITCHBOARD_PHONE_PUSH_QUIET": "nonsense"}):
+            self.assertEqual(push.quiet_window(), (push.QUIET_START, push.QUIET_END))
+        (self.local / "machines" / "TESTBOX.env").write_text("SWITCHBOARD_PHONE_PUSH_QUIET=1-5\n", encoding="utf-8")
+        self.assertEqual(push.quiet_window(self.root), (1, 5))
+        when = push.parse_iso("2026-11-17T02:00:00Z")   # 6 PM PT, 9 PM ET
+        self.assertFalse(push.in_quiet_hours(when, self.root))
+        with mock.patch.dict(os.environ, {"SWITCHBOARD_PHONE_PUSH_QUIET": "18-19"}):
+            self.assertTrue(push.in_quiet_hours(when))
+        self.assertEqual(push.zone_label(when), "PT")
+        with mock.patch.dict(os.environ, {"SWITCHBOARD_TZ": "America/New_York"}):
+            self.assertEqual(push.zone_label(when), "EST")
+
+    def test_an_unset_switch_uses_the_shipped_default(self) -> None:
+        with mock.patch.object(push, "PUSH_DEFAULT", "off"):
+            self.assertEqual(self.decide(QUESTION)["decision"], "off")
+            self.assertEqual(self.decide(QUESTION, session="on", SWITCHBOARD_PHONE_PUSH="on")["decision"], "cued")
+        with mock.patch.object(push, "REMOTE_CONTROL_DEFAULT", "off"):
+            self.assertFalse(push.override_missing(self.root, {}))
+
     def test_the_same_report_twice_pushes_once(self) -> None:
         self.assertEqual(self.decide(DONE)["decision"], "cued")
         self.assertEqual(self.decide(DONE, SWITCHBOARD_PHONE_PUSH_NOW="2026-11-16T23:00:00Z")["decision"], "repeat")
@@ -245,8 +289,8 @@ class Gates(Base):
 
 
 class Flush(Base):
-    """rt-000000000208: a held alert waited for another callback that never came (Example Power,
-    held 3:16 PM PT, still unsent at 3:24). Wrong impls these tests catch: a hold
+    """rt-000000000208: a held alert waited for another callback that never came (a ruling
+    held, still unsent minutes later). Wrong impls these tests catch: a hold
     that never flushes on its own; a flush inside the window, overnight, or while the owner is at
     the laptop; two flush lines for one window; a failed send that never retries; a flush line
     the hook mistakes for a push event; a ruling ask stuck behind a done push; a timer per hold."""
@@ -321,7 +365,7 @@ class Flush(Base):
         send.assert_called_once()
 
     def test_a_ruling_ask_skips_the_window_after_a_done_push(self) -> None:
-        """The 2026-11-15 case: a ruling 2.5 minutes after a done push pushes at once (q1 default (a))."""
+        """A ruling 2.5 minutes after a done push pushes at once (q1 default (a))."""
         self.ledger(status="done")
         self.decide(DONE, SWITCHBOARD_PHONE_PUSH_NOW="2026-11-16T23:13:35Z")
         ruling = self.decide(f"[🔋 Example Power · {TASK}] done: Wi-Fi wake will not work. Follow-up: the owner picks a charger.",
@@ -654,9 +698,10 @@ class Hook(Base):
 
     def hook(self, prompt: str, surface: str = "cos") -> str:
         env = {k: v for k, v in os.environ.items() if not k.startswith(("CMUX_", "WMUX", "CLAUDE_ENV_FILE"))}
+        env.update({"SWITCHBOARD_PHONE_PUSH": "on", "SWITCHBOARD_COS_REMOTE_CONTROL": "on"})   # a shared copy ships them off
         env.update({"SWITCHBOARD_TEST_SANDBOX": "1", "SWITCHBOARD_ROOT": str(ROOT), "SWITCHBOARD_SURFACE": surface,
                     "SURFACE_CONTEXT_STATE_DIR": str(self.tmp / "sc"), "COS_AUTOBIND_STATE_DIR": str(self.tmp / "ab"),
-                    "COS_SURFACE_FILE": str(self.tmp / "cos-surface.json"),
+                    "COS_SURFACE_FILE": str(self.tmp / "cos-surface.json"), "SWITCHBOARD_COS_OUTBOX_DIR": str(self.tmp / "outbox"),
                     "SWITCHBOARD_PLUGIN_CONFIG": str(self.tmp / "config.json"), "CMUX_BIN": str(self.tmp / "no-such-cmux")})
         env.pop("SWITCHBOARD_WORKER_ID", None)
         r = subprocess.run([sys.executable, str(SURFACE), "user-prompt-submit"], capture_output=True, text=True,
@@ -679,9 +724,10 @@ class Hook(Base):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("CMUX_", "WMUX", "CLAUDE_ENV_FILE"))}
         env.pop(push.PRESENCE_ENV, None)
         env.pop("SWITCHBOARD_WORKER_ID", None)
+        env.update({"SWITCHBOARD_PHONE_PUSH": "on", "SWITCHBOARD_COS_REMOTE_CONTROL": "on"})
         env.update({"SWITCHBOARD_TEST_SANDBOX": "1", "SWITCHBOARD_ROOT": str(ROOT), "SWITCHBOARD_SURFACE": "cos",
                     "SURFACE_CONTEXT_STATE_DIR": str(self.tmp / "sc"), "COS_AUTOBIND_STATE_DIR": str(self.tmp / "ab"),
-                    "COS_SURFACE_FILE": str(self.tmp / "cos-surface.json"),
+                    "COS_SURFACE_FILE": str(self.tmp / "cos-surface.json"), "SWITCHBOARD_COS_OUTBOX_DIR": str(self.tmp / "outbox"),
                     "SWITCHBOARD_PLUGIN_CONFIG": str(self.tmp / "config.json"), "CMUX_BIN": str(self.tmp / "no-such-cmux")})
         r = subprocess.run([sys.executable, str(SURFACE), "session-start"], capture_output=True, text=True,
                            encoding="utf-8", env=env, timeout=60,

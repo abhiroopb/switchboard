@@ -120,7 +120,7 @@ class OutboxTests(unittest.TestCase):
 
     def test_parked_ask_is_held_for_the_phone_and_its_typed_arrival_pushes_once(self) -> None:
         import cos_phone_push
-        line = "[WORKER QUESTION] Galaxy Tab worker (rt-000000000205, q2) asks: Which snapshot? Default (a)."
+        line = "[WORKER QUESTION] Example Device worker (rt-000000000205, q2) asks: Which snapshot? Default (a)."
         cos_outbox.park("question-rt-000000000205-q2", line, sender="x", kind="worker-question", reason="busy")
         held = self.push_held()
         self.assertEqual([(h["kind"], h.get("parked")) for h in held], [("question", True)])
@@ -136,7 +136,7 @@ class OutboxTests(unittest.TestCase):
         self.assertEqual(cos_phone_push.decide(line, "cos-1", root)["decision"], "repeat")
 
     def test_parked_ask_overnight_is_logged_missed_not_held(self) -> None:
-        line = "[WORKER QUESTION] Galaxy Tab worker (rt-000000000205, q3) asks: Keep it? Default (a)."
+        line = "[WORKER QUESTION] Example Device worker (rt-000000000205, q3) asks: Keep it? Default (a)."
         with patch.dict(os.environ, {"SWITCHBOARD_PHONE_PUSH_NOW": "2026-11-17T08:00:00Z"}):   # midnight PT
             got = cos_outbox.park("question-rt-000000000205-q3", line, sender="x", kind="worker-question", reason="r")
         self.assertEqual(got["phone_push"], "quiet")

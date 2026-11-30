@@ -3,10 +3,10 @@
 
 Incidents:
   * `command-center-action.sh archive example-list` moved the folder but left the move
-    uncommitted on main with config.yaml at status: active (example-scans the same,
+    uncommitted on main with config.yaml at status: active (example-delta the same,
     2026-11-15, for eight days).
   * A dispatch with "Workstream: example-list" scaffolded a duplicate workstreams/example-list
-    beside workstreams/_archive/example-list (07ac875), and a steer on an archived row became
+    beside workstreams/_archive/example-list, and a steer on an archived row became
     the new workstream "steer-example-list".
 
 Hermetic: a temp git repo with its own copies of the scripts the archive runs; no cmux.

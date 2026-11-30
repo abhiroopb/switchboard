@@ -53,7 +53,7 @@ profile must never be signed in to anything sensitive.
   owner_browser.py proxy [--profile agent|owner] --mcp-version V   run the MCP proxy (agent by default)
   owner_browser.py broker --mcp-version V   run the owner's shared connection (a proxy starts it when needed)
 
-The broker's chrome-devtools-mcp grows with the owner's tabs (1.05 GB, rt-000000000218). Past
+The broker's chrome-devtools-mcp grows with the owner's tabs (past 1 GB in one long session). Past
 SWITCHBOARD_BROKER_MAX_MB (500) it restarts that server, never mid-lease: only with no call in flight, no live lease, no
 session holding a tab it opened, and no request for SWITCHBOARD_BROKER_IDLE_SECONDS (120). The next owner-browser call
 after a restart raises Brave's Allow dialog once, because it is a new connection.

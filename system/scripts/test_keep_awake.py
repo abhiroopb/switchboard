@@ -209,6 +209,17 @@ class WorkingOnly(unittest.TestCase):
         self.assertEqual(run.calls[0][0], "-Release")
         self.assertEqual(result["idle_workers"], ["rt-parked"])
 
+    def test_sync_rows_holds_for_work_waiting_on_a_reset_with_every_worker_idle(self) -> None:
+        # A worker paused on the usage limit looks idle; the sweep's extra reason keeps the hold.
+        run = FakeRunner()
+        rows = [{"id": "rt-paused", "session_id": self.S2}]
+        with mock.patch.object(ka, "LOCK_PATH", Path(self.tmp.name) / "k.lock"),                 mock.patch.object(ka, "working", return_value={"working": [], "idle": ["rt-paused"]}):
+            result = ka.sync_rows(rows, tail=lambda r: None, extra=["usage-limit-reset:rt-paused"], runner=run,
+                                  windows=True, lease_dir=Path(self.tmp.name) / "leases", state_exists=lambda: True)
+        self.assertEqual(run.calls[0][0], "-Ensure")
+        self.assertEqual(result["live"], ["usage-limit-reset:rt-paused"])
+        self.assertEqual(result["idle_workers"], ["rt-paused"])
+
     def test_sync_rows_does_nothing_off_windows(self) -> None:
         self.assertEqual(ka.sync_rows([{"id": "rt-a"}], tail=lambda r: None)["action"], "skipped")
 
@@ -217,7 +228,8 @@ class DispatchWiring(unittest.TestCase):
     def test_sweep_and_launch_call_sync(self) -> None:
         src = (Path(__file__).resolve().parent / "dispatch.py").read_text(encoding="utf-8")
         self.assertIn('keep_awake.sync([task["id"]])', src)
-        self.assertIn("keep_awake.sync_rows(live_workers(ledger.load_payload()), tail=ledger.claude_tail)", src)
+        self.assertIn("keep_awake.sync_rows(live_workers(payload), tail=ledger.claude_tail, extra=waiting_on_reset)", src)
+        self.assertIn("waiting_on_reset = limit_reset_wake(payload, cfg)", src)
         self.assertIn('"keep_awake": awake', src)
 
 

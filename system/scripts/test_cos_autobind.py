@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -406,13 +407,14 @@ class RemoteControlReminderTests(Harness):
 
     def test_hand_typed_cos_without_remote_control_gets_one_reminder(self) -> None:
         path = self.transcript({"type": "mode"}, {"type": "permission-mode"})
-        first = self.context("CoS", path)
+        on = {"SWITCHBOARD_COS_REMOTE_CONTROL": "on"}   # a shared copy ships the switch off
+        first = self.context("CoS", path, **on)
         self.assertIn("registered this tab as the CoS", first)
         self.assertIn("type /rc once in this tab", first)
-        self.assertNotIn("type /rc", self.context("what's next?", path))
+        self.assertNotIn("type /rc", self.context("what's next?", path, **on))
 
     def test_start_of_day_reminder_follows_the_dispatch_step(self) -> None:
-        context = self.context("start of day", self.transcript({"type": "mode"}))
+        context = self.context("start of day", self.transcript({"type": "mode"}), SWITCHBOARD_COS_REMOTE_CONTROL="on")
         self.assertLess(context.index("router-dispatch.sh"), context.index("type /rc"))
 
     def test_scripted_launch_hears_nothing(self) -> None:
@@ -427,9 +429,16 @@ class RemoteControlReminderTests(Harness):
 
     def test_unreadable_or_missing_transcript(self) -> None:
         self.assertIsNone(cos_autobind.remote_control_on("", {}))
-        self.assertIs(cos_autobind.remote_control_on(str(self.tmp / "not-yet.jsonl"), {}), False)
-        self.assertIsNone(cos_autobind.remote_control_on(str(self.tmp), {}))  # a folder: OSError
+        with mock.patch.object(cos_autobind, "REMOTE_CONTROL_DEFAULT", "on"):
+            self.assertIs(cos_autobind.remote_control_on(str(self.tmp / "not-yet.jsonl"), {}), False)
+            self.assertIsNone(cos_autobind.remote_control_on(str(self.tmp), {}))  # a folder: OSError
         self.assertNotIn("/rc", self.context("CoS", ""))
+
+    def test_an_unset_switch_uses_the_shipped_default(self) -> None:
+        with mock.patch.object(cos_autobind, "REMOTE_CONTROL_DEFAULT", "off"):
+            self.assertIsNone(cos_autobind.remote_control_on(str(self.tmp / "not-yet.jsonl"), {}))
+        with mock.patch.object(cos_autobind, "REMOTE_CONTROL_DEFAULT", "on"):
+            self.assertIs(cos_autobind.remote_control_on(str(self.tmp / "not-yet.jsonl"), {}), False)
 
     def test_remote_control_switched_off_hears_nothing(self) -> None:
         context = self.context("CoS", self.transcript({"type": "mode"}), SWITCHBOARD_COS_REMOTE_CONTROL="off")

@@ -4,11 +4,11 @@
 A worker that archives its own workstream lands first; the close-out line
 (dispatch.record_closeout) and the result card (owner_tabs.write_latest_results)
 are written on main afterwards. Gitignored leftovers kept the old folder alive,
-so both made a stub CONTEXT.md at the old path (example-tv, example-wifi,
+so both made a stub CONTEXT.md at the old path (example-alpha, example-gamma,
 2026-11-22, rt-00000000021b). They now write into the archived CONTEXT.md.
 The owner-decision recorder (dispatch.record_decision, used by `decide` and
-record-only steers) made the same stub at example-tv (cad1669,
-rt-00000000020e) and now takes the same path.
+record-only steers) made the same stub at example-alpha
+(rt-00000000020e) and now takes the same path.
 Hermetic: a temp folder, no git, no cmux.
 """
 
@@ -27,7 +27,7 @@ if str(SCRIPTS) not in sys.path:
 import dispatch  # noqa: E402
 import owner_tabs  # noqa: E402
 
-TASK = {"id": "rt-000000000205", "workstream": "example-tv", "worker_id": "w", "worktree": "/x", "tab_title": "Worker 1"}
+TASK = {"id": "rt-000000000205", "workstream": "example-alpha", "worker_id": "w", "worktree": "/x", "tab_title": "Worker 1"}
 
 
 class ArchivedContextTest(unittest.TestCase):
@@ -36,52 +36,52 @@ class ArchivedContextTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
         self.ws = self.root / "workstreams"
-        (self.ws / "example-tv" / "private").mkdir(parents=True)   # gitignored leftover
-        (self.ws / "example-tv" / "private" / "asks.md").write_text("x\n")
-        self.archived = self.ws / "_archive" / "example-tv"
+        (self.ws / "example-alpha" / "private").mkdir(parents=True)   # gitignored leftover
+        (self.ws / "example-alpha" / "private" / "asks.md").write_text("x\n")
+        self.archived = self.ws / "_archive" / "example-alpha"
         self.archived.mkdir(parents=True)
-        (self.archived / "CONTEXT.md").write_text("# Example TV\n\nStatus: Done\n", encoding="utf-8")
+        (self.archived / "CONTEXT.md").write_text("# Example Alpha\n\nStatus: Done\n", encoding="utf-8")
 
     def test_closeout_goes_to_the_archived_context(self) -> None:
         out = dispatch.record_closeout(dict(TASK), "done", "archived it", "thread", self.root)
         self.assertTrue(out["recorded"], out)
-        self.assertFalse((self.ws / "example-tv" / "CONTEXT.md").exists(), "no stub at the old path")
+        self.assertFalse((self.ws / "example-alpha" / "CONTEXT.md").exists(), "no stub at the old path")
         self.assertIn("archived it", (self.archived / "CONTEXT.md").read_text(encoding="utf-8"))
 
     def test_result_card_goes_to_the_archived_context(self) -> None:
-        out = owner_tabs.write_latest_results(self.root, "example-tv", TASK["id"], "card text")
+        out = owner_tabs.write_latest_results(self.root, "example-alpha", TASK["id"], "card text")
         self.assertTrue(out["written"], out)
-        self.assertFalse((self.ws / "example-tv" / "CONTEXT.md").exists())
+        self.assertFalse((self.ws / "example-alpha" / "CONTEXT.md").exists())
         text = (self.archived / "CONTEXT.md").read_text(encoding="utf-8")
         self.assertIn("card text", text)
         self.assertIn("Status: Done", text)
 
     def test_live_context_still_wins(self) -> None:
-        (self.ws / "example-tv" / "CONTEXT.md").write_text("# Example TV\n", encoding="utf-8")
-        self.assertEqual(owner_tabs.workstream_context_rel(self.root, "example-tv"), "workstreams/example-tv/CONTEXT.md")
+        (self.ws / "example-alpha" / "CONTEXT.md").write_text("# Example Alpha\n", encoding="utf-8")
+        self.assertEqual(owner_tabs.workstream_context_rel(self.root, "example-alpha"), "workstreams/example-alpha/CONTEXT.md")
 
     def test_dated_archive_name_and_newest_wins(self) -> None:
-        dated = self.ws / "_archive" / "example-tv-2026-11-21"
+        dated = self.ws / "_archive" / "example-alpha-2000-01-01"
         dated.mkdir()
         (dated / "CONTEXT.md").write_text("# newer\n", encoding="utf-8")
         old = time.time() - 86400
         os.utime(self.archived / "CONTEXT.md", (old, old))
-        self.assertEqual(owner_tabs.workstream_context_rel(self.root, "example-tv"),
-                         "workstreams/_archive/example-tv-2026-11-21/CONTEXT.md")
+        self.assertEqual(owner_tabs.workstream_context_rel(self.root, "example-alpha"),
+                         "workstreams/_archive/example-alpha-2000-01-01/CONTEXT.md")
 
     def test_unrelated_prefix_is_not_matched(self) -> None:
         (self.archived / "CONTEXT.md").unlink()
-        other = self.ws / "_archive" / "example-tv-remote"
+        other = self.ws / "_archive" / "example-beta"
         other.mkdir()
         (other / "CONTEXT.md").write_text("# other\n", encoding="utf-8")
-        self.assertEqual(owner_tabs.workstream_context_rel(self.root, "example-tv"), "workstreams/example-tv/CONTEXT.md")
+        self.assertEqual(owner_tabs.workstream_context_rel(self.root, "example-alpha"), "workstreams/example-alpha/CONTEXT.md")
 
     def test_decision_goes_to_the_archived_context(self) -> None:
-        # cad1669: a record-only steer on a done example-tv row made a stub at the old path.
+        # A record-only steer on a done example-alpha row made a stub at the old path.
         out = dispatch.record_decision(dict(TASK), "nothing more needed", self.root, "the owner via cos steer")
         self.assertTrue(out["recorded"], out)
-        self.assertEqual(out["rel"], "workstreams/_archive/example-tv/CONTEXT.md")
-        self.assertFalse((self.ws / "example-tv" / "CONTEXT.md").exists(), "no stub at the old path")
+        self.assertEqual(out["rel"], "workstreams/_archive/example-alpha/CONTEXT.md")
+        self.assertFalse((self.ws / "example-alpha" / "CONTEXT.md").exists(), "no stub at the old path")
         text = (self.archived / "CONTEXT.md").read_text(encoding="utf-8")
         self.assertIn(f"{dispatch.DECISION_HEADING}\n", text)
         self.assertIn("the owner via cos steer: nothing more needed", text)
@@ -91,11 +91,11 @@ class ArchivedContextTest(unittest.TestCase):
         self.assertEqual(again["reason"], "already recorded")
 
     def test_decision_never_creates_the_old_folder(self) -> None:
-        for leftover in sorted((self.ws / "example-tv").rglob("*"), reverse=True):
+        for leftover in sorted((self.ws / "example-alpha").rglob("*"), reverse=True):
             leftover.unlink() if leftover.is_file() else leftover.rmdir()
-        (self.ws / "example-tv").rmdir()
+        (self.ws / "example-alpha").rmdir()
         self.assertTrue(dispatch.record_decision(dict(TASK), "ack", self.root)["recorded"])
-        self.assertFalse((self.ws / "example-tv").exists())
+        self.assertFalse((self.ws / "example-alpha").exists())
         out = dispatch.record_decision({**TASK, "workstream": "never-made"}, "ack", self.root)
         self.assertFalse(out["recorded"])
         self.assertFalse((self.ws / "never-made").exists())
@@ -113,11 +113,11 @@ class ArchivedContextTest(unittest.TestCase):
             ok, _ledger, context = dispatch.record_ruling(dict(TASK), "hold it", "the owner via cos steer")
         self.assertTrue(ok)
         self.assertTrue(context["recorded"] and context["committed"], context)
-        rel = "workstreams/_archive/example-tv/CONTEXT.md"
+        rel = "workstreams/_archive/example-alpha/CONTEXT.md"
         self.assertEqual(seen["dirty"], rel)
         self.assertEqual(seen["commit"], [rel])
         self.assertIn(rel, str(seen["msg"]))
-        self.assertFalse((self.ws / "example-tv" / "CONTEXT.md").exists())
+        self.assertFalse((self.ws / "example-alpha" / "CONTEXT.md").exists())
 
     def test_no_archive_keeps_the_old_behavior(self) -> None:
         self.assertEqual(owner_tabs.workstream_context_rel(self.root, "fresh"), "workstreams/fresh/CONTEXT.md")

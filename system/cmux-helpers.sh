@@ -94,6 +94,10 @@ claude_tab_settings() {
 # SWITCHBOARD_COS_REMOTE_CONTROL_LAUNCH=1 rides along so cos_autobind.py skips its /rc reminder.
 # Kill switch: SWITCHBOARD_COS_REMOTE_CONTROL=off (local/machines/<MACHINE>.env).
 COS_REMOTE_CONTROL_NAME="${COS_REMOTE_CONTROL_NAME:-CoS}"
+# What an unset switch means. One line each, so a shared copy can ship them off (opt-in);
+# tests set the variables to pin a default.
+: "${COS_REMOTE_CONTROL_DEFAULT:=off}"
+: "${COS_PHONE_PUSH_DEFAULT:=off}"
 is_cos_surface() {  # <surface name>
     case "${1:-}" in switchboard|routine:switchboard) return 0 ;; esac
     return 1
@@ -107,7 +111,7 @@ cos_remote_control_enabled() {  # <surface name>
     fi
     local switch="${SWITCHBOARD_COS_REMOTE_CONTROL:-}"
     declare -F switchboard_machine_value >/dev/null && switch="$(switchboard_machine_value SWITCHBOARD_COS_REMOTE_CONTROL)"
-    case "$(printf '%s' "${switch:-on}" | tr '[:upper:]' '[:lower:]')" in
+    case "$(printf '%s' "${switch:-$COS_REMOTE_CONTROL_DEFAULT}" | tr '[:upper:]' '[:lower:]')" in
         off|0|false|no) return 1 ;;
     esac
     return 0
@@ -123,14 +127,14 @@ cos_remote_control_env() {  # <surface name>: "SWITCHBOARD_COS_REMOTE_CONTROL_LA
     return 0
 }
 # CoS phone push: system/scripts/cos_phone_push.py
-# decides presence (laptop idle 5 minutes), so a CoS launch turns off Claude Code's own
+# decides presence (keyboard idle 5 minutes), so a CoS launch turns off Claude Code's own
 # 60-second check, which every typed callback trips. Only with Remote Control, where pushes
 # reach the phone. Undocumented env var, read from the Claude Code 2.1.325 binary.
 # Kill switch: SWITCHBOARD_PHONE_PUSH=off (local/machines/<MACHINE>.env).
 cos_phone_push_enabled() {
     local switch="${SWITCHBOARD_PHONE_PUSH:-}"
     declare -F switchboard_machine_value >/dev/null && switch="$(switchboard_machine_value SWITCHBOARD_PHONE_PUSH)"
-    case "$(printf '%s' "${switch:-on}" | tr '[:upper:]' '[:lower:]')" in
+    case "$(printf '%s' "${switch:-$COS_PHONE_PUSH_DEFAULT}" | tr '[:upper:]' '[:lower:]')" in
         off|0|false|no) return 1 ;;
     esac
     return 0
@@ -150,8 +154,8 @@ agent_interactive_command() {  # <agent mode> [surface name]
     fi
 }
 
-# The line restart-cos.sh types into CoS's own pane after `/exit` (rt-000000000207,
-# 2026-11-21): the same session, with the CoS launch env and --remote-control CoS. wmux's
+# The line restart-cos.sh types into CoS's own pane after `/exit`
+# (rt-000000000207): the same session, with the CoS launch env and --remote-control CoS. wmux's
 # restore types a bare `claude --resume <id>` and has no setting for env or flags, so a
 # restored CoS lost CLAUDE_CODE_DISABLE_NOTIFICATION_PRESENCE_CHECK and every push came back
 # "this terminal is active". No `cd`: the pane's shell is still in the directory the session
@@ -574,7 +578,7 @@ is_ultra_surface() {  # <workstream-or-routine name>
     return 1
 }
 
-# CoS mode trial (workstreams/switchboard-maintenance/2026-10-29-cos-latency.md): the CoS thread
+# CoS mode trial (docs/runbooks/cos-latency-trial.md): the CoS thread
 # alone launches at a lower mode for a dated window; LaunchPad, Comms Triage,
 # Routers and every worker stay on the ultra floor. The one knob is
 # system/config/router.yaml `cos_mode_trial:` (mode, start, end; calendar

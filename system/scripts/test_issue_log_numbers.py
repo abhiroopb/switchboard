@@ -82,7 +82,7 @@ class IssueLogNumbers(unittest.TestCase):
         self.assertTrue((self.tmp / "claims" / "workstreams__demo__2026-11-12-demo-issues.md" / "issue-4").is_dir())
 
     def test_the_real_windows_log_has_no_duplicates(self) -> None:
-        log = Path(__file__).resolve().parents[2] / "workstreams/switchboard-maintenance/2026-11-12-windows-cos-issues.md"
+        log = Path(__file__).resolve().parents[2] / "workstreams/switchboard-maintenance/2000-01-01-example-issues.md"
         if not log.is_file():
             self.skipTest("log not in this checkout")
         self.assertEqual(iln.duplicates(log.read_text(encoding="utf-8")), {})

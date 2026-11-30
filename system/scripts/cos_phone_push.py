@@ -27,9 +27,11 @@ the file at that path is read for the Follow-up line.
 
 Gates, in order (each decision is one line in .state/phone-push/decisions.jsonl):
   off       SWITCHBOARD_PHONE_PUSH=off in the environment or local/machines/<MACHINE>.env
+            (an unset switch means PUSH_DEFAULT)
   repeat    the same event already pushed or held (a report typed twice)
-  quiet     10 PM to 7 AM PT. Not queued and not replayed: the alerts stay in CoS, and a
-            held ask that quiet hours cut off goes to the missed log.
+  quiet     10 PM to 7 AM in SWITCHBOARD_TZ (America/Los_Angeles when unset); SWITCHBOARD_PHONE_PUSH_QUIET
+            sets other hours ("23-6") or turns them off. Not queued and not replayed: the
+            alerts stay in CoS, and a held ask that quiet hours cut off goes to the missed log.
   present   Windows saw keyboard or mouse input in the last 5 minutes and the screen is
             not locked (GetLastInputInfo; the wmux typing of a callback is not input).
             macOS reads HIDIdleTime. Elsewhere presence is unknown and nothing pushes.
@@ -42,8 +44,8 @@ Gates, in order (each decision is one line in .state/phone-push/decisions.jsonl)
             waits 10 minutes behind a done report.
   cued      CoS was told to push; the cue is saved under .state/phone-push/pending/.
 
-Flush at the window end (rt-000000000208: a Example Power ruling held at 3:16 PM
-PT was still unsent at 3:24 because no later callback came). A hold starts one detached timer
+Flush at the window end (rt-000000000208: a held ruling stayed unsent past its window
+because no later callback came). A hold starts one detached timer
 (`flush --at <window end>`), and every command-center tick runs `flush` as the backstop. When
 the window has ended with alerts held, the owner away, and no quiet hours, `flush` sends CoS
 one `[PHONE PUSH FLUSH]` line by cmux agent message (the next-up digest's path: hooks, never
@@ -101,6 +103,10 @@ from typing import Any
 
 SCRIPTS = Path(__file__).resolve().parent
 KILL_KEY = "SWITCHBOARD_PHONE_PUSH"
+# What an unset switch means. One line each, so a shared copy can ship them off (opt-in).
+PUSH_DEFAULT = "off"
+REMOTE_CONTROL_DEFAULT = "off"
+QUIET_KEY = "SWITCHBOARD_PHONE_PUSH_QUIET"   # "22-7" (the default), "off", or any "<start>-<end>" in whole hours
 AWAY_SECONDS = 300           # no laptop input for 5 minutes
 LOCKED_MIN_IDLE = 60         # a locked screen counts as away after one quiet minute
 WINDOW_SECONDS = 600         # at most one push per 10 minutes
@@ -109,7 +115,7 @@ FLUSH_GRACE_SECONDS = 5      # the timer wakes just after the window ends
 FLUSH_MAX_WAIT = WINDOW_SECONDS + 60
 FLUSH_TAG = "[PHONE PUSH FLUSH]"
 FLUSH_SENDER = "switchboard phone push"
-QUIET_START, QUIET_END = 22, 7   # 10 PM to 7 AM PT
+QUIET_START, QUIET_END = 22, 7   # 10 PM to 7 AM local time (SWITCHBOARD_TZ, else this machine's zone)
 MESSAGE_LIMIT = 190          # the tool asks for under 200 characters
 PENDING_TTL = timedelta(hours=2)
 SEEN_KEEP = 200
@@ -192,12 +198,58 @@ def parse_iso(raw: Any) -> datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
-def pacific(moment: datetime) -> datetime:
+DEFAULT_TZ = "America/Los_Angeles"   # the zone when SWITCHBOARD_TZ is unset, as in AGENTS.md's time rule
+
+
+def _zone() -> Any:
     try:
         from zoneinfo import ZoneInfo
-        return moment.astimezone(ZoneInfo("America/Los_Angeles"))
-    except Exception:  # no tz database: UTC minus 8 is close enough for quiet hours
+    except Exception:
+        return None
+    for name in ((os.environ.get("SWITCHBOARD_TZ") or "").strip(), DEFAULT_TZ):
+        if not name:
+            continue
+        try:
+            return ZoneInfo(name)
+        except Exception:
+            continue
+    return None
+
+
+def local_time(moment: datetime) -> datetime:
+    """The moment in the owner's zone: SWITCHBOARD_TZ when set and known, else America/Los_Angeles."""
+    zone = _zone()
+    if zone is None:  # no tz database: UTC minus 8 is close enough for quiet hours
         return moment.astimezone(timezone(timedelta(hours=-8)))
+    return moment.astimezone(zone)
+
+
+def zone_label(moment: datetime) -> str:
+    """'PT' for Pacific time, else the zone's own abbreviation (EST, CET) or nothing."""
+    local = local_time(moment)
+    if getattr(local.tzinfo, "key", "") == "America/Los_Angeles":
+        return "PT"
+    name = local.tzname() or ""
+    return name if 0 < len(name) <= 5 else ""
+
+
+def quiet_window(root: Path | None = None) -> tuple[int, int] | None:
+    """(start hour, end hour) of quiet hours, or None when SWITCHBOARD_PHONE_PUSH_QUIET=off."""
+    raw = os.environ.get(QUIET_KEY)
+    if raw is None and root is not None:
+        try:
+            sys.path.insert(0, str(root / "system" / "scripts"))
+            import machine_role  # noqa: PLC0415
+            raw = machine_role.value(QUIET_KEY)
+        except Exception:
+            raw = ""
+    raw = (raw or "").strip().lower()
+    if raw in {"off", "0", "false", "no", "none"}:
+        return None
+    match = re.fullmatch(r"(\d{1,2})\s*-\s*(\d{1,2})", raw)
+    if match and int(match.group(1)) < 24 and int(match.group(2)) < 24:
+        return int(match.group(1)), int(match.group(2))
+    return QUIET_START, QUIET_END
 
 
 def read_json(path: Path, default: Any) -> Any:
@@ -263,14 +315,14 @@ def setting(root: Path) -> str:
             raw = machine_role.value(KILL_KEY)
         except Exception:
             raw = ""
-    return (raw or "on").strip().lower()
+    return (raw or PUSH_DEFAULT).strip().lower()
 
 
 def enabled(root: Path) -> bool:
     return setting(root) not in {"off", "0", "false", "no"}
 
 
-def _switch(root: Path, key: str) -> str:
+def _switch(root: Path, key: str, default: str = "on") -> str:
     raw = os.environ.get(key)
     if raw is None:
         try:
@@ -279,7 +331,7 @@ def _switch(root: Path, key: str) -> str:
             raw = machine_role.value(key)
         except Exception:
             raw = ""
-    return (raw or "on").strip().lower()
+    return (raw or default).strip().lower()
 
 
 def override_missing(root: Path, env: Any = None) -> bool:
@@ -290,7 +342,7 @@ def override_missing(root: Path, env: Any = None) -> bool:
     every push since came back "this terminal is active"). False when Remote Control is off
     for CoS, because launches then leave the override out on purpose (cmux-helpers.sh)."""
     env = os.environ if env is None else env
-    if _switch(root, "SWITCHBOARD_COS_REMOTE_CONTROL") in {"off", "0", "false", "no"}:
+    if _switch(root, "SWITCHBOARD_COS_REMOTE_CONTROL", REMOTE_CONTROL_DEFAULT) in {"off", "0", "false", "no"}:
         return False
     return str(env.get(PRESENCE_ENV) or "").strip() != "1"
 
@@ -402,9 +454,17 @@ def session_start(session_id: str, root: Path | None = None) -> dict[str, Any]:
     return {"override_missing": True, "heal": started}
 
 
-def in_quiet_hours(moment: datetime) -> bool:
-    hour = pacific(moment).hour
-    return hour >= QUIET_START or hour < QUIET_END
+def in_quiet_hours(moment: datetime, root: Path | None = None) -> bool:
+    window = quiet_window(root)
+    if window is None:
+        return False
+    start, end = window
+    hour = local_time(moment).hour
+    if start == end:
+        return False
+    if start < end:
+        return start <= hour < end
+    return hour >= start or hour < end
 
 
 def _windows_presence() -> tuple[float | None, bool]:
@@ -703,7 +763,7 @@ def decide(prompt: str, session_id: str, root: Path | None = None) -> dict[str, 
         state["seen"] = dict(list(seen.items())[-SEEN_KEEP:])
         held = list(state.get("held") or [])
         decision: dict[str, Any] | None
-        if in_quiet_hours(moment):
+        if in_quiet_hours(moment, root):
             # Overnight alerts are never replayed as pushes; held asks go to the missed log instead.
             _drop_held(root, state, "held_quiet_hours", moment)
             decision = {**base, "decision": "quiet"} if event is not None else None
@@ -776,7 +836,7 @@ def hold_parked(line: str, root: Path | None = None) -> dict[str, Any]:
             return {"status": "repeat", **out}
         seen[event["key"]] = iso(moment)
         state["seen"] = dict(list(seen.items())[-SEEN_KEEP:])
-        if in_quiet_hours(moment):
+        if in_quiet_hours(moment, root):
             if event["kind"] != "done":
                 append_jsonl(state_dir(root) / "missed.jsonl", {"at": iso(moment), "kind": event["kind"],
                                                                "task": event["task"], "message": event["text"],
@@ -801,8 +861,8 @@ def window_end(state: dict[str, Any], kinds: list[str]) -> datetime | None:
     """When the push window ends for alerts of these kinds, or None with no push yet.
     Ten minutes after the last push, except that an ask (question, waiting, ruling, blocked,
     failed) waits only ASK_GAP_SECONDS after a finished-report push (q1 default (a),
-    rt-000000000208): the Example Power ruling held 2.5 minutes after a done push on
-    2026-11-15 pushes at once, and one held at +1 minute flushes at +2."""
+    rt-000000000208): a ruling 2.5 minutes after a done push pushes at once, and one
+    held at +1 minute flushes at +2."""
     last = parse_iso(state.get("last_push_at"))
     if last is None:
         return None
@@ -886,7 +946,7 @@ def flush_text(held: list[dict[str, Any]]) -> str:
     for i in order[:3]:
         item = held[i]
         stamp = parse_iso(item.get("at"))
-        when = f" ({pacific(stamp).strftime('%I:%M %p').lstrip('0')} PT)" if stamp else ""
+        when = f" ({local_time(stamp).strftime('%I:%M %p').lstrip('0')} {zone_label(stamp)})".replace(" )", ")") if stamp else ""
         named.append(f"{item.get('name') or 'A worker'} {LABELS.get(str(item.get('kind')), 'reported')}{when}")
     more = f"; plus {len(held) - 3} more" if len(held) > 3 else ""
     count = f"{len(held)} phone alert{'' if len(held) == 1 else 's'}"
@@ -945,7 +1005,7 @@ def flush(root: Path | None = None, at: datetime | None = None) -> dict[str, Any
             return {"status": "nothing-held"}
         ends = window_end(state, [str(h.get("kind")) for h in held])
         sent = parse_iso(state.get("flush_sent_at"))
-        if in_quiet_hours(moment):
+        if in_quiet_hours(moment, root):
             _drop_held(root, state, "held_quiet_hours", moment)
             out: dict[str, Any] = {"status": "quiet", "dropped": len(held)}
         elif ends and moment < ends:
@@ -1177,9 +1237,9 @@ def digest_line(root: Path | None = None, since: datetime | None = None) -> str:
     for row in rows:
         reasons[str(row.get("reason"))] = reasons.get(str(row.get("reason")), 0) + 1
     first = min((parse_iso(r.get("at")) for r in rows if parse_iso(r.get("at"))), default=since)
-    when = pacific(first).strftime("%I:%M %p").lstrip("0")
+    when = f"{local_time(first).strftime('%I:%M %p').lstrip('0')} {zone_label(first)}".rstrip()
     why = ", ".join(f"{k} {v}" for k, v in sorted(reasons.items()))
-    return (f"Phone push: {len(rows)} missed since {when} PT ({why}). "
+    return (f"Phone push: {len(rows)} missed since {when} ({why}). "
             f"Log: .state/phone-push/missed.jsonl")
 
 
@@ -1208,7 +1268,7 @@ def status(root: Path) -> dict[str, Any]:
     except OSError:
         recent = []
     moment = now_utc()
-    return {"setting": setting(root), "enabled": enabled(root), "quiet_hours": in_quiet_hours(moment),
+    return {"setting": setting(root), "enabled": enabled(root), "quiet_hours": in_quiet_hours(moment, root),
             "presence": presence(), "last_push_at": state.get("last_push_at"), "held": len(state.get("held") or []),
             "flush_sent_at": state.get("flush_sent_at"), "flush_timer": read_json(state_dir(root) / "flush-timer.json", {}),
             "recent": [json.loads(line) for line in recent if line.strip()]}

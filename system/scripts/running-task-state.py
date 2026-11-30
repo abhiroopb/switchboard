@@ -303,7 +303,7 @@ def clear_stall_marks(task: dict[str, Any]) -> None:
 # ruling (turn_wait.py, or a report-to-cos.sh --needs-ruling) gets `needs_ruling`, a
 # `needs_ruling_at` stamp and a "waiting on the owner: ..." summary. Until this fix
 # nothing ever cleared them: the switchboard port worker took the
-# owner's "go" by steer at about 4:35 PM PT and kept working, yet the digest and the
+# owner's "go" by steer and kept working, yet the digest and the
 # ledger listed it as waiting on the owner for hours, and the Obsidian note-link
 # worker's later done report was read back as a ruling because the
 # flag stuck. The wait ends on the first evidence the worker is running again:

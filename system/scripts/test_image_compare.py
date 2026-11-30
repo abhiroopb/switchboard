@@ -397,7 +397,7 @@ class ReviewSurfaceCompare(unittest.TestCase):
                   "today stop at locked. The folder is removed. The poster and report-to-cos.sh now clear a lock "
                   "folder that has no pid file once it is older than 2 minutes. The new test fails on the old "
                   "script, and the next-up test class passes 6 of 6. This is issue 32 in "
-                  "2026-11-12-windows-cos-issues.md.")
+                  "2000-01-01-example-issues.md.")
         self.assertEqual(review_surface.missing_image_links(report), [])
         self.assertEqual(review_surface.evaluate([report], status="done").image_unlinked, [])
         for text in ("The digest poster stopped at locked.",
@@ -410,16 +410,39 @@ class ReviewSurfaceCompare(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(review_surface.missing_image_links(text), [])
 
+    def test_a_rule_name_or_quoted_image_word_is_not_an_image(self):
+        # Naming a rule after an image word ("the headshot rule") refers to no image.
+        report = ("Left out as personal: the recipe jobs, the headshot rule, the banner guard and naming rule, "
+                  "rulings, task ids and real workstream names.")
+        self.assertEqual(review_surface.missing_image_links(report), [])
+        self.assertEqual(review_surface.evaluate([report], status="done").image_unlinked, [])
+        for text in ("The headshot rules stay personal.",
+                     "The screenshot check and the thumbnail-feature flag moved.",
+                     "Kept the headshot policy out of the kit.",
+                     "The check skipped ‘the headshot’ this time.",
+                     "The check skipped 'two screenshots' this time.",
+                     "The check skipped “the contact sheet” this time.",
+                     "The team's headshot rule stays in the local notes."):
+            with self.subTest(text=text):
+                self.assertEqual(review_surface.missing_image_links(text), [])
+        for text, found in (("The headshot is attached below.", ["headshot"]),
+                            ("The owner's two screenshots show the rule page.", ["screenshots"]),
+                            ("Two screenshots of the rule page are ready.", ["screenshots"]),
+                            # A rule noun on the next line is not a rule name.
+                            ("I updated the headshot\nRules unchanged", ["headshot"]),
+                            ("I updated the headshot - check it out", ["headshot"])):
+            with self.subTest(text=text):
+                self.assertEqual(review_surface.missing_image_links(text), found)
+
     def test_poster_without_an_image_file_is_not_an_image(self):
         # two done reports drew "Image not linked ("poster")".
         # The Reddit poster and the live digest poster.
-        reddit = ("Forum method: the poster didn't reinstall anything. They changed the app's "
-                  "privacy settings and loaded a small web app in developer mode, watching the screen through a "
-                  "phone camera. Ranked options are in the review note "
+        reddit = ("Forum method: the poster didn't reinstall anything. They changed one setting "
+                  "and restarted the app, then checked the result by hand. Ranked options are in the review note "
                   "2000-01-01-forum-method-and-ranked-options.md, which the skeptic reviewer checked.")
         digest = ("The seen check now finds a > box and needs its closing rule. **Dry run.** The live poster "
-                  "for Mon 10:00 AM PT, with the send stubbed, posted to workspace:358 by agent message. "
-                  "Nothing went out on Saturday. Review: 2026-11-12-windows-cos-issues.md, issue 44.")
+                  "for Mon 10:00 AM PT, with the send stubbed, posted to workspace:7 by agent message. "
+                  "Nothing went out on Saturday. Review: 2000-01-01-example-issues.md, issue 44.")
         for report in (reddit, digest):
             with self.subTest(report=report[:40]):
                 self.assertEqual(review_surface.missing_image_links(report), [])

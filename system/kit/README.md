@@ -53,7 +53,7 @@ Gives the clone's `HEAD` tree the public name with no source change: the names s
 
 ## Install tests
 
-A fresh-install test of the built clone clones it with `git clone --no-hardlinks` into scratch outside Dropbox (for example `%LOCALAPPDATA%\switchboard\worktrees\<task>\.amp\in\<task>\itest`). A plain local clone hard-links every git object, and Dropbox cannot sync a hard-linked file: all 1,868 objects in the synced switchboard clone showed as "give Dropbox permission" sync issues. The guardrail hook refuses the plain form, and `python3 system/scripts/dropbox_hardlinks.py scan|fix <path>` finds and splits existing links.
+A fresh-install test of the built clone clones it with `git clone --no-hardlinks` into a scratch folder outside any synced folder. A plain local clone hard-links every git object, and Dropbox cannot sync a hard-linked file: every object in a synced clone shows as a "give Dropbox permission" sync issue. The guardrail hook refuses the plain form, and `python3 system/scripts/dropbox_hardlinks.py scan|fix <path>` finds and splits existing links.
 
 ## First build
 

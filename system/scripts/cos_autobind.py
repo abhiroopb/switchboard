@@ -301,6 +301,8 @@ def bind(session_id: str, env: Mapping[str, str] | None = None, cwd: str | None 
 # a "bridge-session" record (and a "bridge_status" line) once Remote Control is on, and a
 # plain `claude --resume` of such a session turns it back on, so its records stay valid.
 
+# What an unset SWITCHBOARD_COS_REMOTE_CONTROL means; a shared copy ships it off (opt-in).
+REMOTE_CONTROL_DEFAULT = "off"
 RC_REMINDER = ("Remote Control is off in this CoS session, so the owner's phone cannot reach it. Add one "
                "line to the reply, after the rest: \"Remote Control is off here: type /rc once in this tab "
                "so your phone can reach CoS. It stays on after a wmux restart.\"")
@@ -316,7 +318,7 @@ def remote_control_on(transcript_path: str, env: Mapping[str, str]) -> bool | No
         switch = machine_role.value("SWITCHBOARD_COS_REMOTE_CONTROL", env)
     except Exception:
         switch = str(env.get("SWITCHBOARD_COS_REMOTE_CONTROL") or "")
-    if switch.strip().lower() in ("off", "0", "false", "no"):
+    if (switch.strip() or REMOTE_CONTROL_DEFAULT).lower() in ("off", "0", "false", "no"):
         return None
     if not transcript_path:
         return None

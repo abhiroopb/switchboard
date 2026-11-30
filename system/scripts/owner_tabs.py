@@ -528,7 +528,7 @@ def workstream_context_rel(root: Path, slug: str) -> str:
     A worker that archives its own workstream lands first, and the close-out line
     and result card are written on main after. Gitignored leftovers (private/,
     .signals/, inbox/) kept the old folder alive on main, so both writers made a
-    fresh stub CONTEXT.md there (example-tv and example-wifi,
+    fresh stub CONTEXT.md there (example-alpha and example-gamma,
     rt-00000000021b). When the live file is missing, the newest of
     _archive/<slug>/CONTEXT.md and _archive/<slug>-YYYY-MM-DD/CONTEXT.md wins."""
     live = f"workstreams/{slug}/CONTEXT.md"
@@ -596,7 +596,7 @@ def write_latest_results(root: Path, slug: str, task_id: str, card: str, when: d
 # CONTEXT.md was clean first; a file someone is mid-edit on is left alone. That
 # rule had no way back: once one commit failed (or a card landed while the file
 # was dirty), every later writer saw the file dirty and left its own line
-# uncommitted too. switchboard-maintenance/CONTEXT.md sat dirty from 2026-11-23 05:01Z
+# uncommitted too. switchboard-maintenance/CONTEXT.md sat dirty
 # with eight close-outs and five cards nobody committed. The
 # registry remembers the bytes switchboard itself left behind, so a file whose only
 # dirt is switchboard's own earlier write counts as clean and the next write commits
@@ -797,7 +797,7 @@ def _dirty(root: Path, rel: str) -> bool:
     repository stores LF (.gitattributes eol=lf) and git normalizes CRLF when it
     commits, so `git diff` sees no change, but `git status` lists the file. On
     Windows Python's write_text wrote every close-out and card with CRLF, so from
-    the 2026-11-26 00:54 PT card on, switchboard-maintenance/CONTEXT.md read as
+    one card on, switchboard-maintenance/CONTEXT.md read as
     mid-edit and the next close-out and card were left uncommitted. Writers now
     keep LF (newline=""), and this check ignores what is left of the old CRLF."""
     out = subprocess.run(["git", "-C", str(root), "status", "--porcelain", "--", rel], capture_output=True, text=True)

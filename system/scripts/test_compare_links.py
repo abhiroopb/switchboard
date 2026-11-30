@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare pages on Windows and under wmux.
 
-Two bugs, both found on the Example Boots page:
+Two bugs, both found on the Example Gear page:
 
 1. image_compare.py build wrote image paths with os.path.relpath and quote(),
    so on Windows every relative src was "..%5C..%5Cthursday%5Ca.jpg", which no
@@ -63,8 +63,8 @@ class _Vault(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="cmplinks-")).resolve()
         self.main = self.tmp / "vault"
         self.wt = self.tmp / "worktrees" / "rt-abc"
-        (self.main / "workstreams" / "boots" / "assets").mkdir(parents=True)
-        (self.wt / "workstreams" / "boots" / "assets").mkdir(parents=True)
+        (self.main / "workstreams" / "gear" / "assets").mkdir(parents=True)
+        (self.wt / "workstreams" / "gear" / "assets").mkdir(parents=True)
         # A linked git worktree of main, as dispatch.py makes it.
         (self.main / ".git" / "worktrees" / "rt-abc").mkdir(parents=True)
         (self.wt / ".git").write_text(f"gitdir: {(self.main / '.git' / 'worktrees' / 'rt-abc').as_posix()}\n")
@@ -89,14 +89,14 @@ class _Vault(unittest.TestCase):
         path.write_bytes(data)
         return path
 
-    def build(self, *paths: Path, slug: str = "duke") -> dict:
+    def build(self, *paths: Path, slug: str = "option") -> dict:
         return image_compare.build(image_compare.page_from_spec(
-            {"title": "Duke", "slug": slug, "workstream": "boots", "images": [{"path": str(p)} for p in paths]}))
+            {"title": "Option", "slug": slug, "workstream": "gear", "images": [{"path": str(p)} for p in paths]}))
 
 
 class RelativeSrcs(_Vault):
     def test_srcs_are_forward_slash_and_resolve_from_the_page(self):
-        a = self.img("workstreams/boots/assets/thursday/cav rich #1.jpg")
+        a = self.img("workstreams/gear/assets/day one/item #1.jpg")
         res = self.build(a)
         doc = Path(res["path"]).read_text(encoding="utf-8")
         self.assertNotIn("%5C", doc)
@@ -110,10 +110,10 @@ class RelativeSrcs(_Vault):
         self.assertTrue((page_dir / unquote(srcs[0])).resolve().samefile(a))
 
     def test_worktree_outside_main_maps_images_to_main(self):
-        a = self.img("workstreams/boots/assets/a.png")
+        a = self.img("workstreams/gear/assets/a.png")
         res = self.build(a)
-        self.assertEqual(res["images"][0]["path"], str(self.main / "workstreams/boots/assets/a.png"))
-        self.assertEqual(res["main_path"], str(self.main / "workstreams/boots/assets/compare" / Path(res["path"]).name))
+        self.assertEqual(res["images"][0]["path"], str(self.main / "workstreams/gear/assets/a.png"))
+        self.assertEqual(res["main_path"], str(self.main / "workstreams/gear/assets/compare" / Path(res["path"]).name))
         # The main page and the worktree page reach the image by the same short path.
         self.assertEqual(srcs_of(Path(res["path"]).read_text(encoding="utf-8"))[0][0], "../a.png")
 
@@ -127,7 +127,7 @@ class RelativeSrcs(_Vault):
     def test_another_drive_is_skipped_not_a_crash(self):
         with mock.patch.object(image_compare.os.path, "relpath", side_effect=ValueError("path is on mount 'D:'")):
             self.assertIsNone(image_compare.rel_src(Path("/x/a.png"), Path("/y")))
-            a = self.img("workstreams/boots/assets/a.png")
+            a = self.img("workstreams/gear/assets/a.png")
             res = self.build(a)
         srcs = srcs_of(Path(res["path"]).read_text(encoding="utf-8"))[0]
         self.assertTrue(all(s.startswith("file://") for s in srcs), srcs)
@@ -161,22 +161,22 @@ class CompareRel(unittest.TestCase):
 
 class BuildLink(_Vault):
     def test_file_mode_keeps_the_file_link(self):
-        res = self.build(self.img("workstreams/boots/assets/a.png"))
+        res = self.build(self.img("workstreams/gear/assets/a.png"))
         self.assertTrue(res["link"].startswith("[Compare 1 image](file://"), res["link"])
         self.assertEqual(res["url"], res["file_url"])
         self.assertFalse(self.main.joinpath(*rs.COMPARE_REGISTRY).exists())
 
     def test_each_page_gets_its_own_registry_file(self):
         os.environ["SWITCHBOARD_NOTE_LINK"] = "http"
-        a = self.build(self.img("workstreams/boots/assets/a.png"), slug="one")
-        b = self.build(self.img("workstreams/boots/assets/b.png"), slug="two")
+        a = self.build(self.img("workstreams/gear/assets/a.png"), slug="one")
+        b = self.build(self.img("workstreams/gear/assets/b.png"), slug="two")
         reg = self.main.joinpath(*rs.COMPARE_REGISTRY)
         self.assertEqual(sorted(f.stem for f in reg.glob("*.json")),
                          sorted(r["url"].rsplit("/", 1)[-1] for r in (a, b)))
 
     def test_wmux_gets_the_bridge_link_before_and_after_landing(self):
         os.environ["SWITCHBOARD_NOTE_LINK"] = "http"
-        res = self.build(self.img("workstreams/boots/assets/a.png"))
+        res = self.build(self.img("workstreams/gear/assets/a.png"))
         url = res["url"]
         self.assertRegex(url, r"^http://obsidian\.localhost:7472/c/[0-9a-f]{10}$")
         self.assertEqual(res["link"], f"[Compare 1 image]({url})")
@@ -199,23 +199,23 @@ class BuildLink(_Vault):
     def test_an_old_bridge_keeps_the_file_link(self):
         os.environ["SWITCHBOARD_NOTE_LINK"] = "http"
         with mock.patch.object(rs, "_NOTE_LINK_PROTOCOL", "4"):
-            res = self.build(self.img("workstreams/boots/assets/a.png"))
+            res = self.build(self.img("workstreams/gear/assets/a.png"))
         self.assertTrue(res["url"].startswith("file://"))
 
     def test_registry_cannot_point_outside_the_page_path(self):
-        rel = "workstreams/boots/assets/compare/p.html"
+        rel = "workstreams/gear/assets/compare/p.html"
         other = self.tmp / "elsewhere" / "secret.html"
         other.parent.mkdir()
         other.write_text("x")
         rs.register_compare_page(rel, other, self.main)
         self.assertIsNone(rs.compare_for_link_id(rs.compare_link_id(rel)))
-        bad_rel = "workstreams/boots/assets/p.html"
+        bad_rel = "workstreams/gear/assets/p.html"
         rs.register_compare_page(bad_rel, self.img(bad_rel, self.main), self.main)
         self.assertIsNone(rs.compare_for_link_id(rs.compare_link_id(bad_rel)))
         self.assertIsNone(rs.compare_for_link_id("../../etc"))
 
     def test_registry_needs_a_linked_worktree_of_main(self):
-        rel = "workstreams/boots/assets/compare/p.html"
+        rel = "workstreams/gear/assets/compare/p.html"
         # Same tail, but in a folder that is not a worktree of main (a Downloads copy, another repo).
         stray = self.img(rel, self.tmp / "Downloads" / "x", b"<p>x</p>")
         rs.register_compare_page(rel, stray, self.main)
@@ -236,14 +236,14 @@ class BuildLink(_Vault):
         self.assertFalse(rs.compare_image_ok(self.img("Notes/Sensitive/id.png", self.main), roots))
         self.assertFalse(rs.compare_image_ok(self.img(".git/x.png", self.main), roots))
         self.assertFalse(rs.compare_image_ok(self.img("x.png", self.tmp / "Downloads"), roots))
-        self.assertTrue(rs.compare_image_ok(self.img("workstreams/boots/assets/a.png", self.main), roots))
+        self.assertTrue(rs.compare_image_ok(self.img("workstreams/gear/assets/a.png", self.main), roots))
         self.assertTrue(rs.compare_image_ok(self.img(".amp/in/artifacts/a.png", self.main), roots))
 
 
 class ReportLinks(_Vault):
     def page(self) -> tuple[Path, str]:
         os.environ["SWITCHBOARD_NOTE_LINK"] = "http"
-        res = self.build(self.img("workstreams/boots/assets/a.png"), self.img("workstreams/boots/assets/b.png"))
+        res = self.build(self.img("workstreams/gear/assets/a.png"), self.img("workstreams/gear/assets/b.png"))
         landed = Path(res["main_path"])
         landed.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(res["path"], landed)
@@ -251,7 +251,7 @@ class ReportLinks(_Vault):
 
     def test_report_text_turns_the_file_link_into_the_bridge_link(self):
         landed, url = self.page()
-        text = f"Two boots. [Compare 2 images]({image_compare.file_url(landed)}) then /x/a.png"
+        text = f"Two items. [Compare 2 images]({image_compare.file_url(landed)}) then /x/a.png"
         out = rs.report_text(text, link_mode="landing")
         self.assertIn(f"[Compare 2 images]({url})", out.splitlines())
         self.assertNotIn("compare/", out.replace(url, ""))
@@ -277,7 +277,7 @@ class OpenUnderWmux(_Vault):
     def test_wmux_panel_gets_the_bridge_link(self):
         os.environ.update(SWITCHBOARD_NOTE_LINK="http", SWITCHBOARD_OPEN_VIA="wmux")
         os.environ.pop("IMAGE_COMPARE_OPEN_DISABLED")
-        res = self.build(self.img("workstreams/boots/assets/a.png"))
+        res = self.build(self.img("workstreams/gear/assets/a.png"))
         seen: list = []
         with mock.patch.object(image_compare, "_cmux_bin", return_value=None), \
                 mock.patch.object(image_compare.sys, "platform", "win32"), \
@@ -290,14 +290,14 @@ class OpenUnderWmux(_Vault):
 
     def test_unopened_page_line_names_the_clickable_link(self):
         os.environ["SWITCHBOARD_NOTE_LINK"] = "http"
-        res = self.build(self.img("workstreams/boots/assets/a.png"))
+        res = self.build(self.img("workstreams/gear/assets/a.png"))
         out = image_compare.open_page(res["path"], cwd=self.wt)
         self.assertEqual(out["line"], f"Page: {res['url']}")
         self.assertEqual(out["path"], res["path"])
 
     def test_open_report_finds_the_bridge_link(self):
         os.environ.update(SWITCHBOARD_NOTE_LINK="http")
-        res = self.build(self.img("workstreams/boots/assets/a.png"))
+        res = self.build(self.img("workstreams/gear/assets/a.png"))
         with mock.patch.object(image_compare, "open_page", side_effect=lambda t, **k: {"opened": True, "t": t}) as op:
             image_compare.open_report_pages(f"[Compare 1 image]({res['url']})")
         self.assertEqual([c.args[0] for c in op.call_args_list], [res["path"]])
@@ -328,7 +328,7 @@ class BridgeServesComparePages(_Vault):
             return exc.code, "", dict(exc.headers)
 
     def test_serves_the_page_with_images_inlined_and_locked_down(self):
-        res = self.build(self.img("workstreams/boots/assets/a.png"))
+        res = self.build(self.img("workstreams/gear/assets/a.png"))
         link_id = res["url"].rsplit("/", 1)[-1]
         code, body, headers = self.get(f"/c/{link_id}")
         self.assertEqual(code, 200)
@@ -342,48 +342,48 @@ class BridgeServesComparePages(_Vault):
         self.assertGreaterEqual(int(self.get("/health")[2].get(nl.PROTOCOL_HEADER)), 5)
 
     def test_never_inlines_a_file_that_is_not_an_image(self):
-        secret = self.img("workstreams/boots/secret.txt", self.main, b"top secret")
-        page = self.main / "workstreams/boots/assets/compare/p.html"
+        secret = self.img("workstreams/gear/secret.txt", self.main, b"top secret")
+        page = self.main / "workstreams/gear/assets/compare/p.html"
         page.parent.mkdir(parents=True)
         page.write_text(f'<img src="{image_compare.file_url(secret)}">', encoding="utf-8")
-        code, body, _ = self.get("/c/" + rs.compare_link_id("workstreams/boots/assets/compare/p.html"))
+        code, body, _ = self.get("/c/" + rs.compare_link_id("workstreams/gear/assets/compare/p.html"))
         self.assertEqual(code, 200)
         self.assertNotIn("data:", body)
         self.assertNotIn("dG9wIHNlY3JldA", body)
 
     def test_inlines_only_vault_images_outside_sensitive_folders(self):
-        inside = self.img("workstreams/boots/assets/ok.png", self.main)
+        inside = self.img("workstreams/gear/assets/ok.png", self.main)
         sensitive = self.img("notes/sensitive/passport.png", self.main)
         outside = self.img("scan.png", self.tmp / "Downloads")
-        page = self.main / "workstreams/boots/assets/compare/p.html"
+        page = self.main / "workstreams/gear/assets/compare/p.html"
         page.parent.mkdir(parents=True)
         page.write_text("".join(f'<img src="{image_compare.file_url(p)}">' for p in (inside, sensitive, outside)),
                         encoding="utf-8")
-        code, body, _ = self.get("/c/" + rs.compare_link_id("workstreams/boots/assets/compare/p.html"))
+        code, body, _ = self.get("/c/" + rs.compare_link_id("workstreams/gear/assets/compare/p.html"))
         self.assertEqual(code, 200)
         self.assertEqual(body.count("data:image/png;base64,"), 1)
         self.assertIn(image_compare.file_url(sensitive), body)
         self.assertIn(image_compare.file_url(outside), body)
 
     def test_inlining_stops_at_the_page_cap(self):
-        a = self.img("workstreams/boots/assets/a.png", self.main)
-        b = self.img("workstreams/boots/assets/b.png", self.main)
-        page = self.main / "workstreams/boots/assets/compare/p.html"
+        a = self.img("workstreams/gear/assets/a.png", self.main)
+        b = self.img("workstreams/gear/assets/b.png", self.main)
+        page = self.main / "workstreams/gear/assets/compare/p.html"
         page.parent.mkdir(parents=True)
         page.write_text(f'<img src="{image_compare.file_url(a)}"><img src="{image_compare.file_url(b)}">', encoding="utf-8")
         with mock.patch.object(nl, "COMPARE_MAX_BYTES", len(PNG) + 1):
-            body = self.get("/c/" + rs.compare_link_id("workstreams/boots/assets/compare/p.html"))[1]
+            body = self.get("/c/" + rs.compare_link_id("workstreams/gear/assets/compare/p.html"))[1]
         self.assertEqual(body.count("data:image/png;base64,"), 1)
 
     def test_unknown_and_non_compare_pages_are_404(self):
-        other = self.main / "workstreams/boots/assets/app.html"
+        other = self.main / "workstreams/gear/assets/app.html"
         other.write_text("<p>app</p>", encoding="utf-8")
-        self.assertEqual(self.get("/c/" + rs.compare_link_id("workstreams/boots/assets/app.html"))[0], 404)
+        self.assertEqual(self.get("/c/" + rs.compare_link_id("workstreams/gear/assets/app.html"))[0], 404)
         self.assertEqual(self.get("/c/0000000000")[0], 404)
         self.assertEqual(self.get("/c/../../etc/passwd")[0], 404)
 
     def test_cross_site_and_rebinding_are_refused(self):
-        res = self.build(self.img("workstreams/boots/assets/a.png"))
+        res = self.build(self.img("workstreams/gear/assets/a.png"))
         path = "/c/" + res["url"].rsplit("/", 1)[-1]
         self.assertEqual(self.get(path, {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate",
                                          "Sec-Fetch-Dest": "document"})[0], 403)

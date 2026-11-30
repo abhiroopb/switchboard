@@ -43,10 +43,10 @@ pane for its tab (cached per session), and session-start writes CMUX_WORKSPACE_I
 CLAUDE_ENV_FILE for every non-worker wmux session, so its Bash calls (cos-phase0.sh,
 ask-cos.sh) find their tab.
 
-Phone push (the owner's ruling q1 (b)): on a CoS user-prompt-submit, a callback line
-goes through system/scripts/cos_phone_push.py, which may add one cue telling CoS to call
-PushNotification (owner asks and finished reports, laptop idle 5 minutes, never 10 PM to 7 AM PT,
-one push per 10 minutes). The bridge Stop step (hooks/phone-push-gate.ts) checks the cue was acted on.
+Phone push (opt-in, SWITCHBOARD_PHONE_PUSH=on; docs/profiles.md): on a CoS user-prompt-submit, a
+callback line goes through system/scripts/cos_phone_push.py, which may add one cue telling CoS to
+call PushNotification (owner asks and finished reports, keyboard idle 5 minutes, never in quiet
+hours, one push per 10 minutes). The bridge Stop step (hooks/phone-push-gate.ts) checks the cue was acted on.
 
 Kill switch: ~/.claude/switchboard-plugin-config.json {"surface-context.disabled": true};
 {"cos-autobind.disabled": true} turns off the first-prompt binding alone;

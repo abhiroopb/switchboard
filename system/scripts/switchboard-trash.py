@@ -53,6 +53,8 @@ the path is longer than MAX_PATH, and on network or removable drives. So the
 helper checks each of those first. Any check that fails, any PowerShell error,
 or a source that still exists afterward means: nothing is deleted, the helper
 prints why, logs action "failed", and exits 1 so the caller asks the owner.
+A move refused because another program has something inside the target open is
+retried, whole, for up to SWITCHBOARD_TRASH_BUSY_WAIT_S seconds (default 20); see BUSY_WAIT_S.
 Each "trashed" log row has a trashed_via field: recycle-bin, folder, macos-trash.
 
 Env: SWITCHBOARD_TRASH_LOG (log path), SWITCHBOARD_TRASH_DIR (fallback Trash folder; when
@@ -72,6 +74,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -449,6 +452,58 @@ def _recycle_refusal(path: str) -> str | None:
     return None
 
 
+# Two Recycle Bin refusals mean another program has something inside the target open:
+# "This function is not supported on this system" for a folder held open (a folder
+# watcher, search indexer, or antivirus scan), and "The system call level is not
+# correct" for an open file or a process whose working folder is inside. Those holders
+# usually let go within seconds, so these two messages are retried, whole, for a short
+# wait; any other error fails at once.
+BUSY_WAIT_S = 20                # total wait; SWITCHBOARD_TRASH_BUSY_WAIT_S overrides
+BUSY_PAUSES_S = (1, 2, 3, 5)    # then 5 s each until the wait runs out
+BUSY_REFUSAL = re.compile(r"not supported on this system|system call level is not correct", re.I)
+
+
+WAIT_MAX_S = 1800              # the override is capped: an rm never waits more than 30 minutes
+
+
+def _wait_s(name: str, default: float) -> float:
+    try:
+        value = float(os.environ.get(name, default))
+    except ValueError:
+        return float(default)
+    return min(max(0.0, value), WAIT_MAX_S) if value == value else float(default)   # NaN: default
+
+
+def _busy_wait_s() -> float:
+    return _wait_s("SWITCHBOARD_TRASH_BUSY_WAIT_S", BUSY_WAIT_S)
+
+
+def _top_names(path: str) -> set[str] | None:
+    """Names directly inside a folder, to tell a refused move from a partial one."""
+    try:
+        return set(os.listdir(path)) if os.path.isdir(path) and not os.path.islink(path) else None
+    except OSError:
+        return None
+
+
+def _recycle_once(exe: str, target: str) -> None:
+    """One Recycle Bin call for the whole path. Raises TrashUnavailable when it did not go."""
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        result = subprocess.run(
+            [exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", RECYCLE_PS],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120,
+            env={**os.environ, "SWITCHBOARD_TRASH_TARGET": target}, creationflags=flags)
+    except (OSError, subprocess.SubprocessError, UnicodeError) as error:
+        raise TrashUnavailable(f"powershell.exe failed ({error})") from error
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip().splitlines()
+        raise TrashUnavailable(f"powershell.exe exited {result.returncode}" + (f": {detail[0]}" if detail else ""))
+    if os.path.lexists(target):
+        raise TrashUnavailable("the path still exists after the move")
+
+
+
 # Reserved device names. Git Bash turns a /dev/null argument to a native program into
 # `nul`, and Win32 reads `<cwd>\nul` as the NUL device, so `rm -rf /dev/null` looked like
 # a file that existed and the Recycle Bin checks failed on the device. A real file with
@@ -585,20 +640,43 @@ def _recycle_bin_plain(target: str, checked: bool = False) -> str:
     exe = _powershell_exe()
     if not exe:
         raise TrashUnavailable("powershell.exe was not found")
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    try:
-        result = subprocess.run(
-            [exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", RECYCLE_PS],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120,
-            env={**os.environ, "SWITCHBOARD_TRASH_TARGET": target}, creationflags=flags)
-    except (OSError, subprocess.SubprocessError) as error:
-        raise TrashUnavailable(f"powershell.exe failed ({error})") from error
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout or "").strip().splitlines()
-        raise TrashUnavailable(f"powershell.exe exited {result.returncode}" + (f": {detail[0]}" if detail else ""))
-    if os.path.lexists(target):
-        raise TrashUnavailable("the path still exists after the move")
-    return "the Windows Recycle Bin"
+    pauses = BUSY_PAUSES_S
+    before = _top_names(target)
+    wait = _busy_wait_s()
+    started = time.monotonic()
+    tries = 0
+    while True:
+        tries += 1
+        try:
+            _recycle_once(exe, target)
+            break
+        except TrashUnavailable as error:
+            if not os.path.lexists(target):
+                raise   # gone after all: a moved-but-reported-failed item is not retried
+            now = _top_names(target)
+            gone = len(before - (now or set())) if before is not None else 0
+            if gone:   # a name an editor or sync tool added (a conflicted copy, a lock file) is not a partial move
+                raise TrashUnavailable(f"{error}; partly moved: {gone} of {len(before)} top-level items are in the "
+                                       "Recycle Bin and the rest is still in place") from error
+            # Only "something inside is open" is worth a retry. The messages are English; on
+            # another Windows language they never match, so nothing is retried there.
+            if not BUSY_REFUSAL.search(str(error)):
+                raise
+            waited = time.monotonic() - started
+            pause = min(pauses[min(tries - 1, len(pauses) - 1)], wait - waited)
+            if pause <= 0:
+                raise TrashUnavailable(
+                    f"{error}; another program still had a file or folder inside it open after {tries} tries over "
+                    f"{int(waited)} s (a folder watcher, editor, search indexer, antivirus scan, or a shell whose "
+                    "working folder is inside): close it and try again") from error
+            if tries == 1:
+                print(f"switchboard-trash: another program has something open in "
+                      f"{target}; retrying the whole-folder Recycle Bin move for up to {int(wait)} s", file=sys.stderr)
+            time.sleep(pause)
+            reason = _recycle_refusal(target)   # the tree can grow while we wait: check size and paths again
+            if reason:
+                raise TrashUnavailable(f"{reason} (checked again before retry {tries + 1})") from error
+    return "the Windows Recycle Bin" + (f" (after {tries} tries while another program let go of it)" if tries > 1 else "")
 
 
 def _move(path: str) -> tuple[str, str]:

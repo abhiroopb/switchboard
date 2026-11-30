@@ -154,10 +154,8 @@ def awake_working_seconds(alarm: dict[str, Any], anchor: str, since: datetime, c
     """(awake, skipped) working seconds since the digest's last post, counting only
     time the command-center loop was running.
 
-    the laptop slept from Sun Nov 15 6:19 PM PT to
-    Fri Nov 20 11:24 AM PT, so no tick ran Mon to Thu and the digest could not post.
-    The alarm still counted those four days as working time and called the digest 4.4,
-    then 5.0, working days stale. The loop ticks every 10 minutes, so a gap longer than
+    A machine that sleeps for days runs no tick, so the digest cannot post. The alarm
+    used to count those days as working time and call the digest days stale. The loop ticks every 10 minutes, so a gap longer than
     `max_gap` between two signs of life means it was not running: asleep, shut down,
     or the scheduler stopped. That gap is skipped, not counted.
 

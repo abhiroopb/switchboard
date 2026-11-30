@@ -31,8 +31,8 @@ def main_checkout(path: Path) -> Path:
     <main>/.git; in the main checkout it is ./.git. Non-git paths come back as-is.
 
     Answers are kept for the life of the process: owner_action_capture.py asked 28 times per
-    command-center tick, one git start each, and every start leaks kernel objects on the
-    Windows laptop. A failed probe is not kept."""
+    command-center tick, one git start each, and every program start is expensive on
+    Windows. A failed probe is not kept."""
     key = str(path)
     cached = _MAIN_CACHE.get(key)
     if cached is not None:

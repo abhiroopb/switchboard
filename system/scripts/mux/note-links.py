@@ -1139,7 +1139,7 @@ class Handler(BaseHTTPRequestHandler):
 
 # How long ensure waits on a server that holds the port but did not answer the short
 # probe. Windows trims an idle server's memory, so its first request after a quiet
-# spell took 5 to 18 s on the owner's laptop under memory pressure.
+# spell can take 5 to 18 s under memory pressure.
 SLOW_ANSWER_SECONDS = 30.0
 
 
@@ -1270,7 +1270,7 @@ def ensure(p: int) -> int:
     kwargs: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": server_log(), "close_fds": True}
     if os.name == "nt":
         # A hidden console its children share (DETACHED_PROCESS left git without one
-        # and every request stalled; see commit 920479f).
+        # and every request stalled).
         kwargs["creationflags"] = 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
     else:
         kwargs["start_new_session"] = True

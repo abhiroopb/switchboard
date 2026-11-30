@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """emit-workspace-update.py --close-workspace when the tab is already gone.
 
-The example-tv close-out raised "Failed to close
+The example-alpha close-out raised "Failed to close
 the workspace" after a done update whose tab no longer existed. A tab that is
 absent from a readable cmux listing now counts as closed; an unreadable listing
 or a tab that is still listed stays a failure. Hermetic: subprocess.run is
@@ -22,7 +22,7 @@ SPEC = importlib.util.spec_from_file_location("emit_workspace_update", SCRIPT)
 emit = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(emit)
 
-LISTING_WITH_TAB = "  workspace:7  📁 Example TV\n* workspace:9  🧭 CoS [selected]\n"
+LISTING_WITH_TAB = "  workspace:7  📁 Example Alpha\n* workspace:9  🧭 CoS [selected]\n"
 LISTING_WITHOUT_TAB = "* workspace:9  🧭 CoS [selected]\n"
 
 
@@ -66,7 +66,7 @@ class CloseMissingTabTest(unittest.TestCase):
     def close(self, run, workspace_ref: str = "", explicit: bool = True) -> bool:
         with mock.patch.object(emit.subprocess, "run", side_effect=run),                 mock.patch.object(emit, "should_keep_workstream_open", return_value=False):
             return emit.maybe_close_waiting_workspace(
-                self.repo, "workstream:example-tv", "done", close_workspace=explicit, workspace_ref=workspace_ref,
+                self.repo, "workstream:example-alpha", "done", close_workspace=explicit, workspace_ref=workspace_ref,
             )
 
     def test_no_tab_in_readable_listing_counts_as_closed(self) -> None:
@@ -77,9 +77,9 @@ class CloseMissingTabTest(unittest.TestCase):
 
     def test_lookup_miss_with_renamed_tab_still_listed_stays_a_failure(self) -> None:
         # The title match missed (renamed tab, new prefix), but a line still names it.
-        run, _ = fake_run(listing="  workspace:7  🔥 P0 · Example TV (old)\n" + LISTING_WITHOUT_TAB)
+        run, _ = fake_run(listing="  workspace:7  🔥 P0 · Example Alpha (old)\n" + LISTING_WITHOUT_TAB)
         self.assertFalse(self.close(run))
-        run, _ = fake_run(listing="  workspace:7  example-tv scratch\n")
+        run, _ = fake_run(listing="  workspace:7  example-alpha scratch\n")
         self.assertFalse(self.close(run))
 
     def test_implicit_close_with_no_tab_stays_quiet(self) -> None:
@@ -138,12 +138,12 @@ find_workspace_ref_for_source_key_in_listing() {
     def gone(self, listing: str, fail: bool = False) -> bool:
         env = {"FAKE_LISTING": listing, **({"FAKE_FAIL": "1"} if fail else {})}
         with mock.patch.dict(emit.os.environ, env):
-            return emit.workstream_tab_gone(self.repo, "example-tv")
+            return emit.workstream_tab_gone(self.repo, "example-alpha")
 
     def test_snippet(self) -> None:
         self.assertTrue(self.gone("* workspace:9  CoS"))
-        self.assertFalse(self.gone("  workspace:7  example-tv\n* workspace:9  CoS"))
-        self.assertFalse(self.gone("  workspace:7  Example TV renamed"))
+        self.assertFalse(self.gone("  workspace:7  example-alpha\n* workspace:9  CoS"))
+        self.assertFalse(self.gone("  workspace:7  Example Alpha renamed"))
         self.assertFalse(self.gone("", fail=True))
 
 

@@ -83,7 +83,7 @@ class _Vault(unittest.TestCase):
         path.write_bytes(PNG)
         return path
 
-    def build(self, slug: str = "boots-compare", workstream: str = "boots") -> dict:
+    def build(self, slug: str = "gear-compare", workstream: str = "gear") -> dict:
         a = self.img(f"workstreams/{workstream}/assets/shots/official-01.png")
         b = self.img(f"workstreams/{workstream}/assets/shots/after-01.png")
         c = self.img(f"workstreams/{workstream}/assets/shots/player.png")
@@ -116,16 +116,16 @@ class BuildWritesTheNote(_Vault):
         self.assertIn("> [!note] Read first\n> - Compare layout, not content.", text)
         # One table row of embeds for the group, by vault-relative path.
         self.assertIn("| Official | After |", text)
-        self.assertIn("| ![[workstreams/boots/assets/shots/official-01.png]] | "
-                      "![[workstreams/boots/assets/shots/after-01.png]] |", text)
+        self.assertIn("| ![[workstreams/gear/assets/shots/official-01.png]] | "
+                      "![[workstreams/gear/assets/shots/after-01.png]] |", text)
         self.assertIn("| new nav |", text)
-        self.assertIn("![[workstreams/boots/assets/shots/player.png]]", text)
+        self.assertIn("![[workstreams/gear/assets/shots/player.png]]", text)
         self.assertNotIn(str(self.wt), text.split("## Each image")[0])
         self.assertNotIn("\\", text.split("## Each image")[0])
 
     def test_links_before_and_after_landing(self):
         res = self.build()
-        uri = "obsidian://open?vault=switchboard&file=workstreams/boots/assets/compare/" + Path(res["path"]).stem
+        uri = "obsidian://open?vault=switchboard&file=workstreams/gear/assets/compare/" + Path(res["path"]).stem
         self.assertEqual(res["obsidian_uri"], uri)
         # The note is where the page lands, so main_link names it now...
         self.assertEqual(res["main_link"], f"[Compare 3 images]({uri})")
@@ -141,15 +141,15 @@ class BuildWritesTheNote(_Vault):
     def test_dot_folder_images_embed_by_file_path(self):
         hidden = self.img(".amp/in/rt-abc/shot.png", self.main)
         res = image_compare.build(image_compare.page_from_spec(
-            {"title": "Hidden", "workstream": "boots", "images": [{"path": str(hidden)}]}))
+            {"title": "Hidden", "workstream": "gear", "images": [{"path": str(hidden)}]}))
         text = Path(res["note"]).read_text(encoding="utf-8")
         self.assertNotIn("![[.amp", text)
         self.assertIn("](file:///", text)
 
     def test_a_name_a_wikilink_cannot_carry_gets_a_relative_embed(self):
-        odd = self.img("workstreams/boots/assets/shots/take #1 [final].png")
+        odd = self.img("workstreams/gear/assets/shots/take #1 [final].png")
         res = image_compare.build(image_compare.page_from_spec(
-            {"title": "Odd", "workstream": "boots", "images": [{"path": str(odd)}]}))
+            {"title": "Odd", "workstream": "gear", "images": [{"path": str(odd)}]}))
         text = Path(res["note"]).read_text(encoding="utf-8")
         self.assertIn("![](../shots/take%20%231%20%5Bfinal%5D.png)", text)
         self.assertNotIn("![[", text)
@@ -180,7 +180,7 @@ class NoteFromExistingPage(_Vault):
         out = image_compare.note_for_page(Path(res["path"]))
         self.assertFalse(out["written"])
         self.assertEqual(note.read_text(encoding="utf-8"), "hand edited")
-        other = self.wt / "workstreams/boots/assets/compare/other.html"
+        other = self.wt / "workstreams/gear/assets/compare/other.html"
         other.write_text("<html><body>not a compare page</body></html>", encoding="utf-8")
         self.assertEqual(image_compare.note_for_page(other)["reason"], "not an image_compare page")
 
@@ -318,7 +318,7 @@ class BridgeOpensTheNote(_Vault):
         self.land(res)
         code, _, headers = self.get(f"/c/{link_id}")
         self.assertEqual(code, 303)
-        rel_note = "workstreams/boots/assets/compare/" + Path(res["note"]).name
+        rel_note = "workstreams/gear/assets/compare/" + Path(res["note"]).name
         self.assertEqual(self.opened, [rel_note])
         self.assertTrue(headers["Location"].startswith("/view?file="))
 

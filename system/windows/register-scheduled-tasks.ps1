@@ -120,8 +120,8 @@ $Jobs = @(
   @{ Label = "com.switchboard.cmux-closed-workspaces"; Cmd = "python3 daemon/cmux-closed-workspaces.py";          Log = "system/logs/cmux-closed-workspaces.log";    Kind = "daemon" },
   @{ Label = "com.switchboard.log-rotate";             Cmd = "bash system/scripts/rotate-logs.sh";                Log = "system/logs/rotate-logs-launchd.log";       Kind = "daily";   At = "03:30" },
   # Runs only while signed in, and Task Scheduler never catches up a start it skipped
-  # because nobody was: a Windows Update restart at 13:46 left no one signed
-  # in until the next afternoon, and that night got no copy. So it also runs 10 minutes
+  # because nobody was: a restart that leaves no one signed in overnight skips
+  # that night's copy. So it also runs 10 minutes
   # after each sign-in (once the desktop and Dropbox are up), and --if-due makes either
   # trigger a no-op when today's full copy exists or a run is going.
   @{ Label = "com.switchboard.local-backup";           Cmd = "python3 system/scripts/local_backup.py run --if-due"; Log = "system/logs/local-backup.log";            Kind = "daily";   At = "02:30"; CatchUpAtLogOn = "PT10M" },

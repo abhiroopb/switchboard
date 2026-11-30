@@ -1556,7 +1556,7 @@ class Shim:
     # Claude Code 2.1.332 draws the effort level inside the composer's top rule
     # (`──────…── ◉ xhigh · /effort ─`, rt-00000000020a). A rule of bare `─`
     # only read every CoS screen as "no Claude composer", so worker questions, report
-    # callbacks and flush lines were all refused from about 3:30 PM PT. A rule is ten or
+    # callbacks and flush lines were all refused. A rule is ten or
     # more `─`, optionally followed by one short label and a closing run of `─`.
     COMPOSER_RULE = re.compile(r"^\s*─{10,}(?:[^─\n]{1,60}─+)?\s*$")
     COMPOSER_HINTS = (re.compile(r'^\s*Try "[^"]*"\s*$'), re.compile(r"^\s*Press up to edit queued messages\s*$"))
@@ -1951,7 +1951,7 @@ class Shim:
         """The screen above the live Claude composer (all of it when none shows). The
         prompt mark is the one composer() reads, `❯` or a plain `>`: this check took
         only `❯`, so on the Windows CoS, which draws `>`, a report left unsent in the box
-        counted as seen on screen. The 2026-11-20 digest-stale alert was marked delivered
+        counted as seen on screen. A digest-stale alert was marked delivered
         that way and then read as an owner draft that held every digest that afternoon."""
         lines = screen.splitlines()
         top = bottom = None

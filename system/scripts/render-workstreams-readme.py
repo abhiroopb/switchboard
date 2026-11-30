@@ -97,14 +97,14 @@ def collect_metadata(repo_root: Path) -> tuple[list[dict[str, str]], list[str]]:
 
     Two more cases:
     - An archive folder that exists only on main is always listed, even when an
-      active workstream shares its name. The example-tv close-out dropped the
-      untracked Nov 13 `_archive/example-sync` because a newer `example-sync` was
+      active workstream shares its name. The example-alpha close-out dropped the
+      an untracked `_archive/example-epsilon` because a newer `example-epsilon` was
       active in its worktree. Only an archive folder that is tracked at the
       branch base and missing from the worktree (the branch un-archived it) is
       left out.
     - A tracked workstream that main's working tree has deleted without a
       commit, and that this branch left untouched, follows main: the row is
-      dropped. The example-wifi close-out re-added example-scans that way, because
+      dropped. The example-gamma close-out re-added example-delta that way, because
       a worktree branches from HEAD and still holds the deleted files.
     "Tracked" means at the branch base (merge-base with main), never main's
     current HEAD, which moves while a task runs."""

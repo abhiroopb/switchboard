@@ -262,13 +262,11 @@ TOPIC_SAFE_FRAGMENTS = {"design", "file", "tab", "sharing"}
 # "a Google Doc" names the carrier, not the topic. An explicit name keeps them.
 #
 # An explicit name (--name, a "Workstream: <slug>" line) is refused as a URL only for what a
-# web address has. The owner, after slack-archives-cleanup and docs-view-redesign
-# were refused on slug-form heuristics: "I dont think they should fail, a web address has .com
-# or www". So a raw explicit name fails only on a scheme (http:// or https://), "www" as a
+# web address has, never on slug-form heuristics. So a raw explicit name fails only on a scheme (http:// or https://), "www" as a
 # word, a dotted domain (a dot followed by a letter, as in .com, .ai, .so, .app), or a URL
 # query or path character (? = & / #). Slug-form words never fail it: slack-archives-cleanup,
 # docs-view-redesign, docs-google, github-pull, linear-app, and notion-so are names. That
-# also refuses CI/CD pipeline and Claude.ai rollout, which passed before this ruling.
+# also refuses CI/CD pipeline and Claude.ai rollout.
 EXPLICIT_URL_SHAPES = (
     ("a URL scheme", re.compile(r"https?://", re.IGNORECASE)),
     ("the word www", re.compile(r"(?<![a-z0-9])www(?![a-z0-9])", re.IGNORECASE)),
@@ -276,8 +274,8 @@ EXPLICIT_URL_SHAPES = (
     ("a URL query or path character", re.compile(r"[?=&/#]")),
 )
 
-# Words no workstream name may hold, matched as whole words in the slug (the owner,
-# employer names stay out of workstream names). The tracked list ships with
+# Words no workstream name may hold, matched as whole words in the slug (employer names stay
+# out of workstream names). The tracked list ships with
 # the kit and holds only generic entries; words specific to one owner go in the gitignored
 # local list. Both are read, one word per line, "#" starts a comment. An explicit name that
 # holds one is refused with the word named; a name derived from free text drops the word.
@@ -843,7 +841,7 @@ def main() -> int:
     archived = WORKSTREAMS_DIR / "_archive" / slug
     if not (folder / "CONTEXT.md").is_file() and (archived / "CONTEXT.md").is_file():
         # An archived workstream is never scaffolded a second time beside its archive
-        # (example-list, 07ac875). dispatch.py restores it on "archived": true
+        # (example-list). dispatch.py restores it on "archived": true
         # (workstream_archive.py restore); nothing is written here.
         result = {"slug": slug, "name": read_existing_name(archived) or name, "name_quality": quality,
                   "emoji": read_existing_emoji(archived), "path": str(archived), "created": False,

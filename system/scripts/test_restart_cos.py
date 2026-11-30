@@ -109,6 +109,7 @@ else:
 
 def helper(expr: str, **env: str) -> str:
     base = {k: v for k, v in os.environ.items() if not k.startswith(("SWITCHBOARD_COS", "SWITCHBOARD_PHONE", "CMUX", "WMUX"))}
+    base.update({"COS_REMOTE_CONTROL_DEFAULT": "on", "COS_PHONE_PUSH_DEFAULT": "on"})   # a shared copy ships them off
     base.update({"SWITCHBOARD_TEST_SANDBOX": "1", "SWITCHBOARD_AGENT": "claude", "REPO_ROOT": str(ROOT).replace("\\", "/"),
                  "SWITCHBOARD_LOCAL_DIR": str(ROOT / "no-such-local"), "SWITCHBOARD_MACHINE": "TESTBOX"})
     base.update(env)
@@ -190,6 +191,7 @@ class Restart(unittest.TestCase):
     def env(self, **extra: str) -> dict:
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("SWITCHBOARD_COS", "SWITCHBOARD_PHONE", "CMUX", "WMUX", "CLAUDE_", "RESTART_COS"))}
+        env.update({"COS_REMOTE_CONTROL_DEFAULT": "on", "COS_PHONE_PUSH_DEFAULT": "on"})   # a shared copy ships them off
         env.update({"SWITCHBOARD_TEST_SANDBOX": "1", "SWITCHBOARD_AGENT": "claude", "CMUX_BIN": str(self.stub).replace("\\", "/"),
                     "STUB_STATE": str(self.state), "STUB_LOG": str(self.log), "STUB_TRANSCRIPT": str(self.transcript),
                     "COS_SURFACE_FILE": str(self.registration), "CC_CMUX_SESSION_JSON": str(self.tmp / "no-store.json"),
@@ -309,6 +311,13 @@ class Restart(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("runs a bare command line", proc.stdout)
         self.assertIn("launched", self.final())
+
+    def test_if_bare_with_remote_control_off_changes_nothing(self) -> None:
+        proc = self.run_restart("--if-bare", SWITCHBOARD_COS_REMOTE_CONTROL="off",
+                                RESTART_COS_PROCESS_LINES=f'"C:\\claude.exe" --resume {SESSION}')
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("remote_control_off", proc.stdout)
+        self.assertNotIn("launched", self.final())
 
     def test_if_bare_with_no_process_changes_nothing(self) -> None:
         proc = self.run_restart("--if-bare", RESTART_COS_PROCESS_LINES="claude.exe --chrome-native-host")

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """cos_outbox.py: callbacks that could not be typed into CoS wait here, and CoS still sees them.
 
-Why: from about 3:30 PM PT every worker question failed
+Why: for an afternoon every worker question failed
 with "no Claude composer on screen" (Claude Code 2.1.332 had moved the effort label into
 the composer rule). ask_cos.py logged each refusal and retried quietly for 30 minutes,
 then gave up. CoS never saw the asks, no alert reached the owner, and the owner waited
@@ -32,7 +32,7 @@ marked their reports delivered by hand.
 
 Phone push: a new parked entry that is an alert (a worker question, a blocked, failed,
 ruling, or done report) is held in cos_phone_push.py (`hold_parked`), so an owner away from
-the laptop still gets it on the phone once CoS takes any line.
+the keyboard still gets it on the phone once CoS takes any line.
 
 CLI: cos_outbox.py list | flush
      cos_outbox.py park --key K --kind KIND [--sender S] [--reason R] [--task-id T] [--decode-marks] < line

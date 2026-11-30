@@ -440,8 +440,8 @@ class ObsidianFrontTests(unittest.TestCase):
 
     def test_title_match(self):
         m = nl.match_obsidian_title
-        self.assertEqual(m("2026-11-12-windows-cos-issues - switchboard - Obsidian 1.15.1", "2026-11-12-windows-cos-issues", "switchboard"), "note")
-        self.assertEqual(m("CONTEXT - switchboard - Obsidian 1.15.1", "2026-11-12-windows-cos-issues", "switchboard"), "vault")
+        self.assertEqual(m("2026-11-12-example-issues - switchboard - Obsidian 1.15.1", "2026-11-12-example-issues", "switchboard"), "note")
+        self.assertEqual(m("CONTEXT - switchboard - Obsidian 1.15.1", "2026-11-12-example-issues", "switchboard"), "vault")
         self.assertEqual(m("switchboard - Obsidian v1.4.16", "CONTEXT", "switchboard"), "vault")
         self.assertEqual(m("a - b - c - switchboard - Obsidian 1.15.1", "a - b - c", "switchboard"), "note")
         self.assertEqual(m("CONTEXT - other-vault - Obsidian 1.15.1", "CONTEXT", "switchboard"), "")

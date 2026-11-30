@@ -825,10 +825,9 @@ class StaleDigestAlarm(Harness):
         self.assertEqual(len(self.calls_made()), 2)
         self.assertIn("digest-stale-20261006", self.calls_made()[1])
 
-    def test_days_the_laptop_slept_are_not_counted(self) -> None:
-        # the digest posted Fri Nov 13 17:30 PT, the
-        # laptop slept Sun 18:19 PT to Fri Nov 20 11:24 PT, and the alarm called it 4.4,
-        # then 5.0, working days stale although no tick ran Mon to Thu. Wrong impl: wall
+    def test_days_the_machine_slept_are_not_counted(self) -> None:
+        # The digest posted on a Friday, the machine slept from Sunday to the next Friday,
+        # and the alarm called it days stale although no tick ran Monday to Thursday. Wrong impl: wall
         # working time since the post alarms on the first tick after the wake.
         self.env["DIGEST_STALE_MAX_TICK_GAP_MINUTES"] = "45"
         self.digest_state.write_text(json.dumps({"version": 1, "last_posted_at": "2026-11-14T01:30:44Z",

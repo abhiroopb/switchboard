@@ -2,7 +2,7 @@
 """Pins rule 10 of the Claude guardrail hook and the repair tool dropbox_hardlinks.py.
 
 Incident: worker install tests ran `git clone "$SRC_CLONE" "$S/src"` with
-SRC_CLONE pointing at a repo inside Dropbox (Development/switchboard). A local clone hard-links every
+SRC_CLONE pointing at a repo inside Dropbox. A local clone hard-links every
 loose object, so all 1,868 objects in the synced repo shared inodes with scratch clones. Dropbox cannot
 sync a hard-linked file: each showed in Sync issues as "give Dropbox permission to access it", and the
 "Open permissions" button froze the window.

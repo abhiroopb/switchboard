@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { heartbeatBody, heartbeatPlan, stampPath } from '../../claude-marketplace/plugins/switchboard/hooks/heartbeat-gate'
 
-// rt-000000000202: cmux-heartbeat.py was its own hook on every tool call. On the
-// Windows laptop each hook is four programs (Git Bash launcher, bash, a console host, the
+// rt-000000000202: cmux-heartbeat.py was its own hook on every tool call. On
+// Windows each hook is four programs (Git Bash launcher, bash, a console host, the
 // program), and the heartbeat sends at most once per 90 s, so almost every one of those starts
 // did nothing. The bridge now checks the stamps in-process and starts the script only when a
 // send is due. Wrong impls these tests catch: a gate that starts the script on a throttled call

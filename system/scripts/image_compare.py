@@ -106,7 +106,20 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import repo_paths  # noqa: E402
 
-PT = ZoneInfo("America/Los_Angeles")
+def _owner_zone() -> ZoneInfo:
+    """SWITCHBOARD_TZ when set and known, else America/Los_Angeles (AGENTS.md's time rule)."""
+    try:
+        return ZoneInfo((os.environ.get("SWITCHBOARD_TZ") or "").strip() or "America/Los_Angeles")
+    except Exception:
+        return ZoneInfo("America/Los_Angeles")
+
+
+PT = _owner_zone()   # the owner's zone; named for its default
+
+
+def zone_label(moment: datetime) -> str:
+    """'PT' for Pacific time, else the zone's abbreviation (EST, CET)."""
+    return "PT" if getattr(moment.tzinfo, "key", "") == "America/Los_Angeles" else (moment.tzname() or "UTC")
 COMPARE_WARNING = "⚠️ No compare page"
 MIN_AUTO_IMAGES = 2
 IMAGE_EXTS = ("png", "jpg", "jpeg", "gif", "webp", "svg", "heic", "tif", "tiff", "bmp", "avif")
@@ -443,7 +456,7 @@ def render(page: Page, out_actual: Path, out_main: Path, top: Path, main: Path, 
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
         f"<title>{esc(page.title)}</title><style>{_CSS}</style></head>"
         f'<body><main style="--min:{min_col}"><h1>{esc(page.title)}</h1>{subtitle}'
-        f'<p class="sub">Built {now:%Y-%m-%d} {now.hour % 12 or 12}:{now:%M %p} PT. Click any image to view it full size; '
+        f'<p class="sub">Built {now:%Y-%m-%d} {now.hour % 12 or 12}:{now:%M %p} {zone_label(now)}. Click any image to view it full size; '
         "arrow keys step through, Escape closes.</p>"
         '<div class="bar" role="toolbar" aria-label="Layout">'
         '<button id="side" type="button" aria-pressed="true">Side by side</button>'
@@ -524,7 +537,7 @@ def render_note(page: Page, out_main: Path, top: Path, main: Path, *, now: datet
     ]
     if page.subtitle:
         out += [page.subtitle, ""]
-    out += [f"Built {now:%Y-%m-%d} {now.hour % 12 or 12}:{now:%M %p} PT. Click an image to see it full size.", ""]
+    out += [f"Built {now:%Y-%m-%d} {now.hour % 12 or 12}:{now:%M %p} {zone_label(now)}. Click an image to see it full size.", ""]
     if page.caveats:
         out += ["> [!note] Read first"] + [f"> - {c}" for c in page.caveats] + [""]
     letters = iter("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
@@ -687,7 +700,7 @@ def note_for_page(page_path: Path, *, cwd: Path | None = None, force: bool = Fal
             out_main = main / page_path.relative_to(top)
         except ValueError:
             pass
-    built = re.search(r"Built (\d{4}-\d{2}-\d{2}) (\d{1,2}):(\d{2}) (AM|PM) PT", page_path.read_text(
+    built = re.search(r"Built (\d{4}-\d{2}-\d{2}) (\d{1,2}):(\d{2}) (AM|PM) [A-Za-z][A-Za-z+0-9-]{0,5}\.", page_path.read_text(
         encoding="utf-8", errors="replace"))
     now = None
     if built:

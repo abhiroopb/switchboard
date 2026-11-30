@@ -12,7 +12,9 @@ decides when that hold runs:
   (`live_workers`) counts only while its session shows life within QUIET_MINUTES:
   a Claude transcript or sub-agent write, a background task's output or a job still
   holding its output file open, a heartbeat, or a fresh start. A worker parked on a question to the owner, or sitting idle in
-  its tab, stops holding. Idle CoS, idle wmux, and other apps never count here. While work is live, `keep-awake.ps1 -Ensure` starts the
+  its tab, stops holding. Work waiting on a near usage-limit reset (a paused worker
+  or a queued Claude row, `dispatch.limit_reset_wake`) holds too, so the reset tick
+  runs instead of the machine sleeping through it. Idle CoS, idle wmux, and other apps never count here. While work is live, `keep-awake.ps1 -Ensure` starts the
   hold or moves its end to now + HOLD_MINUTES, in place, so there is one holder and
   no gap. With nothing live, `-Release -Owner dispatch` ends it. A hold the owner
   started by hand (`keep-awake.ps1 -Hours 10`) is never ended here.
@@ -331,15 +333,16 @@ def working(rows: list[dict[str, Any]], *, tail: Callable[[dict[str, Any]], dict
 
 
 def sync_rows(rows: list[dict[str, Any]], *, tail: Callable[[dict[str, Any]], dict[str, Any] | None],
-              **kw: Any) -> dict[str, Any]:
-    """The sweep's pass: hold only for rows that are working; report the idle ones."""
+              extra: list[str] | None = None, **kw: Any) -> dict[str, Any]:
+    """The sweep's pass: hold only for rows that are working, plus `extra` reasons the
+    sweep names (work waiting on a near usage-limit reset); report the idle ones."""
     try:
         if not (on_windows() if kw.get("windows") is None else kw["windows"]):
             return {"action": "skipped", "reason": "not Windows"}
         split = working(rows, tail=tail)
     except Exception as error:  # noqa: BLE001  (never blocks a sweep)
         return {"action": "error", "error": str(error)[:300]}
-    result = sync(split["working"], **kw)
+    result = sync(split["working"] + [r for r in (extra or []) if r], **kw)
     if split["idle"]:
         result["idle_workers"] = split["idle"][:10]
     return result

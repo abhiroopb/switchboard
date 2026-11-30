@@ -6,10 +6,10 @@ re-render in the same action, and `config.yaml status: done` is the archive trig
 with CONTEXT's status line in step. Before this module the two archive paths
 (command-center-action.sh archive and archive-workstream.sh) only moved the folder:
 
-  * example-list: `command-center-action.sh archive example-list` left the
-    move uncommitted on main (two tracked files deleted, the archive folder untracked)
-    and config.yaml at status: active. CoS fixed it by hand in 76f45cc.
-  * example-scans: the same uncommitted archive sat on main for eight days.
+  * `command-center-action.sh archive <slug>` left the move uncommitted on main (two
+    tracked files deleted, the archive folder untracked) and config.yaml at status: active,
+    and it had to be fixed by hand.
+  * Another uncommitted archive sat on main for days.
 
 `archive` now sets config.yaml `status: done` and the CONTEXT status line to Done,
 moves the folder, re-renders workstreams/README.md, and on the main checkout commits
@@ -18,8 +18,7 @@ the README). In a task worktree nothing is committed: finish commits the branch.
 Re-running it on an archived slug repairs a move that was left uncommitted.
 
 `restore` is the reverse, used by the router when new work names an archived
-workstream (the owner's ruling for rt-00000000020f: reuse the archived owner, never
-scaffold a duplicate). The folder comes back to workstreams/<slug>, status active, and
+workstream (reuse the archived owner, never scaffold a duplicate). The folder comes back to workstreams/<slug>, status active, and
 the README lists it again. Live work stays where every tool looks for it; nothing
 works inside _archive/.
 

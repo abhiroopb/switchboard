@@ -107,7 +107,7 @@ class ShortHttpLinkTests(unittest.TestCase):
     there prints [label](url) as "label (url)" and wraps long lines, so the
     note link must be short."""
 
-    LONG = "workstreams/example-boots/2026-11-26-example-lineup-comparison.md"
+    LONG = "workstreams/example-gear/2026-11-26-example-option-comparison.md"
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -116,7 +116,7 @@ class ShortHttpLinkTests(unittest.TestCase):
             guard = mock.patch.object(rs, name, None)
             guard.start()
             self.addCleanup(guard.stop)
-        (self.root / "workstreams" / "example-boots").mkdir(parents=True)
+        (self.root / "workstreams" / "example-gear").mkdir(parents=True)
         (self.root / self.LONG).write_text("# note", encoding="utf-8")
         env = {"SWITCHBOARD_VAULT_ROOT": str(self.root), "SWITCHBOARD_NOTE_LINK": "http"}
         self.env = mock.patch.dict(os.environ, env)
@@ -181,7 +181,7 @@ class ShortHttpLinkTests(unittest.TestCase):
         self.assertEqual(rs.note_for_link_id(rs.note_link_id("Workstreams/" + self.LONG.split("/", 1)[1]), self.root), self.LONG)
 
     def test_misses_rescan_at_most_once_per_window(self):
-        later = "workstreams/example-boots/later.md"
+        later = "workstreams/example-gear/later.md"
         with mock.patch.object(rs, "_scan_note_ids", wraps=rs._scan_note_ids) as scan, \
                 mock.patch("time.monotonic", side_effect=[100.0, 101.0, 102.0, 200.0]):
             self.assertEqual(rs.note_for_link_id(rs.note_link_id(self.LONG), self.root), self.LONG)

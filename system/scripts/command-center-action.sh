@@ -438,7 +438,7 @@ case "$action" in
     # Status done, move to _archive/, README re-render, and one commit of exactly
     # those paths on main, plus todo and sidebar-state cleanup (archive-workstream.sh
     # through workstream_archive.py). Before this change this was a bare mv: the move
-    # sat uncommitted on main with status: active (example-list, example-scans).
+    # sat uncommitted on main with status: active (example-list, example-delta).
     if ! out="$(SWITCHBOARD_DIR="$REPO_ROOT" bash "$REPO_ROOT/system/scripts/archive-workstream.sh" "$slug")"; then
       echo "ERROR: $slug not archived (see .state/archive-workstream.log)" >&2
       exit 1

@@ -4,7 +4,7 @@
     python3 system/scripts/lazy_mcp.py [--name NAME] [--idle-minutes N] -- <server command...>
     python3 system/scripts/lazy_mcp.py seed [--name NAME] -- <server command...>
 
-Why: every Claude session on the 16 GB Windows laptop started three browser tool
+Why: every Claude session on a 16 GB Windows machine started three browser tool
 servers (chrome-devtools, chrome-devtools-owner, chrome-devtools-headless), about 200 MB each for the two that run
 chrome-devtools-mcp, though most sessions (CoS, most workers) never open a browser. This stub stands in for the
 server. It answers `initialize` and the tool listing from a cache written the last time the real server ran, so the

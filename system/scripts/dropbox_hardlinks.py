@@ -4,7 +4,7 @@
 Why: Dropbox on Windows cannot sync a file that has more than one hard link. It lists the
 file under Sync issues as "To sync this file, give Dropbox permission to access it", and
 the "Open permissions" button hangs the window. The trigger was `git clone <local path>`
-of a repo inside Dropbox (Development/switchboard): a local clone hard-links every loose
+of a repo inside Dropbox: a local clone hard-links every loose
 object, so the synced repo's .git/objects shared inodes with worker scratch clones.
 
     python3 system/scripts/dropbox_hardlinks.py scan <path> [<path> ...] [--list]

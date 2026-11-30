@@ -4,9 +4,9 @@
 Covers the two cases rt-00000000021b fixed, plus the older ones
 the merge already handled:
 - an archive folder that exists only on main stays listed even when an active
-  workstream shares its name (example-sync, dropped by the example-tv render);
+  workstream shares its name (example-epsilon, dropped by the example-alpha render);
 - a tracked workstream that main deleted without a commit, untouched by the
-  branch, is not re-added (example-scans, re-added by the example-wifi render).
+  branch, is not re-added (example-delta, re-added by the example-gamma render).
 Hermetic: a throwaway git repo and linked worktree in a temp folder.
 """
 
@@ -51,8 +51,8 @@ class RenderFromWorktreeTest(unittest.TestCase):
         git(self.main, "config", "user.name", "Test")
         git(self.main, "config", "core.autocrlf", "false")
         workstream(self.main, "alpha")
-        workstream(self.main, "example-sync")
-        workstream(self.main, "example-scans")
+        workstream(self.main, "example-epsilon")
+        workstream(self.main, "example-delta")
         workstream(self.main, "_archive/old-thing", status="done")
         git(self.main, "add", "-A")
         git(self.main, "commit", "-q", "-m", "seed")
@@ -65,28 +65,28 @@ class RenderFromWorktreeTest(unittest.TestCase):
         return {item["slug"] for item in metadata}, archived
 
     def test_main_only_archive_listed_beside_active_namesake(self) -> None:
-        workstream(self.main, "_archive/example-sync", status="done")  # untracked, main only
+        workstream(self.main, "_archive/example-epsilon", status="done")  # untracked, main only
         slugs, archived = self.collect()
-        self.assertIn("example-sync", slugs)
-        self.assertIn("example-sync", archived)
+        self.assertIn("example-epsilon", slugs)
+        self.assertIn("example-epsilon", archived)
         self.assertIn("old-thing", archived)
 
     def test_uncommitted_delete_on_main_is_followed(self) -> None:
-        for path in (self.main / "workstreams" / "example-scans").iterdir():
+        for path in (self.main / "workstreams" / "example-delta").iterdir():
             path.unlink()
-        (self.main / "workstreams" / "example-scans").rmdir()
+        (self.main / "workstreams" / "example-delta").rmdir()
         slugs, archived = self.collect()
-        self.assertNotIn("example-scans", slugs)
-        self.assertNotIn("example-scans", archived)
+        self.assertNotIn("example-delta", slugs)
+        self.assertNotIn("example-delta", archived)
         self.assertIn("alpha", slugs)
 
     def test_branch_edit_wins_over_delete_on_main(self) -> None:
-        for path in (self.main / "workstreams" / "example-scans").iterdir():
+        for path in (self.main / "workstreams" / "example-delta").iterdir():
             path.unlink()
-        (self.main / "workstreams" / "example-scans").rmdir()
-        (self.wt / "workstreams" / "example-scans" / "CONTEXT.md").write_text("# example-scans\n\nEdited.\n")
+        (self.main / "workstreams" / "example-delta").rmdir()
+        (self.wt / "workstreams" / "example-delta" / "CONTEXT.md").write_text("# example-delta\n\nEdited.\n")
         slugs, _ = self.collect()
-        self.assertIn("example-scans", slugs)
+        self.assertIn("example-delta", slugs)
 
     def test_branch_unarchive_is_not_relisted(self) -> None:
         git(self.wt, "mv", "workstreams/_archive/old-thing", "workstreams/old-thing")
@@ -118,12 +118,12 @@ class RenderFromWorktreeTest(unittest.TestCase):
         self.assertIn("beta", slugs)
 
     def test_archive_from_branch_listed(self) -> None:
-        git(self.wt, "mv", "workstreams/example-sync", "workstreams/_archive/example-sync-2026-11-21")
+        git(self.wt, "mv", "workstreams/example-epsilon", "workstreams/_archive/example-epsilon-2000-01-01")
         slugs, archived = self.collect()
-        self.assertIn("example-sync-2026-11-21", archived)
+        self.assertIn("example-epsilon-2000-01-01", archived)
         # main still has the active folder until the branch lands, and the
         # branch moved it away on purpose, so it is not re-added.
-        self.assertNotIn("example-sync", slugs)
+        self.assertNotIn("example-epsilon", slugs)
 
 
 class RootWriteCommitTest(unittest.TestCase):

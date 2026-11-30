@@ -82,8 +82,8 @@ while (( $# > 0 )); do
     esac
 done
 
-# Trailing text after bookkeeping flags is a dispatch only when the call says so (2026-11-27:
-# `--close <id> --reason "..." "Obsidian test passed"` queued the text as a new task). Refuse
+# Trailing text after bookkeeping flags is a dispatch only when the call says so
+# (`--close <id> --reason "..." "Obsidian test passed"` queued the text as a new task). Refuse
 # before any step runs, so the corrected call starts clean.
 if (( BOOKKEEPING && ${#DISPATCH_ARGS[@]} > 0 && ! DISPATCH_FLAG )); then
     explicit=0

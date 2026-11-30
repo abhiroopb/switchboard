@@ -157,6 +157,10 @@ class Verdict:
 _DET = r"(?:a|an|the|one|two|three|four|five|\d+|some|these|those|both|another|new|each|all|this|it|them|two more)"
 _RECORD_NOUN = r"(?:ticket|issue|bug|record|story|task)s?"
 _FILED_NOUN = r"(?:ticket|issue|bug|record|story|task|thing|item|request|report)s?"
+# "Open" also means begin or view: "a line to open the offline story" or "open the task list".
+# It promises a record only with ticket, issue, or bug. A named tracker still counts:
+# "opened a Linear story" is caught by the "Linear story" pattern.
+_OPEN_NOUN = r"(?:ticket|issue|bug)s?"
 FILING_PROMISE_PATTERNS = [
     # "filing two things", "filing with the platform team", "filing a ticket", "we're filing".
     # Only "filing" used as a verb: "the line-by-line filing check" and "patent filing" name a thing
@@ -175,17 +179,19 @@ FILING_PROMISE_PATTERNS = [
     # "created two issues", "logging a bug", "opened Jira tickets": a past or -ing form is a verb.
     # ("track" is left to the last pattern: "the PR tracks the issue" is prose)
     re.compile(
-        rf"\b(?:open(?:ed|ing)|creat(?:ed|ing)|log(?:ged|ging)|rais(?:ed|ing))"
+        rf"\b(?:creat(?:ed|ing)|log(?:ged|ging)|rais(?:ed|ing))"
         rf"\s+(?:{_DET}\s+)?(?:\w+\s+){{0,2}}?{_RECORD_NOUN}\b",
         re.I,
     ),
+    re.compile(rf"\bopen(?:ed|ing)\s+(?:{_DET}\s+)?(?:\w+\s+){{0,2}}?{_OPEN_NOUN}\b", re.I),
     # "open a ticket", "raise an issue", "log a bug": the bare and -s forms double as nouns and
     # adjectives ("the run log records the source", "three open issues"; a session report,
     # rt-00000000021e), so they promise a record only with a determiner before the noun.
     re.compile(
-        rf"\b(?:opens?|creates?|logs?|raises?)\s+{_DET}\s+(?:\w+\s+){{0,2}}?{_RECORD_NOUN}\b",
+        rf"\b(?:creates?|logs?|raises?)\s+{_DET}\s+(?:\w+\s+){{0,2}}?{_RECORD_NOUN}\b",
         re.I,
     ),
+    re.compile(rf"\bopens?\s+{_DET}\s+(?:\w+\s+){{0,2}}?{_OPEN_NOUN}\b", re.I),
     # "tracked in Linear", "logged with Jira", "filed to Tracker"
     re.compile(
         r"\b(?:tracked|tracking|logged|logging|filed|filing|opened|captured|recorded)\s+(?:\w+\s+){0,4}?"
@@ -206,6 +212,47 @@ RECORD_URL_PATTERNS = [
 ]
 
 FILING_WARNING = "⚠️ Filing promised, no record URL"
+
+# Quoted text and rule or feature names are not this report's own promise or image: a report
+# that quotes the sentence "Workers file a ticket" while describing a detector fix, or names
+# "the naming rule", promises nothing. Quotes are straight or curly, double or single, or backticks, on one
+# line. A straight double quote never opens right after a digit (an inch mark, 27"). A straight
+# single quote opens only after a non-word character and before a letter, closes only after a
+# non-space and before a non-word character, and spans at most 80 characters, so an apostrophe
+# ("owner's", "it's", "the '90s", "owners' asks") never starts a span.
+QUOTED_SPAN = re.compile(
+    r"(?<!\d)\"[^\"\n]*\"|“[^”\n]*”|‘[^’\n]*’|(?<!\w)'(?=[A-Za-z])[^'\n]{0,79}(?<=\S)'(?!\w)|`[^`\n]*`")
+# A quoted span this long is more likely a draft written inline than a quotation, so its filing
+# promise stays flagged: a missed filing costs more than a false alarm.
+QUOTED_SPAN_MAX = 200
+# A rule or feature named by its subject: "the naming rule", "the file-a-ticket check". The noun
+# sits on the same line, after spaces or one hyphen, and is a whole word: "ticket\nChecks: 14
+# pass", "ticket - check back Monday", and "ticket check-in" are not rule names.
+RULE_NAME_AFTER = re.compile(
+    r"(?:[ \t]+|-)(?:rule|rules|ruling|policy|policies|feature|features|check|checks|detector|detectors|guard|guards"
+    r"|guardrail|guardrails|gate|gates|pattern|patterns|wording|phrase|phrases|sentence|sentences"
+    r"|test[ \t]+(?:sentence|sentences|case|cases|phrase|phrases))(?![\w-])",
+    re.I,
+)
+
+
+def blank_quoted(text: str, max_len: int | None = None) -> str:
+    """``text`` with each quoted span outside fenced blocks blanked to spaces, offsets kept.
+    With ``max_len``, longer spans stay (see ``QUOTED_SPAN_MAX``)."""
+    fences = [m.span() for m in _FENCED_BLOCK.finditer(text)]
+
+    def blank(m: re.Match[str]) -> str:
+        if max_len is not None and len(m.group(0)) > max_len:
+            return m.group(0)
+        if any(a <= m.start() < b for a, b in fences):
+            return m.group(0)
+        return " " * len(m.group(0))
+    return QUOTED_SPAN.sub(blank, text)
+
+
+def _names_rule(text: str, end: int) -> bool:
+    """True when the words right after ``end`` make the match the name of a rule or feature."""
+    return bool(RULE_NAME_AFTER.match(text, end))
 
 # "File" and "filing" also mean paperwork: "we're filing the invoice", "filing the
 # receipts into the documents folder". A sentence with one of these words and no tracker word promises
@@ -231,7 +278,7 @@ _TRACKER_CONTEXT = re.compile(r"\b(?:linear|jira|tracker|tracker|github|airtable
 # Only the matched verb's own object counts: right after the match, optional entry numbers,
 # then "in/to/into <a note or log>" or a .md file. A note elsewhere in the sentence ("file a
 # ticket ... and note it in CONTEXT.md") does not excuse the promise.
-# Between the numbers and the note, a companion entry in the same note may sit: "Logged as issue 30 with Mac kit item K18 in .../windows-cos-issues.md" and
+# Between the numbers and the note, a companion entry in the same note may sit: "Logged as issue 30 with Mac kit item K18 in .../example-issues.md" and
 # "(kit item K18)". It must read "item(s) <id>", so "Filed an issue with the team in the run log"
 # still promises a record.
 _ENTRY_IDS = r"[A-Z]{0,2}\d+(?:\s*(?:,|and|to|-)\s*[A-Z]{0,2}\d+)*"
@@ -269,7 +316,7 @@ _OWN_WARNING = re.compile(re.escape("⚠️ Filing promised, no record URL") + r
 
 
 # "Logged as issue 32" with a bare number is a numbered entry in a note, never a tracker record
-# (those read EX-32 or carry a URL), so the note may sit later in the sentence: "Logged as issue 32 for a numbered entry in the local file .../windows-cos-issues.md".
+# (those read EX-32 or carry a URL), so the note may sit later in the sentence: "Logged as issue 32 for a numbered entry in the local file .../example-issues.md".
 # Only "logged as issue/entry/item N" qualifies: opening "issue 412" or creating "ticket 4821" is a
 # tracker act. The note must be the object of in/into/to/on, never a bare mention, and a named
 # tracker or a recipient (a repo, team, board, queue, IT) keeps the promise.
@@ -329,11 +376,12 @@ def _is_document_filing(text: str, match: re.Match[str]) -> bool:
 
 def filing_promises(text: str) -> list[str]:
     """The phrases in ``text`` that commit switchboard to filing a record, deduped, in order."""
-    text = _OWN_WARNING.sub(" ", _LINE_MARK.sub("\n", text or ""))
+    text = blank_quoted(_OWN_WARNING.sub(" ", _LINE_MARK.sub("\n", text or "")), QUOTED_SPAN_MAX)
     found: list[str] = []
     for pat in FILING_PROMISE_PATTERNS:
         for m in pat.finditer(text):
-            if _is_document_filing(text, m) or _is_local_log(text, m) or _is_noun_file(text, m):
+            if (_is_document_filing(text, m) or _is_local_log(text, m) or _is_noun_file(text, m)
+                    or _names_rule(text, m.end())):
                 continue
             phrase = " ".join(m.group(0).split())
             if phrase.lower() not in {f.lower() for f in found}:
@@ -532,8 +580,7 @@ _MENTION_LIST = re.compile(r"^\s*(?:,|/|\bor\b|\band\b)\s*(?:(?:or|and)\s+)?(?:a
 _EXAMPLE_FILE_URL = re.compile(r"^file:///abs(?:[/).,;:\]]|$)", re.I)
 _EXAMPLE_FILE_ANY = re.compile(r"file:///abs(?:/[^\s)\]]*)?(?![\w-])", re.I)
 # Quoted text is an example or a quotation, never this report's own image
-# reference: straight or curly double quotes and backtick spans.
-_QUOTED_SPAN = re.compile(r"\"[^\"\n]*\"|“[^”\n]*”|`[^`\n]*`")
+# reference: QUOTED_SPAN, double or single quotes, straight or curly, and backticks.
 
 
 def _is_example_path(path: str) -> bool:
@@ -549,9 +596,8 @@ _SOFTWARE_AFTER = re.compile(
     re.I,
 )
 # "Poster" is an image only when an image file sits right by it (CoS, rt-00000000021f).
-# The word more often names whoever or whatever posts: "the poster didn't install an OS" meant a
-# Reddit poster and "the live poster for Mon 10:00 AM PT" meant the next-up
-# digest script, and both drew "⚠️ Image not linked ("poster")". Guessing the
+# The word more often names whoever or whatever posts: a forum poster, or the next-up
+# digest script ("the live poster"), and both drew "⚠️ Image not linked ("poster")". Guessing the
 # sense from the words around it kept missing, so the test is now the file: an
 # image extension on the same line within 60 characters ("poster-v2.png", "the PNG poster"). An
 # image path or link anywhere in the report already clears the warning (`has_image_link`), and
@@ -577,7 +623,7 @@ def _explicit_image_mention(blob: str, match: re.Match) -> bool:
     if _POSTER_WORD.fullmatch(match.group(0)):
         return _poster_has_image_file(blob, match)
     before, after = blob[max(0, match.start() - 40):match.start()], blob[match.end():match.end() + 60]
-    if _MENTION_LIST.match(after) or _software_sense(blob, match):
+    if _MENTION_LIST.match(after) or _software_sense(blob, match) or _names_rule(blob, match.end()):
         return False
     return bool(_MENTION_BEFORE.search(before) or _MENTION_AFTER.match(after))
 
@@ -693,11 +739,12 @@ def missing_image_links(text: str) -> list[str]:
     when the report names no image or carries at least one image link or path.
     Drafts (fenced blocks) are skipped: a draft's words are the recipient's
     message. A bare category word in rule text is not a reference
-    (``_explicit_image_mention``), and neither is a quoted one (``_QUOTED_SPAN``)."""
+    (``_explicit_image_mention``), and neither is a quoted one (``QUOTED_SPAN``) or
+    a rule or feature name (``RULE_NAME_AFTER``)."""
     blob = _FENCED_BLOCK.sub(" ", _LINE_MARK.sub("\n", text or ""))
     if has_image_link(blob):
         return []
-    blob = _QUOTED_SPAN.sub(" ", blob)
+    blob = QUOTED_SPAN.sub(" ", blob)
     found: list[str] = []
     for match in IMAGE_MENTION.finditer(blob):
         if not _explicit_image_mention(blob, match):

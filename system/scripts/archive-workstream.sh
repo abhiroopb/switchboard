@@ -42,7 +42,7 @@ fi
 # Status done (config.yaml and the CONTEXT status line), the move, the README
 # re-render, and on the main checkout one commit of exactly those paths
 # (workstream_archive.py). An archived slug whose move was left uncommitted is
-# repaired here (example-list 2026-11-28, example-scans 2026-11-15). A name
+# repaired here. A name
 # conflict refuses with nothing moved.
 if ! archive_out="$(python3 "$LOCK_SCRIPTS_DIR/workstream_archive.py" archive "$slug" --root "$SWITCHBOARD_DIR" --json)"; then
   log "refused: $slug: $archive_out"
