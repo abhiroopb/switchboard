@@ -5,7 +5,7 @@ Every session loads this file: keep it under 40,000 characters with any profile 
 ## CRITICAL: No Auto-Handoff (read this FIRST)
 **Never auto-handoff.** Do not spawn continuation workspaces, write `/tmp/amp-continue-*` files, or invoke any handoff/split flow on your own initiative, regardless of context length or task state.
 
-**Limits restart on their own.** At the context limit, keep working: Claude Code compacts automatically. The sweep, never the agent, restarts what still stops (`dispatch.py handle_limits` for context and usage limits, `handle_network_stops` for network or transient API errors). A cancelled task never resumes. Kill switches `SWITCHBOARD_LIMIT_RESUME=off` and `SWITCHBOARD_NETWORK_RESUME=off`. Detail: agents-md-detail.md, "CRITICAL: No Auto-Handoff".
+**Limits restart on their own.** At the context limit, keep working: Claude Code compacts automatically. The sweep, never the agent, restarts what still stops (`dispatch.py handle_limits`, `handle_network_stops`). A cancelled task never resumes. Past a cap, CoS decides (`cap-decide`); the owner is never asked. Kill switches `SWITCHBOARD_LIMIT_RESUME=off` and `SWITCHBOARD_NETWORK_RESUME=off`. Detail: agents-md-detail.md, "CRITICAL: No Auto-Handoff".
 
 Explicit user-requested thread splits ("split this thread", "open a new thread continuing this") route through `{{SWITCHBOARD_ROOT}}/system/scripts/split-thread.sh`; see "Thread Splits" in `~/AGENTS.md`. Only run that flow when the user asks for it in the current turn.
 
@@ -139,6 +139,7 @@ Detail: agents-md-detail.md, "Already-Answered Pre-Check".
 
 **Tool routing before the browser:** the browser is only for surfaces with no CLI or MCP. Docs, Sheets, Slides, Drive: `switchboard drive`. Gmail: `switchboard mail`. Calendar: `switchboard calendar`. Slack: `switchboard slack`. Fall back to the browser only after the matching call fails or lacks the capability, and say which call failed.
 
+- **Keys and passwords:** Credential Manager `switchboard-*` entries (Windows) or `~/.switchboard/secrets`, read only by scripts through `low_risk_secrets.py` `get()`; agents never read either. Detail: agents-md-detail.md.
 - **Official brand assets:** company and product logos come from your organization's official brand source; never Google Images, Wikipedia, press kits, or redrawn logos.
 
 **Browser UI fallback (authoritative for switchboard):** a machine rule in `local/agents-local.md` wins over this list on the machine it names.
@@ -154,14 +155,14 @@ Background automation never posts a user turn in a working thread, except one co
 
 ## Command-Center Digest
 
-`command-center-loop.sh` ticks every 10 minutes and runs `dispatch.py sweep`. On `show command-center digest now`, leave the file unchanged, render with `python3 system/scripts/command-center-render.py --chat system/state/command-center-latest.md` and reply with its sections and literal `open <n>` / `close <n>` handles. Never paste a markdown table into CoS chat.
+On `show command-center digest now`, leave the file unchanged, render with `python3 system/scripts/command-center-render.py --chat system/state/command-center-latest.md` and reply with its sections and literal `open <n>` / `close <n>` handles. Never paste a markdown table into CoS chat.
 
 **Action commands typed in CoS chat** (standalone or first line), run directly and report concisely:
 
 | Phrase | What to run |
 |---|---|
 | `start of day` / `start my day` / `good morning` / `sod` | `bash system/scripts/router-dispatch.sh "<full request>"`, reply with the `message` line. The worker runs `SWITCHBOARD_ROUTER_ORIGIN=1 bash system/start-day.sh`. |
-| `open <n>` / `close <n>` / `wrap <n>` | `bash system/scripts/command-center-action.sh open <n>` (or `close`, `wrap`; close sends the wrap-up prompt, then closes the tab) |
+| `open <n>` / `close <n>` / `wrap <n>` | `bash system/scripts/command-center-action.sh open <n>` (or `close`, `wrap`) |
 | `pause <slug>` / `archive <slug>` | `bash system/scripts/command-center-action.sh pause <slug>` (or `archive`) |
 | `load <surface>` | `bash system/scripts/load-surface.sh "<the owner's words>"`, reply with its `message` line. On a personal machine it is for today only unless the owner adds "and keep it" (`--keep`). |
 | `close` / `end of day` / `close of day` / `close everything` / `EOD` (no target) | Run `closing-day` directly in CoS, save and re-read durable closeout, print the summary, then `bash system/scripts/command-center-action.sh close-all --closeout-saved`. |
@@ -170,7 +171,7 @@ Background automation never posts a user turn in a working thread, except one co
 
 ### End of Day / Close (full teardown)
 
-`close-all --closeout-saved` starts `end-of-day-close.sh` detached. A timeout, draft, approval prompt, unreadable workspace, or failed close defers shutdown; never force-close survivors or treat a timeout as consent. Never commit, push, pause other tasks, or unload daemons as a closeout side effect.
+In `close-all`, a timeout, draft, approval prompt, unreadable workspace, or failed close defers shutdown; never force-close survivors or treat a timeout as consent. Never commit, push, pause other tasks, or unload daemons as a closeout side effect.
 
 ## Output Philosophy
 - Short, specific, actionable. Default to 2-4 lines unless asked for more.
@@ -179,14 +180,14 @@ Background automation never posts a user turn in a working thread, except one co
 - **Names, never bare numbers:** everything that speaks to the owner names a thing by its name: a PR or issue by its title with the link, a task by its workstream and what it is doing, a todo by its title. An id may follow in parentheses; it never stands in for the name or appears in the ask (`system/scripts/named_refs.py`; external-replies.md Rule 13).
 - **Images are links on one compare page, never descriptions:** build one page with `system/scripts/image_compare.py build`, link it first, then each file (Rule 14).
 - **Open it for the owner, never steal focus:** open a compare or local HTML review page only with `python3 system/scripts/image_compare.py open <path-or-url>` (or `build --open`); never `open`, `open -g`, `xdg-open`, or `start` by hand. `SWITCHBOARD_FOCUS_OK=1` only when the owner asks to bring it up.
-- **Review surfaces by default:** review deliverables and large information sets are a Markdown note inside the switchboard Obsidian vault (the repo root), written with the `drafting-docs` review-note workflow: `outputs/reviews/<YYYY-MM-DD>-<slug>.md` for cross-cutting reviews, otherwise the owning workstream folder. Pointer: `obsidian://open?vault=switchboard&file=<path>` (never `path=`); the clickable link comes from `review_surface.review_link` (for a note CoS names itself, `python3 system/scripts/review_surface.py link <path>`), never by hand. Show its two lines as rendered. Under wmux the click link is `http://127.0.0.1:7472/n/<id>`, the only form a wmux pane opens; never offer an `obsidian://` URI there as the link to click. Create a Google Doc (template workflow, never a blank Doc) or a hosted site only when the owner explicitly asks for that surface or the content must be shared outside their machine. Existing collaborative Google Docs receive targeted edits only.
+- **Review surfaces by default:** review deliverables and large information sets are a Markdown note inside the switchboard Obsidian vault (the repo root), written with the `drafting-docs` review-note workflow: `outputs/reviews/<YYYY-MM-DD>-<slug>.md` for cross-cutting reviews, otherwise the owning workstream folder. Pointer: `obsidian://open?vault=switchboard&file=<path>` (never `path=`); the clickable link comes from `review_surface.review_link` (or `review_surface.py link <path>`), never by hand. Show its two lines as rendered, never a `127.0.0.1` link. Create a Google Doc (template workflow, never a blank Doc) or a hosted site only when the owner explicitly asks for that surface or the content must be shared outside their machine. Existing collaborative Google Docs receive targeted edits only.
 - Creating, converting, or publishing a doc uses the `drafting-docs` skill. Markdown to Google Docs goes through the template copy plus cleanup, never a paste into a blank Doc.
 
 Per-platform open and link behavior: agents-md-detail.md, "Output Philosophy".
 
 ## Timezone Rule
 - All user-facing dates and times are in **your time zone**: `SWITCHBOARD_TZ` in `~/.switchboard/env`, chosen at install (America/Los_Angeles when unset).
-- The Amp session-context "Today's date" is **UTC**; late in the day west of UTC it is already tomorrow there. Run `date` before any "today", "tomorrow", or day-of-week claim.
+- The session "Today's date" is **UTC** (late in the day west of UTC it is already tomorrow there). Run `python3 system/scripts/owner_time.py now` before any "today", "tomorrow", or day-of-week claim.
 - Label timestamps with their zone: your local zone by default, UTC only when quoting logs or state files.
 
 ## External Comms Linking Rule

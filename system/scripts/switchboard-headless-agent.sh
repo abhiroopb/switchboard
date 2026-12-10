@@ -10,6 +10,9 @@
 #   claude: $SWITCHBOARD_CLAUDE_BIN -p --dangerously-skip-permissions --model <m> --effort <e> <prompt>
 #
 # Usage: switchboard-headless-agent.sh "<prompt>"
+#        switchboard-headless-agent.sh --stdin < prompt.txt
+# --stdin hands the prompt to the CLI on stdin instead of argv. Use it for any prompt that carries a whole
+# document: the OS caps the command line (32,767 characters on Windows, about 1 MB on macOS).
 # The agent's stdout and stderr pass through untouched and the agent's exit code
 # is this script's (exec), so callers keep their `timeout N ...`, output capture
 # and marker checks unchanged.
@@ -22,18 +25,21 @@
 set -uo pipefail
 
 if [[ $# -ne 1 ]]; then
-    echo "usage: switchboard-headless-agent.sh \"<prompt>\"" >&2
+    echo "usage: switchboard-headless-agent.sh \"<prompt>\" | --stdin" >&2
     exit 2
 fi
-prompt="$1"
+# Both CLIs read the prompt from stdin when no prompt argument is given (amp -x and claude -p), so --stdin
+# passes no prompt argument and lets this script's stdin flow through exec.
+prompt_args=("$1")
+[[ "$1" == "--stdin" ]] && prompt_args=()
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-agent="$(python3 "$script_dir/switchboard_agent.py" 2>/dev/null || true)"
+agent="$(python3 "$script_dir/switchboard_agent.py" 2>/dev/null </dev/null || true)"
 [[ "$agent" == "amp" || "$agent" == "claude" ]] || agent=claude
 
 if [[ "$agent" == "amp" ]]; then
     amp_bin="${SWITCHBOARD_AMP_BIN:-$(command -v amp || echo "$HOME/.local/bin/amp")}"
-    exec "$amp_bin" --settings-file "${SWITCHBOARD_AMP_HEADLESS_SETTINGS:-$HOME/.config/amp/settings-headless.json}" -x "$prompt"
+    exec "$amp_bin" --settings-file "${SWITCHBOARD_AMP_HEADLESS_SETTINGS:-$HOME/.config/amp/settings-headless.json}" -x ${prompt_args[@]+"${prompt_args[@]}"}
 fi
 claude_bin="${SWITCHBOARD_CLAUDE_BIN:-$(command -v claude || echo /usr/local/bin/claude)}"
 exec "$claude_bin" -p --dangerously-skip-permissions \
-    --model "${SWITCHBOARD_HEADLESS_CLAUDE_MODEL:-opus}" --effort "${SWITCHBOARD_HEADLESS_CLAUDE_EFFORT:-high}" "$prompt"
+    --model "${SWITCHBOARD_HEADLESS_CLAUDE_MODEL:-opus}" --effort "${SWITCHBOARD_HEADLESS_CLAUDE_EFFORT:-high}" ${prompt_args[@]+"${prompt_args[@]}"}

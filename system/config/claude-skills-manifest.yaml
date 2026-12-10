@@ -74,6 +74,62 @@ sources:
 claude_settings:
   skillListingBudgetFraction: 0.06
 
+# Native deny rules the installer adds to permissions.deny in ~/.claude/settings.json
+# (rt-b4c4b86b4728). They live there, not in the repo .claude/settings.json, because
+# worker tabs start in workstreams/<slug> and never load the repo file. Add-only: a
+# rule dropped here stays in settings.json until removed by hand. Read covers Grep
+# and Glob, Edit covers Write and NotebookEdit; shell and other tools are left to
+# hooks/secrets-gate.ts and guardrail rule 11. On Windows the installer also adds
+# each rule's 8.3 short-name spelling (~/switchboard~1/secrets/**), because a rule on the
+# long name does not match a short-name path. Scripts are not affected, so the
+# password helper and gemini-run.sh still read their files.
+claude_permissions:
+  # Routine CoS commands never prompt (rt-7ba64c748b09): one prompt once held CoS overnight
+  # while every callback waited. Each rule names one script or path.
+  # Deny rules below and the guardrail hooks still win over these.
+  allow:
+    - Bash(bash system/scripts/router-dispatch.sh:*)
+    - Bash(timeout 115 bash system/scripts/router-dispatch.sh:*)
+    - Bash(bash system/scripts/cos-ack.sh:*)
+    - Bash(timeout 60 bash system/scripts/cos-ack.sh:*)
+    - Bash(python3 system/scripts/dispatch.py release:*)
+    - Bash(python3 system/scripts/running-task-state.py:*)
+    - Bash(python3 system/scripts/inbox.py list:*)
+    - Bash(python3 system/scripts/inbox.py json:*)
+    - Bash(timeout 60 python3 system/scripts/inbox.py json:*)
+    - Bash(python3 system/scripts/image_compare.py:*)
+    - Bash(python3 system/scripts/review_surface.py:*)
+    - Bash(python3 system/scripts/owner_time.py:*)
+    - Bash(python3 system/scripts/cos_stuck_watch.py:*)
+    - Read(~/.switchboard/messages/**)
+    - Edit(**/local/cos-pending-after-restart.md)
+    - Edit(**/local/cos-held-briefs/*)
+  deny:
+    - Read(~/.switchboard/secrets/**)
+    - Edit(~/.switchboard/secrets/**)
+    # Phone inbox pairing (rt-9ec7257b48de): only inbox_server.py reads or writes these; guardrail rule 15 covers shells.
+    - Read(~/AppData/Local/switchboard/inbox/**)
+    - Edit(~/AppData/Local/switchboard/inbox/**)
+    - Read(~/.local/share/switchboard/inbox/**)
+    - Edit(~/.local/share/switchboard/inbox/**)
+    # The owner's force-push grants and their log (rt-a798f62b6aa6): only dispatch.py and the guard write these;
+    # guardrail rule 2 covers shells.
+    - Edit(**/.state/force-push-grants.json)
+    - Edit(**/.state/force-push.jsonl)
+
+# Hooks every Claude Code session loads, worker tabs included (rt-e53e98e5b7be). Worker tabs start in
+# workstreams/<slug>, so the repo .claude/settings.json never loads there and the guardrail hook ran on neither Bash
+# nor PowerShell in a worker (found by a guardrail probe). install-claude-skills.py writes
+# each entry into ~/.claude/settings.json as `python3 "<main checkout>/<script>" <args>`, so every session runs main's
+# copy. --with-plugin: the switchboard plugin's bridge already moves a Bash `rm -rf` outside the repo to the Recycle Bin, so
+# the hook leaves Bash rule 3 to it instead of asking.
+claude_hooks:
+  - event: PreToolUse
+    matcher: Bash|PowerShell
+    script: .claude/hooks/switchboard-guardrails.py
+    args: [--with-plugin]
+    timeout: 10
+
 # Shared text for the Anthropic knowledge-work skills, which point at a
 # CONNECTORS.md two levels up that is not vendored.
 x-kwp-connectors: &kwp-connectors
@@ -128,6 +184,73 @@ skills:
     reviewed: 2026-11-01
     edits:
       - {files: SKILL.md, find: "name: design-taste-frontend", replace: "name: taste-skill"}
+      # The page inspector uses switchboard's sanctioned headless profile, never a throwaway one (AGENTS.md,
+      # Browser UI fallback: "Never create a fresh automation profile"; rt-6d3221dc7705).
+      - files: scripts/lib/cdp.mjs
+        find: "import { tmpdir, hostname } from 'node:os';"
+        replace: "import { tmpdir, hostname, homedir } from 'node:os';"
+      - files: scripts/lib/cdp.mjs
+        find: |2-
+              const base = process.env.TASTE_SKILL_TMP || tmpdir();
+              sweepProfiles(base);
+              const dir = mkdtempSync(join(base, 'ad-chrome-'));
+        replace: |2-
+              // switchboard local edit: on a switchboard machine the inspector runs headless in the sanctioned profile
+              // (~/.cache/chrome-devtools-mcp/chrome-profile, or SWITCHBOARD_TASTE_PROFILE), never a throwaway one,
+              // and leaves that folder in place. Only Chrome itself opens it (the browser the headless MCP runs),
+              // off the record (--incognito), so the stored sign-ins scheduled jobs rely on are never read or
+              // written. Elsewhere it keeps upstream's throwaway profile.
+              const sanctioned = process.env.SWITCHBOARD_TASTE_PROFILE || join(homedir(), '.cache', 'chrome-devtools-mcp', 'chrome-profile');
+              const keep = existsSync(sanctioned) && /(^|[\\/])(chrome(\.exe)?|google chrome)$/i.test(exe);
+              const base = process.env.TASTE_SKILL_TMP || tmpdir();
+              if (!keep) sweepProfiles(base);
+              const dir = keep ? sanctioned : mkdtempSync(join(base, 'ad-chrome-'));
+      - files: scripts/lib/cdp.mjs
+        find: |2-
+              const claim = (chrome) => {
+                try {
+        replace: |2-
+              const claim = (chrome) => {
+                if (keep) return;
+                try {
+      - files: scripts/lib/cdp.mjs
+        find: "try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch {}"
+        replace: "try { if (!keep) rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch {}"
+      - files: scripts/lib/cdp.mjs
+        find: "reject(new Error('Chrome exited early, code ' + code"
+        replace: "reject(new Error((keep ? 'The sanctioned headless profile (' + dir + ') is busy: a chrome-devtools-headless session holds it. Never start another browser or profile, and do not ask CoS. Take the same checks with the mcp__chrome-devtools-headless__ tools (serve the folder with python3 -m http.server --bind 127.0.0.1, new_page on that URL, emulate each width 1440, 768 and 390, take_screenshot, evaluate_script), or retry once that session ends. ' : '') + 'Chrome exited early, code ' + code"
+      - files: scripts/lib/cdp.mjs
+        find: "try { if (pid) { if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore' }); else process.kill(pid, 'SIGKILL'); } } catch {}"
+        replace: "try { if (pid && keep) { if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(pid), '/T'], { stdio: 'ignore' }); else process.kill(pid, 'SIGTERM'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500); } } catch {} try { if (pid) { if (process.platform === 'win32') spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore' }); else process.kill(pid, 'SIGKILL'); } } catch {}"
+      - files: scripts/lib/cdp.mjs
+        find: "'--enable-unsafe-swiftshader', `--window-size=${width},${height}`, ...extraArgs, 'about:blank',"
+        replace: "'--enable-unsafe-swiftshader', `--window-size=${width},${height}`, ...(keep ? ['--incognito'] : []), ...extraArgs, 'about:blank',"
+      - files: scripts/lib/cdp.mjs
+        find: "b.proc = proc; b.dir = dir;"
+        replace: "b.proc = proc; b.dir = dir; b.keep = keep;"
+      - files: scripts/lib/cdp.mjs
+        find: "try { rmSync(this.dir, { recursive: true, force: true, maxRetries: 3 }); } catch {}"
+        replace: "try { if (!this.keep) rmSync(this.dir, { recursive: true, force: true, maxRetries: 3 }); } catch {}"
+      # The owner's own templates and saved sites come before a dealt direction (rt-b93d47674eed). The note is
+      # owner-local and leaves the kit, so the text names no host.
+      - files: SKILL.md
+        find: "\n## Page or app screen\n"
+        replace: |
+
+          ## Owner exemplars first (switchboard local edit)
+
+          When the project has `knowledge/build-exemplars.md` (an owner may keep one at the switchboard repo root), read it before
+          step 1. It indexes the owner's own template library and saved sites by job, with a house style
+          the owner approved. When its "Pick by job" table names a close match (a readout, a plan, a gallery, a
+          dashboard, a deck-like page, a hub, a prototype, a personal page), that exemplar sets the
+          structure, components and look: open its file and its poster, follow it, borrow missing parts
+          from its template library, and name it in the report. Skip `draw.mjs` then, and use this skill
+          for the build discipline, the inspector and the look-and-fix loop (steps 6 to 9). Deal a new
+          direction only when nothing in the note fits, such as a public landing page for a new brand, and
+          keep the note's house style (takeaway headings, one accent, quiet containers) inside it. Copy an
+          exemplar's structure and style, never its content or brand marks.
+
+          ## Page or app screen
 
   - name: ui-ux-pro-max
     source: vendor

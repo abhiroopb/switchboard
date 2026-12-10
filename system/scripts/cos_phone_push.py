@@ -64,6 +64,13 @@ ignored gets one Stop block that repeats it (never while stop_hook_active). A re
 config_off, user_present, or no_transport, or a cue ignored twice, goes to
 .state/phone-push/missed.jsonl, and the next-up digest names it (`digest_line`).
 
+The phone app is the delivery path (app_push.py, rt-8b37fec7be6f). Every push decision adds one event with generic
+text ("CoS needs you" or "A task finished") for the paired Switchboard Remote app, which the inbox server hands to the
+phone over Tailscale. Kill switch for the app channel alone: SWITCHBOARD_APP_PUSH=off. The Claude leg
+(the cue that tells CoS to call PushNotification, the Stop audit, the presence-override heal, and the flush line typed
+into CoS) runs only with SWITCHBOARD_PHONE_PUSH_CLAUDE=on; unset means off (CLAUDE_LEG_DEFAULT). With it off, a held
+alert flushes straight to the app from `flush`, and nothing is added to CoS. Tests never send (SWITCHBOARD_PHONE_PUSH_NO_TIMER=1).
+
 CoS launches add CLAUDE_CODE_DISABLE_NOTIFICATION_PRESENCE_CHECK=1 (cmux-helpers.sh
 cos_remote_control_env), so Claude Code's own 60-second presence check, which every
 typed callback trips, leaves the decision to this script.
@@ -106,6 +113,7 @@ KILL_KEY = "SWITCHBOARD_PHONE_PUSH"
 # What an unset switch means. One line each, so a shared copy can ship them off (opt-in).
 PUSH_DEFAULT = "off"
 REMOTE_CONTROL_DEFAULT = "off"
+CLAUDE_LEG_DEFAULT = "off"   # Claude's own push is opt-in; the phone app carries every push
 QUIET_KEY = "SWITCHBOARD_PHONE_PUSH_QUIET"   # "22-7" (the default), "off", or any "<start>-<end>" in whole hours
 AWAY_SECONDS = 300           # no laptop input for 5 minutes
 LOCKED_MIN_IDLE = 60         # a locked screen counts as away after one quiet minute
@@ -334,6 +342,11 @@ def _switch(root: Path, key: str, default: str = "on") -> str:
     return (raw or default).strip().lower()
 
 
+def claude_leg(root: Path) -> bool:
+    """Whether CoS is also told to call PushNotification (SWITCHBOARD_PHONE_PUSH_CLAUDE, default off)."""
+    return _switch(root, "SWITCHBOARD_PHONE_PUSH_CLAUDE", CLAUDE_LEG_DEFAULT) not in {"off", "0", "false", "no"}
+
+
 def override_missing(root: Path, env: Any = None) -> bool:
     """True when this CoS process runs without CLAUDE_CODE_DISABLE_NOTIFICATION_PRESENCE_CHECK=1.
 
@@ -342,6 +355,8 @@ def override_missing(root: Path, env: Any = None) -> bool:
     every push since came back "this terminal is active"). False when Remote Control is off
     for CoS, because launches then leave the override out on purpose (cmux-helpers.sh)."""
     env = os.environ if env is None else env
+    if not claude_leg(root):   # the override only matters for Claude's own push
+        return False
     if _switch(root, "SWITCHBOARD_COS_REMOTE_CONTROL", REMOTE_CONTROL_DEFAULT) in {"off", "0", "false", "no"}:
         return False
     return str(env.get(PRESENCE_ENV) or "").strip() != "1"
@@ -700,14 +715,36 @@ def _cue(root: Path, state: dict[str, Any], session_id: str, items: list[dict[st
     lead = items[order[0]]
     message = compose(lead, len(items) - 1)
     cue_id = f"pp-{digest(lead['key'] + iso(moment))}"
-    pending = [p for p in read_json(pending_path(root, session_id), []) if isinstance(p, dict)]
-    pending.append({"id": cue_id, "message": message, "cued_at": iso(moment), "kind": lead["kind"], "task": lead["task"],
-                    "forced": False, "prev_push_at": state.get("last_push_at"),
-                    "prev_push_kind": state.get("last_push_kind"), "covered": items, "warned": warned})
-    write_json(pending_path(root, session_id), pending)
+    claude = claude_leg(root) and bool(session_id)
+    if claude:   # the Stop audit checks CoS made the PushNotification call
+        pending = [p for p in read_json(pending_path(root, session_id), []) if isinstance(p, dict)]
+        pending.append({"id": cue_id, "message": message, "cued_at": iso(moment), "kind": lead["kind"], "task": lead["task"],
+                        "forced": False, "prev_push_at": state.get("last_push_at"),
+                        "prev_push_kind": state.get("last_push_kind"), "covered": items, "warned": warned})
+        write_json(pending_path(root, session_id), pending)
     state.update({"last_push_at": iso(moment), "last_push_kind": lead["kind"], "held": [], "last_message": message})
+    app = app_leg(root, lead["kind"], len(items) - 1, lead)
+    channels = (["claude"] if claude else []) + (["app"] if app == "added" else [])
     return {**base, "decision": "cued", "id": cue_id, "message": message, "held_named": len(items) - 1,
-            "lead": lead["kind"], "cue": cue_text(message)}
+            "lead": lead["kind"], "cue": cue_text(message) if claude else "", "app": app,
+            "channel": "+".join(channels) or "none"}
+
+
+def app_leg(root: Path, kind: str, held: int, lead: dict[str, Any] | None = None) -> str:
+    """The phone app channel (rt-8b37fec7be6f): one event in .state/phone-push/app-events.jsonl, which the inbox server
+    hands to the paired phone app over Tailscale. Kill switch SWITCHBOARD_APP_PUSH=off. Tests never write. Never raises."""
+    if os.environ.get("SWITCHBOARD_PHONE_PUSH_NO_TIMER") == "1" or os.environ.get("SWITCHBOARD_TEST_SANDBOX") == "1":
+        return "skipped"
+    try:
+        sys.path.insert(0, str(SCRIPTS))
+        import app_push  # noqa: PLC0415
+        workstream = summary = ""
+        if lead:
+            workstream, summary = app_push.detail(root, str(lead.get("task") or ""), str(lead.get("name") or ""),
+                                                  str(lead.get("text") or ""), str(lead.get("kind") or ""))
+        return str(app_push.add(kind, held, root, workstream, summary).get("result"))
+    except Exception as exc:
+        return f"error:{type(exc).__name__}"
 
 
 def _drop_held(root: Path, state: dict[str, Any], reason: str, moment: datetime) -> None:
@@ -1020,6 +1057,10 @@ def flush(root: Path | None = None, at: datetime | None = None) -> dict[str, Any
                 out = {"status": "present", "held": len(held), "idle_s": seen_presence["idle_s"]}
             elif seen_presence["state"] == "unknown":
                 return {"status": "presence-unknown", "held": len(held)}
+            elif not claude_leg(root):
+                # app only: push the hold now, from here, and type nothing into CoS.
+                pushed = _cue(root, state, "", held, moment, {"at": iso(moment), "kind": "flush"})
+                out = {"status": "pushed", "held": len(held), "app": pushed.get("app"), "idle_s": seen_presence["idle_s"]}
             else:
                 state["flush_sent_at"] = iso(moment)
                 out = {"status": "due", "held": len(held), "idle_s": seen_presence["idle_s"]}
@@ -1271,7 +1312,7 @@ def status(root: Path) -> dict[str, Any]:
     return {"setting": setting(root), "enabled": enabled(root), "quiet_hours": in_quiet_hours(moment, root),
             "presence": presence(), "last_push_at": state.get("last_push_at"), "held": len(state.get("held") or []),
             "flush_sent_at": state.get("flush_sent_at"), "flush_timer": read_json(state_dir(root) / "flush-timer.json", {}),
-            "recent": [json.loads(line) for line in recent if line.strip()]}
+            "recent": [json.loads(line) for line in recent if line.strip()], "claude_leg": claude_leg(root)}
 
 
 def main(argv: list[str] | None = None) -> int:

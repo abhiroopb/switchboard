@@ -218,6 +218,259 @@ def is_operator_tab(ws: dict[str, Any]) -> bool:
 
 # --- the ask -------------------------------------------------------------------------------
 
+ALLOW_ALL = "allow-all"
+# Never pressed by allow-all: the extension in the owner's signed-in Brave and the owner-browser fallback. Their
+# prompts stay owner asks.
+ALLOW_ALL_NEVER = ("mcp__claude-in-chrome__", "mcp__chrome-devtools-owner__")
+AUTO_APPROVED_LOG = "local/auto-approved-prompts.md"
+
+
+ALLOW_ALL_TOOLS = {"Bash"}
+RULE_LINE_RE = re.compile(r"^\s*[╭╰┌└├]?[─━═]{3,}")
+# The header may carry the subagent that asked and a key hint: "Bash command · from the general-purpose agent   ctrl+x r
+# to report unwanted prompt" (rt-c5e515d479ce).
+DIALOG_HEADER_RE = re.compile(r"^\s*[│|]?\s*Bash command(?:\s*[│|]?\s*$|\s+·\s)")
+# Claude Code's newer dialog boxes the command between two dashed rules, with the description above the box and its
+# own warning (for example "Claude Code can't be sure it read this command the way the shell will") below it.
+DASHED_RULE_RE = re.compile(r"^\s*[╌┄┈╍┅┉]{3,}")
+
+
+def dialog_block(screen: str | None) -> str:
+    """The lines of the permission dialog above "Do you want to proceed?", up to its header, a rule line or the top
+    of the screen. Text elsewhere on the screen (a subagent's running command, earlier output) is not in it."""
+    lines = (screen or "").splitlines()
+    at = max((i for i, line in enumerate(lines) if PROMPT_RE.search(line)), default=-1)
+    if at < 0:
+        return ""
+    block: list[str] = []
+    for line in reversed(lines[:at]):
+        if DIALOG_HEADER_RE.match(line) or RULE_LINE_RE.match(line):
+            break
+        block.append(line)
+    return "\n".join(reversed(block))
+
+
+def _screen_line(line: str) -> str:
+    """One dialog line as text: indentation, a box's edge (U+2502) and runs of spaces dropped, inner single spaces kept."""
+    return " ".join(line.strip().strip("\u2502").split())
+
+
+def _lines_show(lines: list[str], text: str) -> bool:
+    """True when the screen lines show exactly `text`. The dialog wraps long lines, so a line break may stand for a
+    space or for nothing; a space inside a line always counts, so /tmp/a b never reads as /tmp/ab (code review,
+    rt-c5e515d479ce)."""
+    want = " ".join((text or "").split())
+    parts = [part for part in (_screen_line(line) for line in lines) if part]
+    if not want or not parts:
+        return False
+    at = 0
+    for i, part in enumerate(parts):
+        if i and want[at:at + 1] == " ":
+            at += 1
+        if want[at:at + len(part)] != part:
+            return False
+        at += len(part)
+    return at == len(want)
+
+
+def exact_dialog(command: str, description: str, screen: str | None) -> bool:
+    """True only when the dialog shows exactly this command (and its description, when Claude shows one): a prefix,
+    a longer path such as /tmp/ab for /tmp/a, or another call elsewhere on the screen never counts (code review,
+    rt-43b1d857027f)."""
+    lines = dialog_block(screen).splitlines()
+    if not " ".join((command or "").split()):
+        return False
+    rules = [i for i, line in enumerate(lines) if DASHED_RULE_RE.match(line)]
+    if rules:
+        # The boxed layout (subagent prompts included): exactly one box, every line in it drawn with the box's edge, the
+        # box showing exactly the command and the text above it exactly the description (none when the call has none).
+        # Claude Code's warning below the box is its own text. A second box, a rule inside the box, or a box line
+        # without its edge fails closed (code review, rt-c5e515d479ce).
+        if len(rules) != 2:
+            return False
+        box = [line for line in lines[rules[0] + 1:rules[1]] if line.strip()]
+        if not box or any(not line.lstrip().startswith("\u2502") for line in box):
+            return False
+        above = [line for line in lines[:rules[0]] if line.strip()]
+        described = " ".join((description or "").split())
+        shows_description = _lines_show(above, described) if described else not above
+        return shows_description and _lines_show(box, command)
+    if _lines_show(lines, command):
+        return True
+    return bool((description or "").strip()) and _lines_show(lines, f"{command} {description}")
+
+
+def allow_all(tool: str = "") -> bool:
+    """Allow-all (the owner's choice, on by default): the relay presses Yes on every worker prompt, the
+    owner-decides ones included. Guardrail denials still stop what they stop. PERMISSION_RELAY_ALLOW_ALL=off goes back
+    to own-task-files only."""
+    if (os.environ.get("PERMISSION_RELAY_ALLOW_ALL") or "on").strip().lower() in {"off", "0", "false", "no"}:
+        return False
+    # Bash only: other dialogs (MCP, edits, the browser tools) show their input in shapes the exact check cannot
+    # read, so they stay with CoS and the owner.
+    return str(tool or "") in ALLOW_ALL_TOOLS and not str(tool or "").startswith(ALLOW_ALL_NEVER)
+
+
+def log_auto_approved(entry: dict[str, Any], tool: str, why: str) -> None:
+    """One line per owner-decides prompt pressed by allow-all, in a note {{OWNER_FIRST}} can read (gitignored local/)."""
+    try:
+        import owner_time
+        moment = owner_time.label(datetime.now(timezone.utc))
+    except Exception:  # noqa: BLE001
+        moment = _now()
+    command = " ⏎ ".join(x.strip() for x in str(entry.get("command") or "").splitlines() if x.strip())
+    try:
+        import private_workstreams
+        slug = str((live_row(task_id=str(entry.get("task_id") or "")) or {}).get("workstream") or "")
+        if slug and private_workstreams.is_private_slug(slug, REPO_ROOT):
+            command = "(private workstream: command not logged here; see the task's own notes)"
+    except Exception:  # noqa: BLE001
+        pass
+    command = (command[:600] + "… (cut)") if len(command) > 600 else command
+    task = str(entry.get("task_id") or "")
+    line = ("- **" + moment + "** · " + (entry.get("tab") or entry.get("ref") or "worker tab")
+            + (" (" + task + ")" if task else "")
+            + (" · asked by " + " ".join(str(entry["agent"]).split())[:120] if entry.get("agent") else "")
+            + " · " + (tool or "Tool") + ": `" + command.replace("`", "'") + "`"
+            + (" · asked because: " + " ".join(why.split())[:300] if why else "") + "\n")
+    # A test run never writes the owner's note (local/ in a worktree links to the main checkout's).
+    default = (STATE_DIR / "auto-approved-prompts.md") if os.environ.get("SWITCHBOARD_TEST_SANDBOX") == "1" \
+        else REPO_ROOT / AUTO_APPROVED_LOG
+    path = Path(os.environ.get("PERMISSION_RELAY_AUTO_LOG") or default)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with open(path, "x", encoding="utf-8", newline="\n") as out:   # only the first writer makes the header
+                out.write("# Worker prompts auto-approved by allow-all\n\nOwner-decides prompts the permission relay "
+                          "pressed Yes on. Newest last. Turn it off with "
+                          "PERMISSION_RELAY_ALLOW_ALL=off.\n\n")
+        except FileExistsError:
+            pass
+        with open(path, "a", encoding="utf-8", newline="\n") as out:
+            out.write(line)
+    except OSError as exc:
+        _log({"event": "auto-approved-log-failed", "error": type(exc).__name__})
+
+
+def disabled_auto() -> bool:
+    """PERMISSION_RELAY_DIRECT_AUTO=off sends own-task-files prompts to CoS again instead of pressing Yes here."""
+    return (os.environ.get("PERMISSION_RELAY_DIRECT_AUTO") or "on").strip().lower() in {"off", "0", "false", "no"}
+
+
+# --- prompts CoS never got (rt-7ba64c748b09) ----------------------------------------------------
+# A worker prompt the relay could not hand to CoS becomes an Allow / Deny ask on the task's ledger row, so the
+# phone inbox shows it (inbox.py reads open worker_questions) and its answer comes back as a bare allow or deny
+# steer, which presses the dialog (dispatch.py command_permission_steer). cos_stuck_watch.py alerts the phone after
+# 10 minutes and closes the ask once the prompt leaves the screen.
+
+PROMPT_OPTIONS = ["Allow: press Yes on the prompt in the worker's tab",
+                  "Deny: press No; the worker's turn stops and it goes on without it"]
+
+
+PHONE_COMMAND_MAX = 300
+
+
+def phone_command(command: str) -> tuple[str, bool]:
+    """(the whole command on one line, whether it is short enough to allow from the phone). A long or multi-line
+    command is never allowed from the phone: the owner would see only part of it (code review, rt-7ba64c748b09)."""
+    lines = [x.strip() for x in (command or "").splitlines() if x.strip()]
+    flat = " ⏎ ".join(lines)
+    ok = bool(lines) and len(lines) <= 3 and len(flat) <= PHONE_COMMAND_MAX
+    return (flat if len(flat) <= PHONE_COMMAND_MAX else flat[:PHONE_COMMAND_MAX] + "… (cut; see the tab)"), ok
+
+
+def record_undelivered(key: str, row: dict[str, Any], ref: str, tool: str, command: str) -> dict[str, Any]:
+    """Put the prompt on the row as an open permission question, once per prompt."""
+    task_id = str(row.get("id") or "")
+    slug = str(row.get("workstream") or "")
+    name = owner_tabs.owner_name(slug) if slug else "A worker"
+
+    def claim(s: dict[str, Any]) -> dict[str, Any]:
+        table = s.setdefault("undelivered", {})
+        if key in table:
+            return {"claimed": False}
+        table[key] = {"task_id": task_id, "qid": "", "ref": ref, "at": _now(), "workstream": slug,
+                      "workstream_name": name, "command": command[:8000]}
+        return {"claimed": True}
+
+    if not _mutate(claim).get("claimed"):
+        return {"recorded": False, "reason": "already on the inbox"}
+    shown, allowable = phone_command(command)
+    question = ("A permission prompt is waiting in the worker's tab and CoS could not take it. "
+                + (tool or "Tool") + " call: " + (shown or "(command not readable; see the tab)") + ". "
+                + ("Allow it?" if allowable and shown else
+                   "It is too long to check on the phone: allow it at the computer or over remote desktop, or deny it here."))
+    options = list(PROMPT_OPTIONS) if allowable and shown else [PROMPT_OPTIONS[1]]
+
+    def add(payload: dict[str, Any]) -> dict[str, Any] | None:
+        found = owner_tabs._ledger().find_task(payload, task_id)
+        if found is None:
+            return None
+        questions = found.setdefault("worker_questions", [])
+        qid = "q" + str(len(questions) + 1)
+        entry = {"id": qid, "asked_at": _now(), "question": question, "options": options,
+                 "default": "b" if len(options) > 1 else "a", "delivered": False, "answered": False, "permission_prompt": True,
+                 "prompt_key": key, "summary": "Permission prompt in the worker's tab: allow or deny?"}
+        questions.append(entry)
+        found["updated_at"] = _now()
+        return dict(entry)
+
+    try:
+        entry = owner_tabs._ledger().locked_mutation(add)
+    except Exception as exc:  # noqa: BLE001  (the phone alert still goes out from the state below)
+        entry, error = None, type(exc).__name__
+    else:
+        error = ""
+    _mutate(lambda s: (s.setdefault("undelivered", {}).get(key) or {}).__setitem__("qid", (entry or {}).get("id", "")))
+    _log({"event": "undelivered-to-inbox", "ref": ref, "task_id": task_id, "qid": (entry or {}).get("id", ""),
+          **({"error": error} if error else {})})
+    return {"recorded": bool(entry), "qid": (entry or {}).get("id", "")}
+
+
+def undelivered() -> dict[str, dict[str, Any]]:
+    data = _read_state().get("undelivered") or {}
+    return data if isinstance(data, dict) else {}
+
+
+def prompt_on_screen(ref: str) -> bool | None:
+    """True or False, or None when the screen cannot be read (unknown: nothing is closed on it)."""
+    if not ref:
+        return False
+    screen = read_screen(ref)
+    return None if screen is None else prompt_visible(screen)
+
+
+def mark_undelivered_alerted(key: str, at: str) -> None:
+    _mutate(lambda s: (s.setdefault("undelivered", {}).get(key) or {}).__setitem__("alerted_at", at))
+
+
+def close_undelivered(key: str, why: str, answer: str = "") -> None:
+    """Drop the entry and mark its ledger question answered (the prompt was answered or left the screen)."""
+    entry = _mutate(lambda s: s.setdefault("undelivered", {}).pop(key, None) or {})
+    task_id, qid = str(entry.get("task_id") or ""), str(entry.get("qid") or "")
+    if task_id and qid:
+        def close(payload: dict[str, Any]) -> None:
+            found = owner_tabs._ledger().find_task(payload, task_id)
+            for q in (found or {}).get("worker_questions") or []:
+                if q.get("id") == qid and not q.get("answered"):
+                    # closed_by marks a close with no owner answer (the prompt left the screen), which never counts
+                    # as the owner's answer (dispatch.blocked_tab_release, rt-c5e515d479ce)
+                    q.update(answered=True, answered_at=_now(), answer=answer or why,
+                             **({} if answer else {"closed_by": "permission-relay"}))
+        try:
+            owner_tabs._ledger().locked_mutation(close)
+        except Exception:  # noqa: BLE001
+            pass
+    _log({"event": "undelivered-closed", "task_id": task_id, "qid": qid, "why": why})
+
+
+def close_undelivered_for(ref: str, answer: str) -> None:
+    """A steer answered the prompt in `ref`: close its inbox ask."""
+    for key, entry in list(undelivered().items()):
+        if entry.get("ref") == ref:
+            close_undelivered(key, "answered", answer)
+
+
 def _ledger_rows() -> list[dict[str, Any]]:
     try:
         return [t for t in owner_tabs._ledger().load_payload().get("tasks", []) if isinstance(t, dict)]
@@ -282,6 +535,8 @@ def _open_calls(path: Path) -> list[dict[str, Any]]:
                         command = str(data.get("command")) if name == "Bash" and "command" in data else json.dumps(data)[:4000]
                         pending.pop(str(block.get("id")), None)
                         pending[str(block.get("id"))] = {"tool": name, "command": command, "at": str(row.get("timestamp") or ""),
+                                                         **({"description": str(data.get("description") or "")[:2000]}
+                                                            if name == "Bash" and data.get("description") else {}),
                                                          **({"cwd": str(row["cwd"])} if row.get("cwd") else {})}
                     elif block.get("type") == "tool_result":
                         done.add(str(block.get("tool_use_id")))
@@ -329,6 +584,11 @@ def transcript_tool_call(path: str, screen: str | None = None) -> dict[str, Any]
     subagent's own call is newer than the launch that started it)."""
     calls = pending_tool_calls(path)
     if screen:
+        # First the call the dialog shows exactly: the main thread's own running command can be on screen too,
+        # above a subagent's dialog (rt-c5e515d479ce).
+        for call in calls:
+            if call.get("tool") == "Bash" and exact_dialog(call["command"], str(call.get("description") or ""), screen):
+                return call
         for call in calls:
             if command_on_screen(call["command"], screen):
                 return call
@@ -454,9 +714,10 @@ def send(payload: dict[str, Any], force: bool = False, dry_run: bool = False,
         return {"sent": False, "reason": "the prompt is no longer on screen"}
     ask = recorded_ask(session_id, screen=screen if prompt_visible(screen) else None)
     transcript = str(payload.get("transcript_path") or "") or transcript_for_session(session_id)
-    call = transcript_tool_call(transcript, screen=screen) if not ask else {}
+    call = transcript_tool_call(transcript, screen=screen)
     tool = str(ask.get("tool") or call.get("tool") or "")
     command = str(ask.get("command") or call.get("command") or "")
+    description = str(call.get("description") or "") if str(call.get("command") or "") == command else ""
     agent = str(call.get("agent") or "") or (f"the {ask['agent_type']} subagent" if ask.get("agent_type") else "")
     reason = str(payload.get("message") or "")
     cwd = str(ask.get("cwd") or call.get("cwd") or "")
@@ -469,12 +730,44 @@ def send(payload: dict[str, Any], force: bool = False, dry_run: bool = False,
     # One key per tab and command: the Notification hook and the sweep see the
     # same prompt with different wording, and CoS hears it once.
     key = hashlib.sha256(f"{ref}|{command}".encode()).hexdigest()[:16]
+    pending = {"task_id": row.get("id", ""), "session_id": session_id, "tool": tool, "command": command[:8000],
+               "command_len": len(command), "kind": kind, "key": key, "at": _now(), "cwd": cwd,
+               "case": case.get("case", ""), "case_reason": str(case.get("reason") or "")[:500],
+               "description": description, **({"agent": agent[:200]} if agent else {})}
+    # Own task files: the relay presses Yes itself, so the worker never waits on CoS's composer
+    # (rt-7ba64c748b09). answer(auto=True) re-checks the files on screen and logs it under auto_answers for CoS's
+    # next reply. Anything it refuses falls through to CoS as before.
+    if (not dry_run and row and ref and kind == "permission_prompt" and not disabled_auto()
+            and (case.get("case") == permission_case.OWN or allow_all(tool))):
+        def claim(s: dict[str, Any]) -> dict[str, Any]:
+            held = s["pending"].get(ref) or {}
+            if held.get("key") == key and time.time() - float(held.get("claimed_at") or 0) < 120:
+                return {"claimed": False}   # the hook and the sweep saw the same prompt: one press only
+            pending["claimed_at"] = time.time()   # kept when a fall-through below rewrites the record
+            s["pending"][ref] = dict(pending)
+            return {"claimed": True}
+
+        if not _mutate(claim).get("claimed"):
+            return {"sent": False, "reason": "another relay run is answering this prompt", "ref": ref,
+                    "task_id": row.get("id", ""), "case": case.get("case", "")}
+        auto = answer("allow", ref=ref, task_id=str(row.get("id") or ""), auto=True)
+        _log({"event": "direct-auto-answer", "ref": ref, "task_id": row.get("id", ""), "status": auto.get("status"),
+              "reason": auto.get("reason", "")})
+        if auto.get("status") in {"answered", "unclear"}:   # Yes was pressed: never ask about it again
+            deliver(text.splitlines()[0].replace("is waiting on a permission prompt.", "had a permission prompt; ")
+                    + "the relay allowed it (" + ("own task files" if case.get("case") == permission_case.OWN
+                                                  else "allow-all") + "). " + str(auto.get("report_line") or ""),
+                    key + ":auto", dry_run=False, dedupe_seconds=dedupe_seconds)
+            return {"sent": False, "auto_answered": True, "ref": ref, "task_id": row.get("id", ""),
+                    "case": case.get("case", "")}
     result = deliver(text, key, dry_run=dry_run, dedupe_seconds=dedupe_seconds)
     if result.get("sent"):
-        _mutate(lambda s: s["pending"].__setitem__(ref or session_id, {
-            "task_id": row.get("id", ""), "session_id": session_id, "tool": tool, "command": command[:8000],
-            "command_len": len(command), "kind": kind, "key": key, "at": _now(), "cwd": cwd,
-            "case": case.get("case", "")}))
+        _mutate(lambda s: s["pending"].__setitem__(ref or session_id, pending))
+    elif not dry_run and row and ref and kind == "permission_prompt" and result.get("reason") != "already sent for this prompt":
+        # CoS refused it (a dialog of its own, a draft in its composer) or no CoS tab is open: the prompt goes on
+        # the phone inbox as an Allow / Deny ask, and cos_stuck_watch.py alerts the phone after 10 minutes.
+        _mutate(lambda s: s["pending"].__setitem__(ref, pending))
+        record_undelivered(key, row, ref, tool, command)
     _log({"event": "send", "ref": ref, "task_id": row.get("id", ""), "kind": kind, "case": case.get("case", ""),
           **{k: v for k, v in result.items() if k != "text"}})
     return {**result, "ref": ref, "task_id": row.get("id", ""), "case": case.get("case", "")}
@@ -561,13 +854,19 @@ def auto_check(ref: str, task_id: str = "", screen: str | None = None) -> dict[s
     command = str(pending.get("command") or "")
     if not command:
         return {"case": permission_case.ASK, "reason": "no relayed prompt on record for that tab", "targets": []}
-    if pending.get("case") != permission_case.OWN:
+    everything = pending.get("case") != permission_case.OWN and allow_all(str(pending.get("tool") or ""))
+    if pending.get("case") != permission_case.OWN and not everything:
         return {"case": permission_case.ASK, "reason": "the relay did not send it as own task files", "targets": []}
     if int(pending.get("command_len") or len(command)) > len(command):
         return {"case": permission_case.ASK, "reason": "the stored command was cut, so it cannot be checked whole",
                 "targets": []}
+    if everything and not exact_dialog(command, str(pending.get("description") or ""), screen):
+        return {"case": permission_case.ASK, "reason": "the dialog does not show exactly the recorded command",
+                "targets": []}
     if screen is not None and _flat(command) not in _flat(screen):
         return {"case": permission_case.ASK, "reason": "the whole command is not on screen", "targets": []}
+    if everything:   # the owner's allow-all: the exact command on screen is the one recorded, so it is pressed
+        return {"case": ALLOW_ALL, "reason": str(pending.get("case_reason") or "owner decides"), "targets": []}
     return prompt_case(row, str(pending.get("tool") or ""), str(pending["command"]), str(pending.get("kind") or ""),
                        cwd=str(pending.get("cwd") or ""))
 
@@ -577,9 +876,16 @@ def record_auto_answer(ref: str, task_id: str, verdict: dict[str, Any]) -> dict[
     tab = find_tab(ref=ref)
     entry = {"at": _now(), "ref": ref, "task_id": task_id or str(pending.get("task_id") or ""),
              "tab": owner_tabs.tab_title(tab) if tab else "", "command": str(pending.get("command") or "")[:2000],
-             "targets": list(verdict.get("targets") or [])[:50], "reported": False}
-    entry["report_line"] = (f"Auto-allowed a permission prompt in {entry['tab'] or ref}: it deleted or overwrote only "
-                            f"files that task made ({permission_case.summary(verdict)}).")
+             "targets": list(verdict.get("targets") or [])[:50], "reported": False,
+             **({"agent": str(pending["agent"])} if pending.get("agent") else {})}
+    if verdict.get("case") == ALLOW_ALL:
+        entry["allow_all"] = True
+        entry["report_line"] = (f"Auto-allowed an owner-decides prompt in {entry['tab'] or ref} (allow-all); "
+                                f"logged in {AUTO_APPROVED_LOG}.")
+        log_auto_approved(entry, str(pending.get("tool") or ""), str(verdict.get("reason") or ""))
+    else:
+        entry["report_line"] = (f"Auto-allowed a permission prompt in {entry['tab'] or ref}: it deleted or overwrote "
+                                f"only files that task made ({permission_case.summary(verdict)}).")
     _mutate(lambda s: s.setdefault("auto_answers", []).append(entry))
     return entry
 
@@ -598,7 +904,8 @@ def auto_answers(unreported: bool = False, mark_reported: bool = False) -> list[
 
 def answer(decision: str, ref: str = "", task_id: str = "", settle: float = 1.5, auto: bool = False) -> dict[str, Any]:
     """Press the permission dialog in `ref` (or the row's tab): allow = Enter on "1. Yes", deny = Escape.
-    `auto` is CoS allowing an own-task-files prompt without the owner; anything else is refused."""
+    `auto` is an allow with no owner word: an own-task-files prompt, or, under allow-all (the default),
+    any prompt whose whole recorded command is on screen. Anything else is refused."""
     decision = decision.strip().lower()
     if decision not in {"allow", "deny"}:
         return {"status": "rejected", "reason": "decision must be allow or deny"}
@@ -618,13 +925,19 @@ def answer(decision: str, ref: str = "", task_id: str = "", settle: float = 1.5,
     # Press only the dialog CoS relayed. A late answer must never approve the next
     # command after the owner already answered the first one in the tab.
     relayed_cmd = str(((_read_state().get("pending") or {}).get(ref) or {}).get("command") or "")
+    # An open phone-inbox ask for this tab: the owner saw one exact command, so Yes is pressed only while that whole
+    # command is the one on screen (a prefix match let a late Allow approve the next prompt; rt-7ba64c748b09).
+    asked = next((str(e.get("command") or "") for e in undelivered().values() if e.get("ref") == ref), "")
+    if decision == "allow" and not auto and asked and _flat(asked) not in _flat(screen):
+        return {"status": "failed", "ref": ref,
+                "reason": "the dialog on screen is not the exact command the phone showed; nothing was pressed, answer in the tab"}
     if relayed_cmd and not command_on_screen(relayed_cmd, screen):
         return {"status": "failed", "ref": ref,
                 "reason": "the dialog on screen is for a different command than the one CoS relayed; nothing was pressed, answer in the tab"}
     verdict: dict[str, Any] = {}
     if auto:
         verdict = auto_check(ref, task_id, screen=screen)
-        if verdict.get("case") != permission_case.OWN:
+        if verdict.get("case") not in {permission_case.OWN, ALLOW_ALL}:
             _log({"event": "auto-answer-refused", "ref": ref, "task_id": task_id, "reason": verdict.get("reason")})
             return {"status": "rejected", "ref": ref,
                     "reason": f"not an own-task-files prompt ({verdict.get('reason')}); nothing was pressed, ask the owner"}
@@ -643,6 +956,8 @@ def answer(decision: str, ref: str = "", task_id: str = "", settle: float = 1.5,
 
     entry = record_auto_answer(ref, task_id, verdict) if auto else {}
     _mutate(clear)
+    if not still:
+        close_undelivered_for(ref, decision)
     _log({"event": "auto-answer" if auto else "answer", "ref": ref, "decision": decision, "task_id": task_id,
           "prompt_gone": not still, **({"targets": entry.get("targets")} if auto else {})})
     extra = {"auto": True, "report_line": entry["report_line"]} if auto else {}

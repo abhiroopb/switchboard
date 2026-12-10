@@ -74,9 +74,9 @@ for (const title of ['🧭 CoS', '🔧 Switchboard Maintenance 2']) {
   }, 30_000)
 }
 
-test('the CoS delivery gate still asks on a CoS write outside orchestration paths', async () => {
+test('the CoS delivery gate refuses, never asks, on a CoS write outside orchestration paths', async () => {
   const r = await timedPreToolUse('Write', { file_path: REPO_FILE, content: 'draft' }, '🧭 CoS')
-  expect(r.hook.permissionDecision).toBe('ask')
+  expect(r.hook.permissionDecision).toBe('deny')
   expect(r.ms).toBeLessThan(BUDGET_MS)
 }, 30_000)
 

@@ -8,7 +8,14 @@
   Runtime native (default): every task runs Git for Windows bash.exe, and
   switchboard-env.sh selects wmux and exports CMUX_BIN. The action is
 
-    "<bash.exe>" -c "export MSYSTEM=<UCRT64 or MINGW64> LANG=en_US.UTF-8 PATH=<its bin>:/usr/bin:$HOME/bin:$PATH; source '<root posix>/system/windows/switchboard-env.sh'; cd '<root posix>' && bash <script> <args>"
+    "<bash.exe>" -c "export MSYSTEM=<UCRT64 or MINGW64> LANG=en_US.UTF-8 PATH=<its bin>:/usr/bin:$HOME/bin:$PATH; source '<root posix>/system/windows/switchboard-env.sh'; cd '<root posix>' || { <log it>; exit 1; }; source system/windows/task-run.sh 2>/dev/null || <single-run fallback>; switchboard_task_run '<log>' bash <script> <args>"
+
+  switchboard_task_run (system/windows/task-run.sh) appends output and a timestamped
+  "[switchboard task] exit <code>" line to the log and retries a silent exit 127 (one that
+  left nothing in the log) twice, 30 s apart: a run started in a momentary Modern
+  Standby wake can die at the real wake with a Windows status Git Bash reports as a
+  silent 127 (rt-44759ffdf476).
+  Never WakeToRun: the tasks wait for the laptop to wake on its own.
 
   Not a login shell: -l reads /etc/profile and sources
   ~/.bashrc, about 58 processes before the task does anything, and a kernel leak on
@@ -29,7 +36,7 @@
     com.switchboard.cmux-closed-workspaces   at logon, kept alive   daemon/cmux-closed-workspaces.py
     com.switchboard.cos-autostart            once at logon  launch-cos.sh --at-logon (wmux, then CoS with Remote Control)
     com.switchboard.log-rotate               daily 03:30    rotate-logs.sh
-    com.switchboard.local-backup             daily 02:30, and 10 min after sign-in   local_backup.py run --if-due
+    com.switchboard.local-backup             daily 02:30 and 14:30, and 10 min after sign-in   local_backup.py run --if-due
                                        (missed runs start at wake; the sign-in trigger catches a night
                                        nobody was signed in, and --if-due skips when today's copy exists)
     com.switchboard.amp-mem-weekly-distill   Sunday 09:00   daemon/amp-mem-weekly-distill.sh
@@ -124,12 +131,20 @@ $Jobs = @(
   # that night's copy. So it also runs 10 minutes
   # after each sign-in (once the desktop and Dropbox are up), and --if-due makes either
   # trigger a no-op when today's full copy exists or a run is going.
-  @{ Label = "com.switchboard.local-backup";           Cmd = "python3 system/scripts/local_backup.py run --if-due"; Log = "system/logs/local-backup.log";            Kind = "daily";   At = "02:30"; CatchUpAtLogOn = "PT10M" },
+  # A failed 02:30 start is never retried either: one night it exited 127 at wake from
+  # sleep, as other tasks did, and nobody signed in that day, so that day got
+  # no copy. AlsoAt adds a 14:30 daily start on the same action, a no-op once 02:30 worked.
+  # The 127 itself is now retried inside the run (task-run.sh, rt-44759ffdf476); 14:30
+  # stays for a start that is lost outright.
+  @{ Label = "com.switchboard.local-backup";           Cmd = "python3 system/scripts/local_backup.py run --if-due"; Log = "system/logs/local-backup.log";            Kind = "daily";   At = "02:30"; AlsoAt = "14:30"; CatchUpAtLogOn = "PT10M" },
   @{ Label = "com.switchboard.amp-mem-weekly-distill"; Cmd = "bash daemon/amp-mem-weekly-distill.sh";             Log = ".state/amp-mem-weekly-distill.out.log";     Kind = "weekly";  At = "09:00"; Day = "Sunday" },
   # wmux opens only http(s) links, so note links in CoS reports go through this
   # 127.0.0.1 server (review_surface note_link_mode "http"). `ensure` starts it
   # when it is down and is a no-op otherwise.
   @{ Label = "com.switchboard.note-links";             Cmd = "python3 system/scripts/mux/note-links.py ensure";  Log = "system/state/logs/note-links.out.log";       Kind = "every";   Minutes = 10 },
+  # The phone inbox page (rt-9ec7257b48de): `ensure` starts inbox_server.py on 127.0.0.1:9791 once a phone is
+  # paired (or a pairing is waiting), and does nothing before that. tailscale serve on 8443 reaches it.
+  @{ Label = "com.switchboard.phone-inbox";            Cmd = "python3 system/scripts/inbox_server.py ensure";    Log = "system/state/logs/phone-inbox.out.log";      Kind = "every";   Minutes = 10 },
   # CoS on the phone after a reboot. Once per sign-in: starts
   # wmux, lets it restore (a resumed CoS keeps its Remote Control), and opens a CoS with
   # --remote-control only when no live CoS came back. Kill switch SWITCHBOARD_COS_AUTOSTART=off.
@@ -180,6 +195,10 @@ function Find-GitBash {
   return $null
 }
 
+# The single run the task action falls back to when system/windows/task-run.sh is not in the
+# repo yet (a task re-registered from a branch before it lands): no retry, same log line.
+$TaskRunFallback = 'switchboard_task_run() { local log="$1" rc; shift; "$@" < /dev/null >> "$log" 2>&1; rc=$?; [ "$rc" -eq 0 ] || echo "[switchboard task] exit $rc" >> "$log"; return "$rc"; }'
+
 function To-PosixPath([string]$win) {
   # C:\Dev\x -> /c/Dev/x (the MSYS form Git Bash understands).
   if ($win -match '^([A-Za-z]):[\\/](.*)$') {
@@ -194,18 +213,22 @@ function Native-Action([string]$bashExe, [string]$rootPosix, [string]$cmd, [stri
   # mux_init, so a task sees the same environment as an interactive Git Bash.
   # An interactive-logon console task would flash a window, so conhost
   # --headless hosts bash.exe.
-  # Under conhost --headless the process has no stdin handle, and a child that
-  # inherits it fails (Python raises WinError 6), so the command reads /dev/null.
-  # A nonzero exit is also written to the log, because conhost may hide it from
-  # Task Scheduler's LastTaskResult.
+  # The command runs through switchboard_task_run (system/windows/task-run.sh): stdin from
+  # /dev/null (under conhost --headless a child that inherits no stdin handle fails,
+  # Python raises WinError 6), output appended to the log, a timestamped
+  # "[switchboard task] exit <code>" line for a nonzero exit (conhost may hide it from
+  # LastTaskResult), and up to two retries of exit 127, the silent start failure of a
+  # run Task Scheduler started in a momentary standby wake (rt-44759ffdf476).
+  # $TaskRunFallback keeps the old single run when task-run.sh is missing.
   $logDir = $logPosix.Substring(0, $logPosix.LastIndexOf('/'))
   # Recent Git for Windows ships ucrt64, older ones mingw64; bash.exe sits in <root>\usr\bin or <root>\bin.
   $gitRoot = Split-Path -Parent (Split-Path -Parent $bashExe)
   if ((Split-Path -Leaf $gitRoot) -eq "usr") { $gitRoot = Split-Path -Parent $gitRoot }
   $msys = if (Test-Path -LiteralPath (Join-Path $gitRoot "ucrt64\bin\git.exe")) { "UCRT64" } else { "MINGW64" }
   $msysBin = "/" + $msys.ToLower() + "/bin"
-  $inner = "export MSYSTEM=$msys LANG=en_US.UTF-8 PATH=${msysBin}:/usr/bin:`$HOME/bin:`$PATH; source '$rootPosix/system/windows/switchboard-env.sh' 2>/dev/null; [ -d '$logDir' ] || mkdir -p '$logDir'; cd '$rootPosix' && $cmd < /dev/null >> '$logPosix' 2>&1"
-  $inner += '; rc=$?; if [ "$rc" -ne 0 ]; then echo "[switchboard task] exit $rc" >> ' + "'$logPosix'" + '; fi; exit "$rc"'
+  $inner = "export MSYSTEM=$msys LANG=en_US.UTF-8 PATH=${msysBin}:/usr/bin:`$HOME/bin:`$PATH; source '$rootPosix/system/windows/switchboard-env.sh' 2>/dev/null; [ -d '$logDir' ] || mkdir -p '$logDir'; "
+  $inner += "cd '$rootPosix' || { echo '[switchboard task] exit 1 (repo folder not reachable)' >> '$logPosix'; exit 1; }; "
+  $inner += "source system/windows/task-run.sh 2>/dev/null || $TaskRunFallback; switchboard_task_run '$logPosix' $cmd"
   $escaped = $inner -replace '"', '\"'
   $bashArgs = "`"$bashExe`" -c `"$escaped`""
   if ($NoHeadless) { return @{ Execute = $bashExe; Argument = "-c `"$escaped`"" } }
@@ -368,6 +391,12 @@ foreach ($job in $Jobs) {
       $catchUp = New-ScheduledTaskTrigger -AtLogOn -User ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
       $catchUp.Delay = $job.CatchUpAtLogOn
       $trigger += $catchUp
+    }
+    if ($job.ContainsKey("AlsoAt")) {
+      if ($job.Kind -ne "daily") { throw "AlsoAt is supported on a daily job only" }
+      # A second daily start on the same action, the retry for a start that failed.
+      $retry = New-ScheduledTaskTrigger -Daily -At $job.AlsoAt
+      $trigger += $retry
     }
     $settings = Task-Settings $job
     # Interactive user, limited token, runs only while logged on. Hidden window.

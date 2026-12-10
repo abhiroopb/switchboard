@@ -81,6 +81,16 @@ fail_prerequisite() {
     local reason="$1"
     log "ERROR: $reason"
     printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$reason" > "$FAILURE_MARKER"
+    # rt-a6f76764c45b: a missing tasks file or scheduler is how Dropbox rewriting the
+    # checkout first showed (every tick for hours, told to no one).
+    # Run the drift check from git HEAD, because Dropbox may have removed its working copy
+    # too; it sends CoS one urgent line, deduplicated in .state/dropbox-drift.json.
+    if git -C "$REPO_ROOT" cat-file -e HEAD:system/scripts/dropbox_drift.py 2>/dev/null; then
+        git -C "$REPO_ROOT" show HEAD:system/scripts/dropbox_drift.py \
+            | "$PY" - --repo "$REPO_ROOT" check --alert >> "$LOG_FILE" 2>&1 || true
+    else
+        log "ERROR: drift check unavailable: git HEAD has no system/scripts/dropbox_drift.py or git cannot read it"
+    fi
     exit 1
 }
 

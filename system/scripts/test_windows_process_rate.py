@@ -18,6 +18,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parent
 REPO = SCRIPTS.parents[1]
@@ -205,6 +206,20 @@ class BadgeTests(unittest.TestCase):
         self.assertTrue(self.badge.unchanged(self.file, counts, 1100.0))
         self.assertFalse(self.badge.unchanged(self.file, {"cos": [2, 2]}, 1100.0))
         self.assertFalse(self.badge.unchanged(self.file, counts, 1000.0 + self.badge.REFRESH_SECONDS + 1))
+
+    def test_a_hold_set_or_lifted_republishes_at_once(self):
+        # rt-5173ebc3e043: the hold's status line rides with the badge counts.
+        import dispatch_hold
+        state = Path(self.tmp)
+        with patch.object(self.badge, "HOLD_STATE_DIR", state), \
+                patch.object(self.badge, "run_script", side_effect=lambda name, argv: "" if name == "surface-registry.py" else "{}"):
+            before = self.badge.current_counts()
+            self.file.write_text(json.dumps({"counts": before, "at": 1000.0}), encoding="utf-8")
+            self.assertTrue(self.badge.unchanged(self.file, before, 1100.0))
+            dispatch_hold.turn_on("{{OWNER_FIRST}}", "repo restore", state)
+            after = self.badge.current_counts()
+        self.assertNotEqual(before, after)
+        self.assertFalse(self.badge.unchanged(self.file, after, 1100.0))
 
 
 class DigestRetryTests(unittest.TestCase):

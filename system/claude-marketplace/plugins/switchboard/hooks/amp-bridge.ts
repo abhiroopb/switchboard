@@ -17,7 +17,7 @@
 // unavailable, Amp-only tools (send_thread_message, create_thread, wait_for_threads)
 // never arrive so the dispatch and wait guards are inert.
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { exec } from 'node:child_process'
@@ -100,6 +100,8 @@ function readStdin(): Promise<string> {
 
 /** Claude tool call → Amp tool call. Returns null for tools with no Amp meaning. */
 const BRIDGE_WORKDIR = '__switchboard_bridge_workdir'
+/** Set on a PowerShell call mapped to Amp's Bash tool, so a plugin can tell the shells apart. */
+export const BRIDGE_SHELL = '__switchboard_bridge_shell'
 
 function toAmpToolCall(name: string, input: Record<string, unknown>, cwd = ''): { tool: string; input: Record<string, unknown> } {
   switch (name) {
@@ -107,6 +109,11 @@ function toAmpToolCall(name: string, input: Record<string, unknown>, cwd = ''): 
       // Amp's Bash input carries `workdir`; Claude's hook input has the session cwd.
       // Rule 3 (rm -rf) resolves relative targets against it.
       return { tool: 'Bash', input: { ...input, cmd: String(input.command ?? ''), ...(cwd && !('workdir' in input) ? { workdir: cwd, [BRIDGE_WORKDIR]: true } : {}) } }
+    case 'PowerShell':
+      // Every shell rule reads the command text, so a PowerShell call is checked as a Bash call (rt-e53e98e5b7be:
+      // the guardrails ran on Bash only, and a worker's PowerShell launch went through unchecked). A rewrite a rule
+      // makes is Bash syntax, so pre-tool-use refuses it for PowerShell instead of passing it on (see powerShellRewrite).
+      return { tool: 'Bash', input: { cmd: String(input.command ?? ''), [BRIDGE_SHELL]: 'PowerShell', ...(cwd ? { workdir: cwd, [BRIDGE_WORKDIR]: true } : {}) } }
     case 'Edit':
     case 'MultiEdit':
     case 'NotebookEdit':
@@ -134,7 +141,7 @@ function toClaudeInput(name: string, ampInput: Record<string, unknown>): Record<
 
 // ── Amp PluginAPI shim ────────────────────────────────────────────────
 
-type Handler = { event: string; fn: (event: unknown, ctx: unknown) => unknown }
+type Handler = { event: string; fn: (event: unknown, ctx: unknown) => unknown; plugin?: string }
 
 class BridgeAmp {
   handlers: Handler[] = []
@@ -191,8 +198,11 @@ class BridgeAmp {
     get: (_id: string) => ({ state: { get: async () => 'idle' } }),
   }
 
+  /** The plugin whose default export is running, so each handler knows its plugin. */
+  loadingPlugin = ''
+
   on(event: string, fn: (e: unknown, ctx: unknown) => unknown) {
-    this.handlers.push({ event, fn })
+    this.handlers.push({ event, fn, plugin: this.loadingPlugin })
     return { unsubscribe() {} }
   }
   registerCommand(id: string, _options: unknown) { this.commands.push({ id }); return { unsubscribe() {} } }
@@ -214,42 +224,113 @@ function isToolResultOnly(content: Array<Record<string, unknown>>): boolean {
  * `messages({ roles: ['user'], limit: 20 })` read lose the seed prompt after
  * about 20 tool calls.
  */
-export function readTranscript(path: string | undefined): TranscriptMessage[] {
-  if (!path || !existsSync(path)) return []
+export function parseTranscriptLines(lines: string[]): TranscriptMessage[] {
   const out: TranscriptMessage[] = []
-  try {
-    for (const line of readFileSync(path, 'utf8').split('\n')) {
-      if (!line.trim()) continue
-      let row: Record<string, unknown>
-      try { row = JSON.parse(line) } catch { continue }
-      const role = row.type === 'user' ? 'user' : row.type === 'assistant' ? 'assistant' : null
-      if (!role) continue
-      const msg = row.message as { content?: unknown } | undefined
-      const content = Array.isArray(msg?.content)
-        ? (msg!.content as Array<Record<string, unknown>>)
-        : typeof msg?.content === 'string' ? [{ type: 'text', text: msg.content }] : []
-      if (role === 'user' && isToolResultOnly(content)) continue
-      // Meta rows (slash-command caveats, skill bodies) are not prompts anyone typed.
-      if (role === 'user' && row.isMeta === true) continue
-      out.push({ role, id: String(row.uuid ?? out.length), content })
-    }
-  } catch { /* unreadable transcript: empty history */ }
+  for (const line of lines) {
+    if (!line.trim()) continue
+    let row: Record<string, unknown>
+    try { row = JSON.parse(line) } catch { continue }
+    const role = row.type === 'user' ? 'user' : row.type === 'assistant' ? 'assistant' : null
+    if (!role) continue
+    const msg = row.message as { content?: unknown } | undefined
+    const content = Array.isArray(msg?.content)
+      ? (msg!.content as Array<Record<string, unknown>>)
+      : typeof msg?.content === 'string' ? [{ type: 'text', text: msg.content }] : []
+    if (role === 'user' && isToolResultOnly(content)) continue
+    // Meta rows (slash-command caveats, skill bodies) are not prompts anyone typed.
+    if (role === 'user' && row.isMeta === true) continue
+    out.push({ role, id: String(row.uuid ?? out.length), content })
+  }
   return out
 }
 
-function buildCtx(amp: BridgeAmp, transcript: TranscriptMessage[]) {
-  const messages = async (options: { roles?: string[]; from?: 'start' | 'end'; offset?: number; limit?: number } = {}) => {
-    let items = transcript.filter(m => !options.roles || options.roles.includes(m.role))
-    const limit = Math.min(Math.max(options.limit ?? 20, 1), 20)
-    const offset = options.offset ?? 0
-    if ((options.from ?? 'end') === 'end') {
-      const end = Math.max(items.length - offset, 0)
-      items = items.slice(Math.max(end - limit, 0), end)
-    } else {
-      items = items.slice(offset, offset + limit)
+/** The whole transcript, parsed. Only a `from: 'start'` read of a long session needs it. */
+export function readTranscript(path: string | undefined): TranscriptMessage[] {
+  if (!path || !existsSync(path)) return []
+  try {
+    return parseTranscriptLines(readFileSync(path, 'utf8').split('\n'))
+  } catch { return [] }   // unreadable transcript: empty history
+}
+
+/** Tail window, in bytes: one read from the end of the file. */
+export const TRANSCRIPT_TAIL_BYTES = Number(process.env.SWITCHBOARD_BRIDGE_TRANSCRIPT_TAIL_BYTES) || 4 * 1024 * 1024
+/** Plugins read at most 20 messages per call (buildCtx caps `limit` at 20). */
+export const TRANSCRIPT_TAIL_MESSAGES = 20
+
+/**
+ * The last `bytes` of the transcript, parsed, in one read. `complete` says whether the window
+ * reached the start of the file.
+ *
+ * Hook 3 (rt-14078b3b29aa): every UserPromptSubmit, PreToolUse, PostToolUse and
+ * Stop hook read and parsed the whole file. The CoS transcript had reached 116 MB (5,968
+ * messages): 0.4 to 0.7 s and hundreds of MB of memory per hook on an idle laptop, and past
+ * the 20 s hook timeout when the laptop was paging ("UserPromptSubmit hook [command hook 3]
+ * timed out after 20s"). Every plugin reads from the end, 20 messages at most per call.
+ */
+export function readTranscriptTail(path: string | undefined, bytes = TRANSCRIPT_TAIL_BYTES): { messages: TranscriptMessage[]; complete: boolean } {
+  if (!path || !existsSync(path)) return { messages: [], complete: true }
+  try {
+    const size = statSync(path).size
+    const start = Math.max(size - Math.max(bytes, 1), 0)
+    const buffer = Buffer.alloc(size - start)
+    const fd = openSync(path, 'r')
+    let got = 0
+    try { got = readSync(fd, buffer, 0, buffer.length, start) } finally { closeSync(fd) }
+    let text = buffer.subarray(0, got).toString('utf8')
+    if (start > 0) {   // the first line is cut at the window edge (maybe mid-character): drop it
+      const newline = text.indexOf('\n')
+      text = newline >= 0 ? text.slice(newline + 1) : ''
     }
-    return items
+    return { messages: parseTranscriptLines(text.split('\n')), complete: start === 0 }
+  } catch { return { messages: [], complete: true } }   // unreadable transcript: empty history
+}
+
+/**
+ * The transcript, read only when a handler asks and only as far back as it asks: nothing for a
+ * hook whose handlers never read messages, one tail read for reads near the end, and the whole
+ * file once for a read from the start or further back than the tail holds. (The first version
+ * widened the tail until it held 20 typed prompts; a worker session has one or two, so it read
+ * the whole file several times over and was slower than the old full parse. Code review, same task.)
+ */
+export function transcriptSource(path: string | undefined, bytes = TRANSCRIPT_TAIL_BYTES) {
+  let tail: { messages: TranscriptMessage[]; complete: boolean } | null = null
+  let full: TranscriptMessage[] | null = null
+  const source = {
+    tail: () => (tail ??= readTranscriptTail(path, bytes)),
+    full: (): TranscriptMessage[] => {
+      if (full) return full
+      const t = source.tail()
+      return (full = t.complete ? t.messages : readTranscript(path))
+    },
+    /** Messages from the last typed prompt on: the tail when it holds that prompt, else the whole file. */
+    sinceLastPrompt: (): TranscriptMessage[] => {
+      const t = source.tail()
+      return t.complete || t.messages.some(m => m.role === 'user') ? t.messages : source.full()
+    },
   }
+  return source
+}
+export type TranscriptSource = ReturnType<typeof transcriptSource>
+
+type MessagesOptions = { roles?: string[]; from?: 'start' | 'end'; offset?: number; limit?: number }
+
+/** thread.messages() for plugins: the tail serves it when it holds the whole answer. */
+export function transcriptMessages(source: TranscriptSource, options: MessagesOptions = {}): TranscriptMessage[] {
+  const limit = Math.min(Math.max(options.limit ?? 20, 1), 20)
+  const offset = options.offset ?? 0
+  const fromEnd = (options.from ?? 'end') === 'end'
+  const pick = (all: TranscriptMessage[]) => all.filter(m => !options.roles || options.roles.includes(m.role))
+  let items = fromEnd ? pick(source.tail().messages) : []
+  if (!fromEnd || (!source.tail().complete && items.length < offset + limit)) items = pick(source.full())
+  if (fromEnd) {
+    const end = Math.max(items.length - offset, 0)
+    return items.slice(Math.max(end - limit, 0), end)
+  }
+  return items.slice(offset, offset + limit)
+}
+
+function buildCtx(amp: BridgeAmp, source: TranscriptSource) {
+  const messages = async (options: MessagesOptions = {}) => transcriptMessages(source, options)
   return {
     logger: amp.logger,
     $: amp.$,
@@ -286,7 +367,9 @@ async function loadPlugins(amp: BridgeAmp, names: string[]): Promise<string[]> {
     try {
       const mod = await import(path)
       if (typeof mod.default !== 'function') continue
+      amp.loadingPlugin = name
       await mod.default(amp)
+      amp.loadingPlugin = ''
       loaded.push(name)
     } catch (e) {
       process.stderr.write(`[${BRIDGE}] ${name} failed to load: ${(e as Error).stack ?? e}\n`)
@@ -365,11 +448,11 @@ export function recordPermissionAsk(sessionId: string, toolName: string, toolInp
 /**
  * PreToolUse tools the bridge sees only for the heartbeat and the finished-worker guard (hooks.json lists them
  * in the bridge matcher); no plugin loads for them. The second row are tools that act or send without Bash
- * (PowerShell, a published page, a message to another session, a scheduled or remote run), so a finished
- * worker cannot use them either.
+ * (a published page, a message to another session, a scheduled or remote run), so a finished worker cannot use
+ * them either. PowerShell left this list in rt-e53e98e5b7be: it runs the guardrails like Bash.
  */
 export const HEARTBEAT_ONLY_PRE_TOOLS = new Set(['Monitor', 'TaskOutput', 'BashOutput', 'Task', 'Agent', 'WebFetch', 'WebSearch',
-  'PowerShell', 'Artifact', 'ArtifactData', 'ArtifactComments', 'SendMessage', 'SendToProject', 'Workflow', 'CronCreate',
+  'Artifact', 'ArtifactData', 'ArtifactComments', 'SendMessage', 'SendToProject', 'Workflow', 'CronCreate',
   'RemoteTrigger', 'PushNotification'])
 
 type WorkerClosedFn = (kind: string, input: Record<string, unknown>, config: Record<string, unknown>, repo: string, script: string) => Record<string, unknown> | null
@@ -383,6 +466,108 @@ async function loadWorkerClosed(): Promise<WorkerClosedFn> {
     process.stderr.write(`[${BRIDGE}] worker-closed gate unavailable: ${(e as Error).message}\n`)
     return () => null
   }
+}
+
+type SkillCopyGateFn = (kind: string, input: Record<string, unknown>, config: Record<string, unknown>, repo: string) => Record<string, unknown> | null
+
+/** Refuses a file or shell call that names a .claude/skills path: the gate's fail-closed stand-in while its file is missing. */
+export function skillCopyGateMissing(input: Record<string, unknown>): Record<string, unknown> | null {
+  const tool = String(input.tool_name ?? '')
+  if (!['Edit', 'MultiEdit', 'Write', 'NotebookEdit'].includes(tool)) return null
+  const text = JSON.stringify(input.tool_input ?? {}).replace(/\\\\/g, '\\')
+  if (!/[\\/]\.claude[\\/]skills[\\/]/i.test(text)) return null
+  return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason:
+    '[switchboard] skill-copy guard unavailable, so a write under ~/.claude/skills is refused. Edit the skill\'s source ' +
+    '(.agents/skills, local/skills or system/vendor/skills) instead.' } }
+}
+
+/** The installed-skill-copy gate, loaded on demand like the worker-closed gate. A missing file fails closed for file writes. */
+async function loadSkillCopyGate(): Promise<SkillCopyGateFn> {
+  try {
+    return (await import('./skill-copy-gate')).skillCopyGate as SkillCopyGateFn
+  } catch (e) {
+    process.stderr.write(`[${BRIDGE}] skill-copy gate unavailable: ${(e as Error).message}\n`)
+    return (_kind, input) => skillCopyGateMissing(input)
+  }
+}
+
+type SecretsGateFn = (kind: string, input: Record<string, unknown>, config: Record<string, unknown>, repo: string) => Record<string, unknown> | null
+
+/** Refuses a call that names the low-risk password store while hooks/secrets-gate.ts is missing (fails closed). */
+export function secretsGateMissing(input: Record<string, unknown>): Record<string, unknown> | null {
+  const tool = String(input.tool_name ?? '')
+  if (['Agent', 'Task', 'SendMessage', 'AskUserQuestion', 'TodoWrite'].includes(tool)) return null
+  const text = JSON.stringify(input.tool_input ?? {}).replace(/\\\\/g, '\\')
+  if (!/low[-_]risk[-_]passwords|(?:\.switchboard|switchboard~\d+)\W{0,8}secrets/i.test(text)) return null
+  return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason:
+    '[switchboard] low-risk password guard unavailable, so a call that names the store is refused. Scripts use ' +
+    'low_risk_secrets.get() (system/scripts/low_risk_secrets.py).' } }
+}
+
+/** The low-risk password store gate (hooks/secrets-gate.ts), loaded on demand like the skill-copy gate. */
+async function loadSecretsGate(): Promise<SecretsGateFn> {
+  try {
+    return (await import('./secrets-gate')).secretsGate as SecretsGateFn
+  } catch (e) {
+    process.stderr.write(`[${BRIDGE}] low-risk password gate unavailable: ${(e as Error).message}
+`)
+    return (_kind, input) => secretsGateMissing(input)
+  }
+}
+
+/** When this hook process started; the handler deadline counts from here. */
+const HOOK_STARTED_AT = Date.now()
+/**
+ * The most a user-prompt-submit, stop or session-start hook spends on plugin handlers, counted
+ * from process start (rt-14078b3b29aa). Claude Code stops the hook at 20 s and shows "hook
+ * timed out"; the heartbeat wait after the handlers is bounded at 4.5 s. A handler still
+ * running at the deadline is left behind: the hook prints what is ready and exits, failing
+ * open as a crash does. PreToolUse keeps no deadline: its guardrails never fail open quietly.
+ */
+export const HANDLER_DEADLINE_MS = Number(process.env.SWITCHBOARD_BRIDGE_PROMPT_DEADLINE_MS) || 14_000   // 20 s, less the 4.5 s heartbeat, less a margin
+export const PAST_DEADLINE = Symbol('past-deadline')
+
+/** `work`, or PAST_DEADLINE once `deadlineAt` (epoch ms) passes first. */
+export async function beforeDeadline<T>(work: Promise<T>, deadlineAt: number): Promise<T | typeof PAST_DEADLINE> {
+  const left = deadlineAt - Date.now()
+  if (left <= 0) return PAST_DEADLINE
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const expiry = new Promise<typeof PAST_DEADLINE>(done => { timer = setTimeout(() => done(PAST_DEADLINE), left) })
+  try {
+    return await Promise.race([work, expiry])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+/** Run each handler in turn until the deadline; returns their results and whether time ran out. */
+export async function runHandlersUntilDeadline(handlers: Array<{ fn: (event: unknown, ctx: unknown) => unknown; plugin?: string }>, event: unknown,
+                                               ctx: unknown, kind: string,
+                                               deadlineAt = HOOK_STARTED_AT + HANDLER_DEADLINE_MS): Promise<{ results: unknown[]; timedOut: boolean }> {
+  const results: unknown[] = []
+  for (const h of handlers) {
+    try {
+      const r = await beforeDeadline(Promise.resolve().then(() => h.fn(event, ctx)), deadlineAt)
+      if (r === PAST_DEADLINE) {
+        const left = handlers.slice(handlers.indexOf(h)).map(x => x.plugin || 'unnamed').join(', ')
+        process.stderr.write(`[${BRIDGE}] ${kind}: handlers passed the ${HANDLER_DEADLINE_MS} ms deadline in ${h.plugin || 'an unnamed plugin'}; not run or not finished: ${left}\n`)
+        return { results, timedOut: true }
+      }
+      results.push(r)
+    } catch (e) { if (!(e instanceof ConfirmRequested)) process.stderr.write(`[${BRIDGE}] handler error: ${(e as Error).stack ?? e}\n`) }
+  }
+  return { results, timedOut: false }
+}
+
+/**
+ * A guardrail that would rewrite a PowerShell command (the Recycle Bin route for `rm -rf`, the Slack bot prefix)
+ * writes Bash syntax, so the PowerShell call is refused with the rewritten command to run on the Bash tool instead.
+ */
+export function powerShellRewrite(input: Record<string, unknown>): string {
+  const cmd = String(input?.cmd ?? input?.command ?? '').slice(0, 600)
+  return 'switchboard guardrails change this command before it runs (for example a delete moved to the Recycle Bin, or the ' +
+    'Slack bot prefix added), and that change is Bash syntax. Run it on the Bash tool, where the change applies' +
+    (cmd ? `: ${cmd}` : '.')
 }
 
 export function heartbeatOnly(kind: string, toolName: string): boolean {
@@ -422,6 +607,20 @@ async function main() {
     const closed = workerClosed(kind, input as Record<string, unknown>, config, SWITCHBOARD_REPO, WORKER_CLOSED_SCRIPT)
     if (closed) { emit(closed); return exitAfterBeat() }
   }
+
+  // Installed-skill-copy guard (hooks/skill-copy-gate.ts, rt-a16bfe0c2e4e): a write into a folder
+  // under ~/.claude/skills that holds a .switchboard-source marker is refused with the source path and the
+  // reinstall command, because the skill sync restores the source over it. In process, before the
+  // fast paths, so PowerShell and the interview tab's Write and Edit are covered. Fails closed.
+  if (kind === 'pre-tool-use') {
+    const guarded = (await loadSkillCopyGate())(kind, input as Record<string, unknown>, config, SWITCHBOARD_REPO)
+    if (guarded) { emit(guarded); return exitAfterBeat() }
+    // Low-risk password store guard (hooks/secrets-gate.ts, rt-71409e743802): agents never read, copy, search or
+    // write the store; scripts use it through low_risk_secrets.get(). Same placement, so PowerShell, MCP and the
+    // interview tab are covered. Fails closed.
+    const secretGuard = (await loadSecretsGate())(kind, input as Record<string, unknown>, config, SWITCHBOARD_REPO)
+    if (secretGuard) { emit(secretGuard); return exitAfterBeat() }
+  }
   // Waiting and long-running tools reach the PreToolUse bridge only for the heartbeat, so a worker
   // parked in Monitor or a subagent keeps its cmux ⚡. No guardrail ever ran
   // on them before, so no plugin loads.
@@ -435,7 +634,8 @@ async function main() {
   const loaded = await loadPlugins(amp, PLUGINS_BY_AMP_EVENT[ampEvent] ?? [])
   if (process.env.SWITCHBOARD_BRIDGE_DEBUG) process.stderr.write(`[${BRIDGE}] ${kind} loaded=${loaded.join(',')} handlers=${amp.handlers.filter(h => h.event === ampEvent).length}\n`)
 
-  const transcript = readTranscript(input.transcript_path)
+  // Read lazily: a pre-tool-use hook whose handlers never ask for messages reads nothing.
+  const transcript = transcriptSource(input.transcript_path)
   const ctx = buildCtx(amp, transcript)
   const thread = { id: sessionId, title: amp.activeThread.current.title }
   const handlers = amp.handlers.filter(h => h.event === ampEvent)
@@ -489,6 +689,12 @@ async function main() {
           ...(amp.notices.length ? { systemMessage: amp.notices.join('\n') } : {}),
         })
       }
+      if (decision.action === 'allow-with-input' && toolName === 'PowerShell') {
+        return finish({
+          hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `[switchboard] ${powerShellRewrite(decision.input)}` },
+          ...(amp.notices.length ? { systemMessage: amp.notices.join('\n') } : {}),
+        })
+      }
       if (decision.action === 'allow-with-input') {
         updatedInput = decision.input
         event = { ...event, input: decision.input }
@@ -518,14 +724,9 @@ async function main() {
 
   if (kind === 'user-prompt-submit') {
     const event = { id: `${sessionId}:${Date.now()}`, thread, message: String(input.prompt ?? '') }
-    const injected: string[] = []
-    for (const h of handlers) {
-      try {
-        const r = (await h.fn(event, ctx)) as { message?: { content?: string } } | undefined
-        const content = r?.message?.content?.trim()
-        if (content) injected.push(content)
-      } catch (e) { if (!(e instanceof ConfirmRequested)) process.stderr.write(`[${BRIDGE}] handler error: ${(e as Error).stack ?? e}\n`) }
-    }
+    const { results } = await runHandlersUntilDeadline(handlers, event, ctx, kind)
+    const injected = results.map(r => (r as { message?: { content?: string } } | undefined)?.message?.content?.trim())
+      .filter((content): content is string => Boolean(content))
     const out: Record<string, unknown> = {}
     if (injected.length) out.hookSpecificOutput = { hookEventName: 'UserPromptSubmit', additionalContext: injected.join('\n\n') }
     if (amp.notices.length) out.systemMessage = amp.notices.join('\n')
@@ -533,10 +734,8 @@ async function main() {
   }
 
   if (kind === 'stop') {
-    const event = stopEvent(transcript, input, sessionId, thread)
-    for (const h of handlers) {
-      try { await h.fn(event, ctx) } catch (e) { if (!(e instanceof ConfirmRequested)) process.stderr.write(`[${BRIDGE}] handler error: ${(e as Error).stack ?? e}\n`) }
-    }
+    const event = stopEvent(transcript.sinceLastPrompt(), input, sessionId, thread)
+    await runHandlersUntilDeadline(handlers, event, ctx, kind)
     // CoS phone push: settle a pending cue; an ignored cue gets one Stop block that repeats it.
     const push = phonePushAudit(SWITCHBOARD_REPO, input as Record<string, unknown>, config)
     const out: Record<string, unknown> = {}
@@ -547,14 +746,9 @@ async function main() {
 
   // session-start
   const event = { thread, source: input.source ?? 'startup' }
-  const injected: string[] = []
-  for (const h of handlers) {
-    try {
-      const r = (await h.fn(event, ctx)) as { message?: { content?: string } } | undefined
-      const content = r?.message?.content?.trim()
-      if (content) injected.push(content)
-    } catch (e) { if (!(e instanceof ConfirmRequested)) process.stderr.write(`[${BRIDGE}] handler error: ${(e as Error).stack ?? e}\n`) }
-  }
+  const { results } = await runHandlersUntilDeadline(handlers, event, ctx, kind)
+  const injected = results.map(r => (r as { message?: { content?: string } } | undefined)?.message?.content?.trim())
+    .filter((content): content is string => Boolean(content))
   const out: Record<string, unknown> = {}
   if (injected.length) out.hookSpecificOutput = { hookEventName: 'SessionStart', additionalContext: injected.join('\n\n') }
   if (amp.notices.length) out.systemMessage = amp.notices.join('\n')

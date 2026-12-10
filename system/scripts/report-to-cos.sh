@@ -135,11 +135,16 @@ SUMMARY="$(printf '%s' "${*:-}" | tr -d '\r' | awk 'NR>1{printf " ⏎ "} {printf
 
 # The ledger needs the literal cmux ref (workspace:N); reap matches tabs on it.
 # Workers may pass titles or tab UUIDs, which reap cannot match, so anything else is resolved here from the worker's own CMUX_WORKSPACE_ID.
-if [[ -n "$WORKSPACE_REF" && ! "$WORKSPACE_REF" =~ ^workspace:[0-9]+$ ]] || [[ -z "$WORKSPACE_REF" && -n "${CMUX_WORKSPACE_ID:-}" ]]; then
+# Only a report about the caller's own task may borrow the caller's tab: a worker reporting on
+# another task, or a dispatch helper run from a worker's tab, would write that tab onto the wrong
+# row (rt-14078b3b29aa).
+own_tab_id="${CMUX_WORKSPACE_ID:-}"
+[[ -n "${SWITCHBOARD_WORKER_TASK_ID:-}" && "${SWITCHBOARD_WORKER_TASK_ID}" != "$TASK_ID" ]] && own_tab_id=""
+if [[ -n "$WORKSPACE_REF" && ! "$WORKSPACE_REF" =~ ^workspace:[0-9]+$ ]] || [[ -z "$WORKSPACE_REF" && -n "$own_tab_id" ]]; then
     cmux_bin="${CMUX_BIN:-/Applications/cmux.app/Contents/Resources/bin/cmux}"
     resolved="$(CMUX_QUIET=1 "$cmux_bin" workspace list --json 2>/dev/null \
-        | python3 -c 'import json,os,sys
-want=os.environ.get("CMUX_WORKSPACE_ID") or ""
+        | OWN_TAB_ID="$own_tab_id" python3 -c 'import json,os,sys
+want=os.environ.get("OWN_TAB_ID") or ""
 given=sys.argv[1]
 for w in json.load(sys.stdin).get("workspaces", []):
     if w.get("id") in (want, given):
@@ -188,10 +193,19 @@ fi
 # each pass would write another options_missing event. A report a
 # continuation or a handled mark has made moot is settled here with nothing sent, so a waiter
 # cannot type it into a CoS that just reopened.
+# A rerun success: an automation job (--create-if-missing, no attempt id, such as a backup digest keyed by its
+# date) that failed and then succeeded on a rerun reports done on the same task id. The ledger's failed row is
+# replaced (update --rerun-success), never treated as a replay of it. Undo: keep rerun_success "false".
+rerun_success="false"
+[[ "$CREATE_IF_MISSING" == "true" && -z "$ATTEMPT_ID" && "$STATUS" == "done" ]] && rerun_success="true"
 replay="false"
 if [[ "$terminal" == "true" && -n "$TASK_ID" ]] \
     && replay_row="$(python3 "$LEDGER" show --task-id "$TASK_ID" 2>/dev/null)" \
     && [[ "$(printf '%s' "$replay_row" | json_field _terminal)" == "true" ]] \
+    && ! { [[ "$rerun_success" == "true" ]] && printf '%s' "$replay_row" | python3 -c 'import json, sys
+t = json.load(sys.stdin)
+sys.exit(0 if t.get("status") == "failed" and not t.get("thread_id") and not t.get("branch")
+         and not t.get("launch_failed_at") else 1)'; } \
     && [[ -z "$ATTEMPT_ID" || "$ATTEMPT_ID" == "$(printf '%s' "$replay_row" | json_field attempt_id)" ]]; then
     replay="true"
     if moot_note="$(python3 "$SCRIPTS/report_settlement.py" check --task-id "$TASK_ID" --state-dir "$STATE_DIR" 2>/dev/null)"; then
@@ -219,6 +233,33 @@ import json, os, sys
 print(json.dumps({"task_id": sys.argv[1] or None, "status": "rejected", "delivered": False, "duplicate": False,
                   "reason": "placeholder_report", "detail": os.environ["PLACEHOLDER"]}))' "$TASK_ID"
     exit 2
+fi
+
+# Python floor check: compile the .py files this task's branch changed with the oldest python switchboard runs on
+# (SWITCHBOARD_PY_FLOOR_PYTHON), or, with no older python installed, run its token check for the 3.12-only f-string
+# forms. A file that fails refuses the report (exit 3) before anything is written or landed; the worker fixes it
+# and reruns the same command. Exit 0 also covers "skipped" (no worktree, or an old python with no floor). Any
+# other exit never stops a landing: the report says so. Kill switch: SWITCHBOARD_PY_FLOOR_CHECK_DISABLED=1.
+if [[ "$replay" != "true" && "$STATUS" == "done" && -n "$TASK_ID" && "${REPORT_TO_COS_NO_HOOKS:-0}" != "1" \
+      && "${SWITCHBOARD_PY_FLOOR_CHECK_DISABLED:-0}" != "1" && -f "$SCRIPTS/py_floor_check.py" ]]; then
+    floor_rc=0
+    # REPORT_TO_COS_FLOOR_REPO (tests only) names the repo whose task worktree is checked.
+    floor_text="$(python3 "$SCRIPTS/py_floor_check.py" check --task-id "$TASK_ID" --repo "${REPORT_TO_COS_FLOOR_REPO:-$REPO_ROOT}" 2>&1)" || floor_rc=$?
+    if [[ "$floor_rc" == "4" ]]; then
+        {
+            echo "refused: this branch changes Python that does not compile on the oldest python switchboard runs on."
+            echo "Fix it, then rerun this same command. Nothing was reported or landed."
+            printf '%s\n' "$floor_text"
+        } >&2
+        python3 -c '
+import json, sys
+print(json.dumps({"task_id": sys.argv[1], "status": "rejected", "delivered": False, "duplicate": False,
+                  "batched": False, "reason": "python_floor_check"}))' "$TASK_ID"
+        exit 3
+    elif [[ "$floor_rc" != "0" ]]; then
+        echo "warning: python floor check did not run (exit $floor_rc): $floor_text" >&2
+        SUMMARY="$SUMMARY ⏎ ⚠️ Python floor check did not run (exit $floor_rc), so changed Python was not compiled on the floor."
+    fi
 fi
 
 # Review-surface gate: a deliverable the owner must review has to be a note inside the
@@ -378,6 +419,27 @@ fi
 # branch before delivery, so its worktree paths name main ("landing"); any other
 # report (a parked ask, blocked, failed) does not land, so its links name the
 # copy that exists now, the live worktree page included ("resolve").
+# Blocked, deferred and needs-ruling reports land their edits too (rt-f053b161f78a):
+# dispatch.py land-partial runs finish_branch's checks and landing but keeps
+# the row's status, so a continuation made from main starts with the stopped worker's
+# CONTEXT and note edits. A refusal or conflict is named in the report; the row still
+# reports as the worker said. Kill switch SWITCHBOARD_LAND_BLOCKED=off.
+partial_landed="false"
+if [[ "${REPORT_TO_COS_NO_HOOKS:-0}" != "1" && "$replay" != "true" && -n "$TASK_ID" ]] \
+    && [[ "$STATUS" == "blocked" || "$STATUS" == "deferred" || ( "$NEEDS_RULING" == "true" && "$STATUS" != "done" && "$STATUS" != "failed" && "$STATUS" != "cancelled" ) ]] \
+    && pre_partial="$(python3 "$LEDGER" show --task-id "$TASK_ID" 2>/dev/null)" \
+    && [[ -n "$(printf '%s' "$pre_partial" | json_field branch)" && "$(printf '%s' "$pre_partial" | json_field _terminal)" != "true" ]] \
+    && [[ -z "$ATTEMPT_ID" || "$ATTEMPT_ID" == "$(printf '%s' "$pre_partial" | json_field attempt_id)" ]]; then
+    mkdir -p "$STATE_DIR/worker-dispatch"
+    partial_args=(land-partial --task-id "$TASK_ID" --status "$STATUS")
+    [[ "$NEEDS_RULING" == "true" ]] && partial_args+=(--needs-ruling)
+    partial_json="$(env -u SWITCHBOARD_WORKER_ID python3 "$SCRIPTS/dispatch.py" "${partial_args[@]}" 2>>"$STATE_DIR/worker-dispatch/finish.log" || true)"
+    if [[ -n "$partial_json" ]]; then
+        [[ "$(printf '%s' "$partial_json" | json_field landed 2>/dev/null || true)" == "true" ]] && partial_landed="true"
+        partial_note="$(printf '%s' "$partial_json" | json_field note 2>/dev/null || true)"
+        [[ -n "$partial_note" ]] && SUMMARY="$SUMMARY ⏎ $partial_note"
+    fi
+fi
 link_mode="resolve"; [[ "$STATUS" == "done" ]] && link_mode="landing"
 SUMMARY="$(PYTHONPATH="$SCRIPTS${PYTHONPATH:+:$PYTHONPATH}" python3 -c '
 import sys
@@ -413,8 +475,16 @@ if [[ "$hooks" == "true" && "$STATUS" == "done" && -n "$TASK_ID" ]] \
         # The worker's deliverable stands (a Doc it updated is still updated); only
         # the landing on main failed. Say both, and keep the worker result parseable
         # so dispatch.py finish can correct the row to done once the branch lands.
-        STATUS="failed"; terminal="true"
-        SUMMARY="failed: could not land on main ($(printf '%s' "$landed_json" | json_field reason)). Worker result stands: $SUMMARY"
+        land_reason="$(printf '%s' "$landed_json" | json_field reason)"
+        if [[ "$(printf '%s' "$landed_json" | json_field index_lock)" == "true" ]]; then
+            # main's .git/index.lock stopped the land. The work did not fail: the row is blocked with the worker
+            # result kept, and the sweep lands the branch once the lock is gone, which flips the row to done.
+            STATUS="blocked"; terminal="true"
+            SUMMARY="blocked: could not land on main ($land_reason). Worker result stands: $SUMMARY"
+        else
+            STATUS="failed"; terminal="true"
+            SUMMARY="failed: could not land on main ($land_reason). Worker result stands: $SUMMARY"
+        fi
     fi
 fi
 
@@ -429,6 +499,7 @@ state_args=(update --status "$STATUS" --summary "$SUMMARY")
 [[ "$URGENT" == "true" ]] && state_args+=(--urgent)
 [[ "$NEEDS_RULING" == "true" ]] && state_args+=(--needs-ruling)
 [[ "$CREATE_IF_MISSING" == "true" || -z "$TASK_ID" ]] && state_args+=(--create-if-missing)
+[[ "$rerun_success" == "true" ]] && state_args+=(--rerun-success)
 # An explicit delivery policy (digest or direct) stays on the ledger so the
 # loop's retry pass (which calls back with --delivery auto) keeps it: a
 # digest-only row is never pasted directly, and a direct row is still pasted
@@ -1122,7 +1193,9 @@ fi
 # the git calls under release and reap open no terminal windows.
 if [[ "$hooks" == "true" && "$terminal" == "true" ]]; then
     mkdir -p "$STATE_DIR/worker-dispatch"
+    # Tab-neutral too: the release launches new tabs and must not act from this worker's tab.
     env -u SWITCHBOARD_WORKER_ID -u SWITCHBOARD_WORKER_TASK_ID -u SWITCHBOARD_WORKER_ATTEMPT_ID -u SWITCHBOARD_WORKSTREAM_SLUG \
+        -u CMUX_WORKSPACE_ID -u CMUX_SURFACE_ID -u WMUX_SURFACE_ID -u WMUX_WORKSPACE_ID \
         python3 "$SCRIPTS/no_window.py" spawn --log "$STATE_DIR/worker-dispatch/hooks.log" -- \
         bash -c "sleep 150; python3 '$SCRIPTS/dispatch.py' release; python3 '$SCRIPTS/dispatch.py' reap --task-id '$TASK_ID'" \
         >>"$STATE_DIR/worker-dispatch/hooks.log" 2>&1 </dev/null || true

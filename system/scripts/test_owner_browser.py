@@ -306,6 +306,8 @@ FAKE_SERVER = textwrap.dedent('''
                 time.sleep(30)
             if behavior == "slow" and name == "new_page":
                 time.sleep(0.6)
+            if behavior == "allow" and name == "list_pages":  # the first call waits on Brave's Allow dialog
+                time.sleep(1.5)
             if behavior == "collide":
                 print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "method": "roots/list"}), flush=True)
             if behavior == "reconnect" and name == "list_pages":
@@ -356,6 +358,8 @@ class ProxyCases(unittest.TestCase):
         self.env = {**os.environ, "SWITCHBOARD_OWNER_BROWSER_STATE": str(self.dir), "SWITCHBOARD_MACHINE": "INVENTED",
                     "SWITCHBOARD_LOCAL_DIR": str(self.dir / "local"), "CLAUDE_CODE_SESSION_ATTENDED": "1"}
         self.env.pop("SWITCHBOARD_WORKSTREAM_SLUG", None)
+        self.env.pop(ob.EXTENSION_ENV, None)  # a worker started with Claude in Chrome runs these suites too
+        self.env.pop("SWITCHBOARD_WORKER_TASK_ID", None)  # a worker runs these suites too; the owner gate refuses workers
 
     def drive(self, client: list[dict], env: dict | None = None, cwd: str = "C:/invented", lease=None,
               behavior: str = "", delay: float = 0.25, call_wait: float = 120) -> list[dict]:
@@ -551,6 +555,107 @@ class ProfileCases(unittest.TestCase):
         self.assertTrue(any(e.get("decision") == "signed-in-need" and e.get("profile") == "owner"
                             and e.get("words") == "brief says Browser: signed-in" for e in logged))
         self.assertTrue(any(e.get("decision") == "session-profile" and e.get("profile") == "owner" for e in logged))
+
+    def test_a_session_with_claude_in_chrome_uses_the_owner_entry_only_with_a_stated_fallback(self):
+        # The extension needs no
+        # click, so the DevTools entry is the last resort and says why.
+        env = {**self.env, ob.EXTENSION_ENV: "workstream config: the owner's example.com sign-in",
+               "SWITCHBOARD_WORKER_TASK_ID": "rt-invented"}
+        refused = self.drive([self.call(1, "list_pages", signedInNeed="brief says Browser: signed-in")], "owner", env=env)
+        self.assertTrue(refused[0]["result"]["isError"])
+        self.assertIn("mcp__claude-in-chrome__", refused[0]["result"]["content"][0]["text"])
+        self.assertEqual(self.forwarded(), [])
+        self.assertTrue(any(e.get("why") == "extension-first" and e.get("task") == "rt-invented" for e in self.log()))
+        ob.write_grant("rt-invented", "yes, I'll click Allow", self.env)  # its own connection needs the owner's yes
+        answers = self.drive([self.call(1, "list_pages", signedInNeed="brief says Browser: signed-in",
+                                        extensionUnavailable="a native confirm dialog froze the extension's tab")],
+                             "owner", env=env)
+        self.assertFalse(answers[0]["result"].get("isError"))
+        self.assertEqual(self.forwarded(), [["list_pages", {}]])
+        fallback = [e for e in self.log() if e.get("decision") == "fallback"]
+        self.assertEqual((fallback[-1]["task"], fallback[-1]["extension"]), ("rt-invented", True))
+        self.assertIn("native confirm", fallback[-1]["why"])
+
+    def test_a_session_without_the_extension_logs_that_as_its_fallback(self):
+        self.drive([self.call(1, "list_pages", signedInNeed="brief says Browser: signed-in")], "owner")
+        fallback = [e for e in self.log() if e.get("decision") == "fallback"]
+        self.assertEqual((fallback[-1]["why"], fallback[-1]["extension"]), (ob.NO_EXTENSION, False))
+
+    def test_a_worker_with_no_signed_in_line_never_reaches_the_owner_profile(self):
+        # A worker started without --chrome once attached and raised Brave's Allow dialog.
+        env = {**self.env, "SWITCHBOARD_WORKER_TASK_ID": "rt-invented"}
+        answers = self.drive([self.call(1, "list_pages", signedInNeed="a CoS steer")], "owner", env=env)
+        self.assertTrue(answers[0]["result"]["isError"])
+        self.assertIn("Browser: signed-in", answers[0]["result"]["content"][0]["text"])
+        self.assertEqual(self.forwarded(), [])
+        self.assertTrue(any(e.get("why") == "no-signed-in-line" for e in self.log()))
+        ob.write_grant("rt-invented", "yes", self.env)
+        ok = self.drive([self.call(1, "list_pages", signedInNeed="brief line")], "owner",
+                        env={**env, ob.SIGNED_IN_ENV: "the owner's Cloudflare dashboard"})
+        self.assertFalse(ok[0]["result"].get("isError"))
+
+    def test_a_worker_on_its_own_connection_needs_the_owners_yes_for_each_attach(self):
+        # rt-35e2b67933be: with no shared connection every session raises its own Allow, so only a grant opens one.
+        env = {**self.env, "SWITCHBOARD_WORKER_TASK_ID": "rt-invented", ob.SIGNED_IN_ENV: "the owner's example.com account page"}
+        refused = self.drive([self.call(1, "list_pages", signedInNeed="brief line")], "owner", env=env)
+        self.assertTrue(refused[0]["result"]["isError"])
+        self.assertIn("ask-cos.sh", refused[0]["result"]["content"][0]["text"])
+        self.assertEqual(self.forwarded(), [])
+        self.assertTrue(any(e.get("why") == "no-approved-connection" and e.get("task") == "rt-invented"
+                            for e in self.log()))
+        ob.write_grant("rt-other", "yes", self.env)  # another task's grant opens nothing here
+        self.assertTrue(self.drive([self.call(1, "list_pages", signedInNeed="brief line")], "owner",
+                                   env=env)[0]["result"]["isError"])
+        ob.write_grant("rt-invented", "yes, go ahead", self.env)
+        ok = self.drive([self.call(1, "list_pages", signedInNeed="brief line"), self.call(2, "list_pages")],
+                        "owner", env=env)
+        self.assertFalse(ok[0]["result"].get("isError"))
+        self.assertFalse(ok[1]["result"].get("isError"), "one grant covers the whole session's connection")
+        self.assertTrue(any(e.get("decision") == "allow-grant-used" and e.get("words") == "yes, go ahead"
+                            for e in self.log()))
+        self.assertIsNone(ob.take_grant("rt-invented", self.env), "a grant is used once")
+        again = self.drive([self.call(1, "list_pages", signedInNeed="brief line")], "owner", env=env)
+        self.assertTrue(again[0]["result"]["isError"], "the next own connection needs the owner's yes again")
+
+    def test_a_failed_or_restarted_own_connection_needs_a_new_yes(self):
+        # code review: a denied dialog, or a Brave restart, makes the server connect again, which is a new dialog.
+        env = {**self.env, "SWITCHBOARD_WORKER_TASK_ID": "rt-invented", ob.SIGNED_IN_ENV: "the owner's example.com account page"}
+
+        def run(behavior: str, client: list[dict], user_data: Path) -> list[dict]:
+            out = io.BytesIO()
+            child = [sys.executable, str(self.dir / "fake.py"), str(self.calls), behavior, f"--userDataDir={user_data}"]
+            ob.Proxy(child, env, "C:/invented", BlockingLines(client), out,
+                     ob.Lease(self.dir / "lease.json", "me", "the invented worker", os.getpid()), profile="owner",
+                     require_need=True).run()
+            return [json.loads(line) for line in out.getvalue().splitlines()]
+        profile = self.dir / "profile"
+        profile.mkdir()
+        ob.write_grant("rt-invented", "yes", self.env)
+        down = run("down", [self.call(1, "list_pages", signedInNeed="brief line"), self.call(2, "list_pages")], profile)
+        self.assertIn("not reachable", down[0]["result"]["content"][0]["text"])
+        self.assertIn("ask-cos.sh", down[1]["result"]["content"][0]["text"], "a denied dialog needs a new yes")
+        (profile / ob.PORT_FILE).write_text("10047\n/devtools/browser/one", encoding="utf-8")
+        ob.write_grant("rt-invented", "yes", self.env)
+        client = [self.call(1, "list_pages", signedInNeed="brief line"), self.call(2, "list_pages")]
+        out = io.BytesIO()
+        proxy = ob.Proxy([sys.executable, str(self.dir / "fake.py"), str(self.calls), "", f"--userDataDir={profile}"],
+                         env, "C:/invented", BlockingLines(client), out,
+                         ob.Lease(self.dir / "lease.json", "me", "the invented worker", os.getpid()), profile="owner",
+                         require_need=True)
+        sessions = iter(["10047\n/devtools/browser/one"])  # the read at the grant; Brave restarts right after it
+
+        def brave_restarts_after_the_grant(child):
+            self.assertIn(f"--userDataDir={profile}", child)
+            return next(sessions, "10048\n/devtools/browser/two")
+        with mock.patch.object(ob, "port_session", brave_restarts_after_the_grant):
+            proxy.run()
+        answers = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertFalse(answers[0]["result"].get("isError"))
+        self.assertIn("ask-cos.sh", answers[1]["result"]["content"][0]["text"], "Brave restarted: a new yes is needed")
+
+    def test_an_owner_tab_is_not_gated(self):
+        answers = self.drive([self.call(1, "list_pages", signedInNeed="the owner asked in this tab")], "owner")
+        self.assertFalse(answers[0]["result"].get("isError"))
 
     def test_owner_tools_list_asks_for_the_need(self):
         answers = self.drive([{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}], "owner")
@@ -912,8 +1017,46 @@ class DoctorCases(unittest.TestCase):
         self.assertEqual(self.findings("off", {"chrome-devtools": self.HEADLESS})["mcp chrome-devtools"], "ok")
 
 
+class GrantCases(unittest.TestCase):
+    """One-time Allow grants: written outside a worker from the owner's yes, used by one attach (rt-35e2b67933be)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.env = {"SWITCHBOARD_OWNER_BROWSER_STATE": self.tmp.name, "SWITCHBOARD_MACHINE": "INVENTED"}
+
+    def test_a_grant_is_used_once_and_only_by_its_task(self):
+        ob.write_grant("rt-one", "yes", self.env)
+        self.assertIsNone(ob.take_grant("rt-two", self.env))
+        self.assertEqual(ob.take_grant("rt-one", self.env)["words"], "yes")
+        self.assertIsNone(ob.take_grant("rt-one", self.env))
+
+    def test_an_expired_grant_opens_nothing(self):
+        ob.write_grant("rt-one", "yes", self.env, seconds=-1)
+        self.assertIsNone(ob.take_grant("rt-one", self.env))
+
+    def test_a_worker_cannot_grant_itself(self):
+        with self.assertRaises(PermissionError):
+            ob.write_grant("rt-one", "yes", {**self.env, "SWITCHBOARD_WORKER_TASK_ID": "rt-one"})
+        self.assertIsNone(ob.take_grant("rt-one", self.env))
+        env = {**os.environ, **self.env, "SWITCHBOARD_WORKER_TASK_ID": "rt-one"}
+        done = subprocess.run([sys.executable, str(SCRIPTS / "owner_browser.py"), "grant", "--task-id", "rt-one",
+                               "--words", "yes"], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 2)
+        self.assertFalse(json.loads(done.stdout)["granted"])
+
+    def test_the_cli_writes_a_grant_outside_a_worker(self):
+        env = {**os.environ, **self.env}
+        env.pop("SWITCHBOARD_WORKER_TASK_ID", None)
+        done = subprocess.run([sys.executable, str(SCRIPTS / "owner_browser.py"), "grant", "--task-id", "rt-one",
+                               "--words", "{{OWNER_FIRST}}: yes"], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(json.loads(done.stdout)["granted"])
+        self.assertEqual(ob.take_grant("rt-one", self.env)["words"], "{{OWNER_FIRST}}: yes")
+
+
 class BrokerCases(unittest.TestCase):
-    """Sessions share one server through the broker, so the owner's browser asks Allow once."""
+    """Sessions share one server through the broker, so the owner's browser asks Allow once per approved connection."""
 
     def setUp(self):
         import threading
@@ -925,6 +1068,8 @@ class BrokerCases(unittest.TestCase):
         self.env = {**os.environ, "SWITCHBOARD_OWNER_BROWSER_STATE": str(self.dir), "SWITCHBOARD_MACHINE": "INVENTED",
                     "SWITCHBOARD_LOCAL_DIR": str(self.dir / "local"), "CLAUDE_CODE_SESSION_ATTENDED": "1"}
         self.env.pop("SWITCHBOARD_WORKSTREAM_SLUG", None)
+        self.env.pop(ob.EXTENSION_ENV, None)  # a worker started with Claude in Chrome runs these suites too
+        self.env.pop("SWITCHBOARD_WORKER_TASK_ID", None)  # a worker runs these suites too; the owner gate refuses workers
         self.path = ob.broker_path(self.env)
         self.threading = threading
 
@@ -942,11 +1087,13 @@ class BrokerCases(unittest.TestCase):
         self.thread = thread
         return broker
 
-    def session(self, client: list[dict], lease_holder: str = "me", delay: float = 0.25) -> list[dict]:
+    def session(self, client: list[dict], lease_holder: str = "me", delay: float = 0.25,
+                env: dict | None = None) -> list[dict]:
         out = io.BytesIO()
+        env = env or self.env
         lease = ob.Lease(self.dir / "lease.json", lease_holder, "the invented worker", os.getpid())
-        proxy = ob.Proxy(["never-started"], self.env, "C:/invented", BlockingLines(client, delay), out, lease,
-                         connect=lambda: ob.connect_broker("0", self.env))
+        proxy = ob.Proxy(["never-started"], env, "C:/invented", BlockingLines(client, delay), out, lease,
+                         connect=lambda: ob.connect_broker("0", env))
         proxy.run()
         return [json.loads(line) for line in out.getvalue().splitlines()]
 
@@ -1192,6 +1339,204 @@ class BrokerCases(unittest.TestCase):
             broker.resumed.notify_all()
         worker.join(20)
         self.assertFalse([a for a in answers if a.get("id") == 1][0]["result"].get("isError"))
+
+    def port_file(self, broker: "ob.Broker", text: str | None) -> None:
+        broker.port_file = self.dir / "DevToolsActivePort"
+        if text is None:
+            broker.port_file.unlink(missing_ok=True)
+        else:
+            broker.port_file.write_text(text, encoding="utf-8")
+
+    def test_a_restart_is_free_until_the_server_reaches_brave_and_again_after_brave_restarts(self):
+        # Memory restarts each raised Brave's Allow dialog.
+        broker = self.start()
+        self.port_file(broker, "10047\n/devtools/browser/one")
+        self.assertIsNone(broker.restart_cost(), "never reached Brave: no approved connection to lose")
+        init = {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+        self.session([init, ProxyCases.call(1, "list_pages")])
+        self.assertEqual(broker.attached, "10047\n/devtools/browser/one")
+        self.assertIsNotNone(broker.restart_cost(), "a live approved connection")
+        self.port_file(broker, "10048\n/devtools/browser/two")
+        self.assertIsNone(broker.restart_cost(), "Brave restarted, so that connection is gone anyway")
+        # the same server reconnects to the new Brave (a new Allow): its next answered call marks that session
+        self.session([init, ProxyCases.call(1, "list_pages")])
+        self.assertEqual(broker.attached, "10048\n/devtools/browser/two")
+        self.assertIsNotNone(broker.restart_cost())
+        self.port_file(broker, None)
+        self.assertIsNone(broker.restart_cost(), "Brave closed")
+        self.session([init, ProxyCases.call(1, "list_pages")])  # a call while Brave is closed never marks ""
+        self.assertEqual(broker.attached, "10048\n/devtools/browser/two")
+        self.port_file(broker, "10048\n/devtools/browser/two")
+        self.assertTrue(broker.restart_child(600.0))
+        self.assertIsNone(broker.attached, "a fresh server holds no connection")
+        self.assertIn('"allow_click": true', (self.dir / "owner-browser.jsonl").read_text(encoding="utf-8"))
+
+    def test_memory_watch_keeps_a_live_connection_until_the_hard_ceiling(self):
+        import time
+        broker = ob.Broker([sys.executable, str(self.dir / "fake.py"), str(self.calls), ""],
+                           {**self.env, "SWITCHBOARD_BROKER_CHECK_SECONDS": "0.05", "SWITCHBOARD_BROKER_IDLE_SECONDS": "0",
+                            "SWITCHBOARD_BROKER_HARD_MB": "2000"}, self.path, version="0")
+        sizes = {"mb": 900.0}
+        broker.measure = lambda pid: sizes["mb"]
+        self.port_file(broker, "10047\n/devtools/browser/one")
+        broker.attached = "10047\n/devtools/browser/one"
+        thread = self.threading.Thread(target=broker.serve, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (broker.gone.set(), broker.proc.kill(), thread.join(5)))
+        time.sleep(0.5)
+        self.assertEqual(broker.restarts, 0, "past the soft limit, a live connection is kept")
+        self.assertIn("broker-restart-deferred", (self.dir / "owner-browser.jsonl").read_text(encoding="utf-8"))
+        self.port_file(broker, "10048\n/devtools/browser/two")  # Brave restarted: the restart is free now
+        deadline = time.monotonic() + 10
+        while broker.restarts == 0 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(broker.restarts, 1)
+        broker.attached = "10048\n/devtools/browser/two"
+        sizes["mb"] = 2500.0  # past the hard ceiling a restart happens even though it costs a click
+        deadline = time.monotonic() + 10
+        while broker.restarts == 1 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(broker.restarts, 2)
+
+    def test_an_out_of_date_broker_holding_a_live_connection_is_kept(self):
+        broker = self.start()
+        self.port_file(broker, "10047\n/devtools/browser/one")
+        reply: dict = {}
+        opened = ob._broker_hello(json.loads(self.path.read_text()), reply_out=reply)
+        opened[0].close()
+        self.assertIs(reply.get("holds_allow"), False)
+        broker.attached = "10047\n/devtools/browser/one"
+        link = ob._broker_connect(self.path, "9.9.9")  # another server version: stale, but replacing it costs a click
+        self.assertIsNotNone(link)
+        link.wait()
+        self.assertTrue(self.thread.is_alive())
+        broker.attached = None
+        self.assertIsNone(ob._broker_connect(self.path, "9.9.9"))
+        self.thread.join(5)
+        self.assertFalse(self.thread.is_alive(), "replaced at the first free moment")
+
+    INIT = {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+
+    def test_a_worker_call_with_no_approved_connection_waits_for_the_owners_yes(self):
+        # A worker once raised Brave's Allow dialog the owner never agreed to (rt-35e2b67933be).
+        broker = self.start()
+        self.port_file(broker, "10047\n/devtools/browser/one")
+        worker = {**self.env, "SWITCHBOARD_WORKER_TASK_ID": "rt-invented", ob.SIGNED_IN_ENV: "the owner's example.com page"}
+        refused = self.session([self.INIT, ProxyCases.call(1, "list_pages", signedInNeed="brief line")], env=worker)
+        answer = [a for a in refused if a.get("id") == 1][0]["result"]
+        self.assertTrue(answer["isError"])
+        self.assertIn("ask-cos.sh", answer["content"][0]["text"])
+        self.assertNotIn("list_pages", [c[0] for c in ProxyCases.forwarded(self)], "nothing reached Brave")
+        self.assertIsNone(broker.attached)
+        ob.write_grant("rt-invented", "{{OWNER_FIRST}}: yes, I'll click Allow", self.env)
+        ok = self.session([self.INIT, ProxyCases.call(1, "list_pages", signedInNeed="brief line")], env=worker)
+        self.assertFalse([a for a in ok if a.get("id") == 1][0]["result"].get("isError"))
+        self.assertEqual(broker.attached, "10047\n/devtools/browser/one")
+        later = self.session([self.INIT, ProxyCases.call(1, "list_pages", signedInNeed="brief line")], env=worker)
+        self.assertFalse([a for a in later if a.get("id") == 1][0]["result"].get("isError"),
+                         "an approved connection needs no second yes")
+        self.port_file(broker, "10048\n/devtools/browser/two")  # Brave restarted: the next attach is a new dialog
+        again = self.session([self.INIT, ProxyCases.call(1, "list_pages", signedInNeed="brief line")], env=worker)
+        self.assertTrue([a for a in again if a.get("id") == 1][0]["result"]["isError"])
+        owner_tab = self.session([self.INIT, ProxyCases.call(1, "list_pages", signedInNeed="the owner asked here")])
+        self.assertFalse([a for a in owner_tab if a.get("id") == 1][0]["result"].get("isError"),
+                         "the owner's own tab is never gated")
+        log = [json.loads(l) for l in (self.dir / "owner-browser.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertTrue(any(e.get("decision") == "allow-grant-used" and e.get("task") == "rt-invented" for e in log))
+        self.assertEqual(sum(e.get("why") == "no-approved-connection" for e in log), 2)
+
+    def raw_call(self, link, number: int) -> None:
+        link.stdin.write((json.dumps(self.INIT) + "\n").encode())
+        next(iter(link.stdout))
+        link.stdin.write((json.dumps(ProxyCases.call(number, "list_pages")) + "\n").encode())
+
+    def test_a_pending_attach_is_kept_and_its_late_answer_counts_after_the_session_left(self):
+        import time
+        broker = self.start("allow")
+        self.port_file(broker, "10047\n/devtools/browser/one")
+        link = ob._broker_connect(self.path, "0", {"task": ""})
+        self.raw_call(link, 1)
+        time.sleep(0.3)
+        link.wait()  # the session gives up and leaves while the dialog is still up
+        time.sleep(0.2)
+        self.assertTrue(broker.attach_pending())
+        self.assertIn("waiting on Brave's Allow dialog", broker.restart_cost())
+        kept = ob._broker_connect(self.path, "9.9.9")  # an out-of-date broker mid-dialog is kept, not replaced
+        self.assertIsNotNone(kept)
+        kept.wait()
+        deadline = time.monotonic() + 10
+        while broker.attached is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(broker.attached, "10047\n/devtools/browser/one", "the late click still counts")
+        self.assertFalse(broker.attach_pending())
+        self.assertTrue(self.thread.is_alive())
+
+    def test_a_cancelled_call_is_no_attach_in_waiting(self):
+        # code review: the server never answers a cancelled call, so it must not hold the gate open for 30 minutes.
+        import time
+        broker = self.start("allow")
+        self.port_file(broker, "10047\n/devtools/browser/one")
+        link = ob._broker_connect(self.path, "0", {"task": ""})
+        self.addCleanup(link.wait)
+        self.raw_call(link, 1)
+        time.sleep(0.3)
+        self.assertTrue(broker.attach_pending())
+        link.stdin.write((json.dumps({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                                      "params": {"requestId": 1}}) + "\n").encode())
+        time.sleep(0.3)
+        self.assertFalse(broker.attach_pending())
+        self.assertEqual(broker.allow_gate("rt-invented"), ob.NEEDS_GRANT)
+
+    def test_a_worker_never_rides_another_tasks_pending_dialog(self):
+        # code review: if the owner denies A's dialog, the server connects again for B's queued call: a second dialog.
+        import time
+        broker = self.start()
+        self.port_file(broker, "10047\n/devtools/browser/one")
+        broker.calls[41] = (time.monotonic(), "rt-granted")
+        self.assertIsNone(broker.allow_gate("rt-granted"), "the granted task's own retry rides its dialog")
+        self.assertEqual(broker.allow_gate("rt-other"), ob.NEEDS_GRANT)
+        self.assertIsNotNone(broker.restart_cost(), "any pending attach still keeps the server")
+
+    def test_the_gate_refuses_while_the_server_is_being_replaced(self):
+        # code review: between `restarting` and the new server, an approved mark must not let a worker through.
+        import threading
+        broker = self.start()
+        self.port_file(broker, "10047\n/devtools/browser/one")
+        broker.attached = "10047\n/devtools/browser/one"
+        self.assertIsNone(broker.allow_gate("rt-invented"))
+        release, entered = threading.Event(), threading.Event()
+        real_end = ob.end_tree
+
+        def slow_end(pid):
+            entered.set()
+            release.wait(10)
+            real_end(pid)
+        with mock.patch.object(ob, "end_tree", slow_end):
+            swap = threading.Thread(target=broker.restart_child, args=(3500.0,), daemon=True)
+            swap.start()
+            self.assertTrue(entered.wait(10))
+            self.assertEqual(broker.allow_gate("rt-invented"), ob.NEEDS_GRANT)
+            release.set()
+            swap.join(20)
+
+    def test_memory_watch_waits_for_a_pending_attach(self):
+        import time
+        broker = ob.Broker([sys.executable, str(self.dir / "fake.py"), str(self.calls), ""],
+                           {**self.env, "SWITCHBOARD_BROKER_CHECK_SECONDS": "0.05", "SWITCHBOARD_BROKER_IDLE_SECONDS": "0"},
+                           self.path, version="0")
+        broker.measure = lambda pid: 900.0
+        broker.calls[99] = (time.monotonic(), "")  # a call from a session that left, still waiting on the dialog
+        thread = self.threading.Thread(target=broker.serve, daemon=True)
+        thread.start()
+        self.addCleanup(lambda: (broker.gone.set(), broker.proc.kill(), thread.join(5)))
+        time.sleep(0.5)
+        self.assertEqual(broker.restarts, 0, "no restart while an attach waits on the dialog")
+        self.assertIn("waiting on Brave's Allow dialog", (self.dir / "owner-browser.jsonl").read_text(encoding="utf-8"))
+        broker.pending_seconds = 0  # long past the window: a call that never came back stops counting
+        deadline = time.monotonic() + 10
+        while broker.restarts == 0 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(broker.restarts, 1)
 
     def test_memory_watch_off_at_zero(self):
         broker = ob.Broker(["never"], {**self.env, "SWITCHBOARD_BROKER_MAX_MB": "0"}, self.path, version="0")

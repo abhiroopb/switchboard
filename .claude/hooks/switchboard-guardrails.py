@@ -1,9 +1,21 @@
 #!/usr/bin/env python3
 """Claude Code PreToolUse hook: the shell-expressible subset of switchboard-guardrails.
 
-Mirrors rules 1-4 of system/amp-plugins/switchboard-guardrails.ts for the Bash tool:
+Mirrors rules 1-4 of system/amp-plugins/switchboard-guardrails.ts, and holds the shell rules below, for the Bash and the
+PowerShell tool alike (rt-e53e98e5b7be; before, PowerShell skipped rules 1-4).
+On PowerShell, rule 3 refuses a recursive Remove-Item outside temp and build output with the Recycle Bin route
+(system/scripts/switchboard-trash.py); with --with-plugin, Bash rule 3 is left to the plugin bridge, which moves those
+deletes to the Recycle Bin instead of asking. Rule 12 refuses any agent save, change or delete of a switchboard-* credential. Rule 15 refuses a worker answering an ask in the owner's name,
+including writing a force-push grant (force_push_grant.py grant, or code calling its writers): dispatch.py
+writes grants from CoS's steer.
   1. deny `git add -A` / `--all` / `add .`
-  2. deny `git push --force` / `-f` / `--no-verify`
+  2. deny a `git push` that can overwrite or delete remote history: --force / -f (in any short-flag cluster),
+     --force-with-lease, a +refspec on any ref or tag (`git push origin +main`, the gap found Dec 9, 2026), --mirror,
+     --delete / -d, a :ref refspec, --prune, --no-verify, and inline config that forces pushes; through git -C/-c,
+     git.exe, `bash -c`, `pwsh -Command`, `cmd /c` and $(...). The parser and the owner's one-time grant live in
+     system/scripts/force_push_grant.py (rt-a798f62b6aa6): with a `Force-push grant: <repo> <refs>: <words>` line
+     from CoS, dispatch.py writes a 30-minute, single-use grant and the worker may run exactly that push; every
+     decision is logged to .state/force-push.jsonl. Tests: system/scripts/test_force_push_guard.py
   3. ask before `rm -rf` outside /tmp, $TMPDIR, node_modules, dist/build and
      outside this switchboard checkout (deletes inside the repo are pre-approved)
   4. deny `switchboard slack <write>` whose text does not open with the
@@ -29,12 +41,22 @@ Mirrors rules 1-4 of system/amp-plugins/switchboard-guardrails.ts for the Bash t
      Dropbox, unless it passes --no-hardlinks (or --no-local, --shared, a file:// URL): the hard links
      it makes are files Dropbox cannot sync. Bash and PowerShell.
      Tests: system/scripts/test_dropbox_hardlink_guard.py
+ 11. the paid Gemini key goes through system/scripts/gemini-run.sh only (rt-f326dcd62574): deny reading,
+     copying, or printing ~/.switchboard/secrets/gemini-api-key.txt (an existence check is fine), setting or
+     printing GEMINI_API_KEY or GOOGLE_API_KEY, calling generativelanguage.googleapis.com directly, and
+     running the gemini CLI directly (only --version and --help), also behind timeout, xargs, winpty, and
+     `bash -c`. Bash and PowerShell; Read and Grep of the key file are denied natively in .claude/settings.json.
+     Fails closed: if the hook itself errors on a call that names the key, the call is denied.
+     Tests: system/scripts/test_gemini_key_guard.py
 
 Everything else in the plugin (Gmail send confirm modal, calendar, browser lease,
 CoS delivery gate, Slack MCP prefix injection) needs the Amp plugin API and is
 Amp-only; see adapters/README.md.
 
-Wire-up: .claude/settings.json -> hooks.PreToolUse (matcher "Bash|PowerShell").
+Wire-up: ~/.claude/settings.json -> hooks.PreToolUse (matcher "Bash|PowerShell"), command
+`python3 "<main checkout>/.claude/hooks/switchboard-guardrails.py" --with-plugin`, written by install-claude-skills.py from
+claude_hooks in system/config/claude-skills-manifest.yaml on every skill sync (rt-e53e98e5b7be). Not the repo
+.claude/settings.json: worker tabs start in workstreams/<slug> and never load it, so no rule ran in a worker.
 Claude passes the tool call as JSON on stdin; this prints a permissionDecision
 on stdout. Any other tool, malformed input, or an unmatched command allows.
 
@@ -45,11 +67,21 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sys
 
 SEGMENT_SPLIT_RE = re.compile(r"\s*(?:\|\||&&|[;|&]|\n)\s*")
 GIT_ADD_ALL_RE = re.compile(r"^git\s+add\s+(?:-A\b|--all\b|\.(?:\s|$))")
 GIT_PUSH_FORCE_RE = re.compile(r"^git\s+push\b[^\n]*(?:--force\b|--no-verify\b|\s-f\b)")
+# Rule 2's fallback when system/scripts/force_push_grant.py can't be loaded: wider than the old regex, and it fails
+# closed (a plus-sign or deleting refspec, --mirror, --delete, --prune, any -f or -d cluster, git's global options).
+GIT_PUSH_FALLBACK_RE = re.compile(
+    r"^git\b(?:\s+-\S+(?:\s+(?!push\b)\S+)?)*\s+push\b[^\n]*?(?:\s--(?:forc|mir|del|pru|no-v)|\s-[a-zA-Z]*[fd]|"
+    r"\s[\"']?[+:]\S)")
+# Pre-filter on the text with quotes, escapes and backticks removed, so `g''it p''ush` still reaches the parser.
+GIT_PUSH_HINT_RE = re.compile(r"push|mirror|hookspath|\s-e(?:n|c|\s|$)", re.I)
+HINT_STRIP_RE = re.compile(r"[\"'`\\^]")
+FORCE_PUSH_FILES_RE = re.compile(r"force-push-grants\.json|force-push\.jsonl", re.I)
 SLACK_WRITE_RE = re.compile(
     r"^switchboard\s+slack\s+((?:post|send|reply|update|edit)[a-z-]*|write-canvas)\b", re.I
 )
@@ -177,6 +209,95 @@ def rm_rf_unsafe_targets(cmd: str, project_dir: str, cwd: str) -> list[str]:
             target = raw.strip("\"'")
             if not (_is_temp_or_build(target, cmd) or _inside_project(target, project_dir, cwd)):
                 unsafe.append(target)
+    return unsafe
+
+
+# Rule 3 on the PowerShell tool (rt-e53e98e5b7be). On Bash the plugin bridge rewrites an `rm -rf` outside temp and
+# build output to system/scripts/switchboard-trash.py, so what git cannot restore goes to the Recycle Bin. PowerShell has no
+# such rewrite, so a recursive Remove-Item (rm, ri, del, erase, rd, rmdir are its aliases there) of anything but a temp
+# folder or build output is refused with that script as the way to do it. -WhatIf only describes, so it passes.
+PS_REMOVE_WORDS = {"remove-item", "rm", "ri", "del", "erase", "rd", "rmdir"}
+PS_REMOVE_VALUE_PARAMS = ("filter", "include", "exclude", "credential", "stream")
+PS_TEMP_RE = re.compile(r"^(?:\$env:(?:temp|tmp)|%te?mp%|\$\{env:(?:temp|tmp)\})(?:[\\/]|$)|[\\/]appdata[\\/]local[\\/]temp(?:[\\/]|$)"
+                        r"|^(?:\$env:localappdata|%localappdata%|\$\{env:localappdata\})[\\/]temp(?:[\\/]|$)"
+                        r"|^(?:/tmp|/private/tmp|/var/folders)(?:/|$)|^\[System\.IO\.Path\]::GetTempPath\(\)", re.I)
+PS_DELETE_FIX = ("Recursive deletes outside temp folders and build output go to the Recycle Bin: run "
+                 "`python3 system/scripts/switchboard-trash.py -rf <paths>` (or `rm -rf <paths>` on the Bash tool, which does "
+                 "the same), so anything git cannot restore can be put back.")
+
+
+def _ps_param(token: str) -> tuple[str, str]:
+    """`-Recurse:$true` -> ("recurse", "$true"); a non-parameter -> ("", "")."""
+    if not re.match(r"^-[A-Za-z]", token):
+        return "", ""
+    name, _, value = token[1:].partition(":")
+    return name.lower(), value
+
+
+PS_BUILD_NAMES = {"dist", "build", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+PS_DIRECTORY_DELETE_RE = re.compile(r"\[(?:System\.)?IO\.Directory\]::Delete\s*\(\s*([^,()]+?)\s*,\s*(?:\$true|1)\b", re.I)
+
+
+def ps_recursive_delete_targets(command: str, project_dir: str = "", cwd: str = "") -> list[str]:
+    """Targets of recursive deletes on PowerShell that are not temp or build output ("(piped input)" when none is
+    named). Unlike Bash, a folder inside the project is refused too: PowerShell has no Recycle Bin rewrite, and the
+    repo holds gitignored data git cannot restore (local/, people/). project_dir and cwd are kept for the caller. Covers Remove-Item and its aliases (also module-qualified and inside a
+    { } script block), `cmd /c rd /s`, and [IO.Directory]::Delete(path, $true)."""
+    unsafe: list[str] = []
+
+    def judge(target: str) -> None:
+        norm = target.replace("\\", "/").rstrip("/")
+        if PS_TEMP_RE.search(target) or norm.rsplit("/", 1)[-1].lower() in PS_BUILD_NAMES \
+                or _is_temp_or_build(norm, command):
+            return
+        unsafe.append(target)
+
+    for match in PS_DIRECTORY_DELETE_RE.finditer(command):
+        judge(match.group(1).strip().strip("\"'"))
+    # Script blocks hold commands too: `ForEach-Object { Remove-Item $_ -Recurse }`. ${env:TEMP} keeps its braces.
+    blocks = re.sub(r"(?<!\$)\{|\}(?=[\s;)|]|$)", " ; ", command)
+    for seg in command_segments(blocks):
+        args = [a.strip("\"'") for a in ARG_RE.findall(seg)]
+        while args and args[0] in ("&", "."):
+            args = args[1:]
+        via_cmd = False
+        if len(args) > 2 and args[0].lower() in ("cmd", "cmd.exe") and args[1].lower() in ("/c", "/k"):
+            args, via_cmd = args[2:], True
+            if len(args) == 1 and " " in args[0]:   # cmd /c "rmdir /S /Q C:\x": one quoted string
+                args = [a.strip("\"'") for a in ARG_RE.findall(args[0])]
+        if args:
+            args[0] = re.sub(r"^[\w.]+\\", "", args[0])   # Microsoft.PowerShell.Management\Remove-Item
+        if not args or args[0].lower() not in PS_REMOVE_WORDS:
+            continue
+        recurse, whatif, targets, skip = False, False, [], False
+        for token in args[1:]:
+            if skip:
+                skip = False
+                continue
+            if via_cmd and token.startswith("/"):
+                recurse = recurse or token.lower() == "/s"
+                continue
+            name, value = _ps_param(token)
+            if name:
+                if "recurse".startswith(name):
+                    recurse = value.lower() not in ("$false", "0")
+                elif name in ("whatif", "wi") or (len(name) >= 2 and "whatif".startswith(name)):
+                    whatif = value.lower() not in ("$false", "0")
+                elif any(p.startswith(name) for p in PS_REMOVE_VALUE_PARAMS) and len(name) >= 2 and not value:
+                    skip = True
+                elif any(p.startswith(name) for p in ("path", "literalpath", "lp")) and not value:
+                    continue   # the next word is the path; it is read as a target below
+                elif name in ("r", "rf", "fr") or re.fullmatch(r"r?f?r?", name):   # rm -rf typed from habit
+                    recurse = recurse or "r" in name
+                continue
+            targets.extend(t for t in re.split(r"\s*,\s*", token) if t)
+        if not recurse or whatif:
+            continue
+        if not targets:
+            unsafe.append("(piped input)")
+            continue
+        for target in targets:
+            judge(target)
     return unsafe
 
 
@@ -680,19 +801,590 @@ def env_dump_violation(command: str, depth: int = 0) -> str | None:
             return "this prints a secret from the environment."
     return None
 
+# Rule 11: the paid Gemini key is used only through system/scripts/gemini-run.sh, which caps spending
+# (system/scripts/gemini_budget.py) and keeps the key out of argv, logs, and model tools (rt-f326dcd62574).
+# Each also matches the 8.3 short names a Windows shell accepts for the same file (switchboard~1, GEMINI~1.TXT; rt-2da6001bf910).
+GEMINI_KEY_FILE_RE = re.compile(r"gemini-api-key\.txt|gemini~\d+\.txt", re.I)
+SECRETS_DIR_RE = re.compile(r"(?:\.switchboard|switchboard~\d+)[\\/]+secrets", re.I)
+SWITCHBOARD_HOME_DIR_RE = re.compile(r"(?:\.switchboard|switchboard~\d+)(?:[\\/]+secrets)?[\\/]*$", re.I)
+GEMINI_KEY_VAR_RE = re.compile(r"\b(?:GEMINI_API_KEY|GOOGLE_API_KEY)\b")
+GEMINI_API_HOST_RE = re.compile(r"generativelanguage\.googleapis\.com", re.I)
+GEMINI_EXISTENCE_WORDS = {"test", "[", "[[", "ls", "stat", "test-path", "dir", "wc"}
+GEMINI_CODE_SEARCH_WORDS = {"grep", "rg", "git", "select-string", "sls", "findstr"}
+GEMINI_RECURSIVE_WORDS = GEMINI_CODE_SEARCH_WORDS | {"find", "get-childitem", "gci", "tree", "du"}
+GEMINI_CLI_WORDS = {"gemini", "gemini.cmd", "gemini.ps1"}
+GEMINI_CLI_OK_ARGS = {"--version", "-v", "--help", "-h"}
+GEMINI_PREFIX_WORDS = {"&", "env", "time", "nohup", "command", "exec", "sudo", "winpty", "xargs", "nice", "stdbuf",
+                       "start", "start-process", "call", "npx", "pnpx", "bunx", "node", "node.exe"}
+GEMINI_SHELL_WORDS = {"bash", "sh", "zsh", "dash", "pwsh", "powershell", "cmd"}
+GEMINI_FIX = ("Use the wrapper: `bash system/scripts/gemini-run.sh -m <model> -p \"<prompt>\"` from the switchboard repo. "
+              "It reads the key itself, never shows it, enforces the spending cap in system/config/gemini-budget.json, "
+              "and records each call in local/gemini-usage/. `bash system/scripts/gemini-run.sh doctor` shows the setup.")
+
+
+def _gemini_words(segment: str) -> list[str]:
+    words = [w.strip("\"'`()") for w in segment.split()]
+    words = [w for w in words if w]
+    while words:
+        head = words[0].lower()
+        if re.match(r"^\$?(?:env:)?\w+=", words[0]):  # leading VAR=value assignments
+            words.pop(0)
+        elif head == "timeout":  # timeout [-k N] [--kill-after=N] [-s SIG] DURATION
+            words.pop(0)
+            while words and words[0].startswith("-"):
+                flag = words.pop(0)
+                if flag in ("-k", "-s", "--signal", "--kill-after") and words:
+                    words.pop(0)
+            if words and re.match(r"^\d", words[0]):
+                words.pop(0)
+        elif _command_word(head) in GEMINI_PREFIX_WORDS and len(words) > 1 and not words[1].startswith("-c"):
+            words.pop(0)
+            while words and words[0].startswith("-") and words[0] not in ("-p", "--prompt"):
+                words.pop(0)
+        else:
+            break
+    return words
+
+
+def _shell_payloads(words: list[str]) -> list[str]:
+    """The script text of `bash -c '...'`, `pwsh -Command ...`, `cmd /c ...`."""
+    if not words or _command_word(words[0]) not in GEMINI_SHELL_WORDS:
+        return []
+    for i, w in enumerate(words[1:], start=1):
+        if w.lower() in ("-c", "-command", "/c", "/k", "-encodedcommand"):
+            return [" ".join(words[i + 1:])]
+    return []
+
+
+def gemini_key_violation(command: str, depth: int = 0) -> str | None:
+    if GEMINI_API_HOST_RE.search(command):
+        return "switchboard calls the Gemini API only through the wrapper, never with curl or a script of its own."
+    if re.search(r"@google[\\/]gemini-cli|gemini-cli[\\/]+bundle", command, re.I):
+        return "agents run Gemini only through system/scripts/gemini-run.sh, which applies the spending cap and tool policy."
+    for segment in command_segments(command):
+        raw_words = [w.strip("\"'`()") for w in segment.split() if w.strip("\"'`()")]
+        words = _gemini_words(segment)
+        if not words:
+            continue
+        word = _command_word(words[0])
+        wrapper = any(w.endswith("gemini-run.sh") for w in words[:2])
+        if depth < 3:
+            for payload in _shell_payloads(words):
+                problem = gemini_key_violation(payload, depth + 1)
+                if problem:
+                    return problem
+        # The key file by name (outside a code search of the repo), or a wildcard or whole-folder read of the
+        # secrets folder. Other files there are refused by the plugin's secrets gate (hooks/secrets-gate.ts).
+        names_file = bool(GEMINI_KEY_FILE_RE.search(segment)) and (
+            word not in GEMINI_CODE_SEARCH_WORDS or bool(SECRETS_DIR_RE.search(segment)))
+        names_file = names_file or any(
+            SECRETS_DIR_RE.search(w) and (re.search(r"[*?\[]", w) or re.search(r"secrets[\\/]*$", w))
+            for w in raw_words[1:])
+        if names_file and not (word in GEMINI_EXISTENCE_WORDS and "<" not in segment):
+            return "the Gemini key file is read only by system/scripts/gemini-run.sh."
+        if word in GEMINI_RECURSIVE_WORDS and any(SWITCHBOARD_HOME_DIR_RE.search(w) for w in raw_words[1:]):
+            return "a search across ~/.switchboard would read the Gemini key file; search a named file instead."
+        if GEMINI_KEY_VAR_RE.search(segment) and word not in GEMINI_CODE_SEARCH_WORDS and not wrapper:
+            return "GEMINI_API_KEY is set and read only inside system/scripts/gemini-run.sh."
+        cli_args = {w.lower() for w in words[1:]}
+        if word in GEMINI_CLI_WORDS and not (cli_args and cli_args <= GEMINI_CLI_OK_ARGS):
+            return "agents run Gemini only through system/scripts/gemini-run.sh, which applies the spending cap and tool policy."
+    return None
+
+
+def gemini_key_read_decision(tool: str, tool_input: dict) -> dict | None:
+    """Read and Grep: the key file, and a Grep across ~/.switchboard or its secrets folder. The harness routes Read and
+    Grep here only if a matcher names them; the native deny rule in .claude/settings.json covers them normally."""
+    if tool not in ("Read", "Grep"):
+        return None
+    paths = [str(tool_input.get(k) or "") for k in ("file_path", "path", "glob")]
+    switchboard_folder = tool == "Grep" and bool(SWITCHBOARD_HOME_DIR_RE.search(paths[1]))
+    if switchboard_folder or any(GEMINI_KEY_FILE_RE.search(p) for p in paths):
+        return deny(f"Blocked by switchboard-guardrails: the Gemini key file is read only by system/scripts/gemini-run.sh. {GEMINI_FIX}")
+    return None
+
 
 def sensitive_read_decision(tool: str, tool_input: dict, cwd: str) -> dict | None:
     """The environment read guard for the shell tools. Reading files in Downloads is allowed."""
     if tool in ("Bash", "PowerShell"):
         command = tool_input.get("command")
         if isinstance(command, str):
+            problem = gemini_key_violation(command)
+            if problem:
+                return deny(f"Blocked by switchboard-guardrails: {problem} {GEMINI_FIX}")
             problem = env_dump_violation(command)
             if problem:
                 return deny(f"Blocked by switchboard-guardrails: {problem} {ENV_FIX}")
+    return gemini_key_read_decision(tool, tool_input)
+
+
+# Rule 12: only the owner saves, changes or deletes a switchboard-* credential (Windows Credential Manager). Two
+# copies of one key, one in each Windows credential store, once left Windows serving the stale one; so agents and
+# scripts only read these entries, through low_risk_secrets.get(), and the owner saves each with one cmdkey line.
+# low_risk_secrets.py is the one sanctioned writer (its own migrate and set commands, run by the owner).
+SWITCHBOARD_CRED_TARGET_RE = re.compile(r"switchboard-(?:[a-z0-9][\w.-]*|\*)", re.I)
+# Its own tests too: they make a real-API round trip on a throwaway target outside switchboard-*.
+SWITCHBOARD_CRED_WRITER_FILES = frozenset(("low_risk_secrets.py", "test_low_risk_secrets.py"))
+CF_KEY_WRITER_RE = re.compile(
+    r"CredWrite|CredDelete|CredRename|New-StoredCredential|Remove-StoredCredential|set_password|delete_password"
+    r"|PasswordVault|Add-Credential|Set-Secret|[\"']cmdkey(?:\.exe)?[\"']", re.I)
+# One or two slashes: Git Bash needs //generic so it does not turn /generic into a path.
+CF_KEY_SAVE_ARG_RE = re.compile(r"^/{1,2}(?:generic|add|delete|ras|smartcard)\b", re.I)
+CF_KEY_SCAN_EXEMPT = frozenset(("switchboard-guardrails.py",))
+CF_KEY_WRAPPERS = {"env", "timeout", "nohup", "command", "exec", "time", "&", "sudo", "winpty"}
+# Words whose arguments are code that runs: a shell or interpreter given inline code, or an evaluator.
+CF_KEY_INLINE_FLAGS = {"-c", "-e", "-command", "/c", "//c", "/k", "//k", "-encodedcommand", "-ec"}
+CF_KEY_SHELLS = {"bash", "sh", "zsh", "dash", "pwsh", "powershell", "cmd", "python", "python3", "py", "node", "bun",
+                 "deno", "ruby", "perl", "wsl"}
+CF_KEY_EVALUATORS = {"iex", "invoke-expression", "start-process", "saps", "start", "invoke-command", "icm"}
+CF_KEY_HEREDOC_RE = re.compile(r"<<-?[ \t]*[\"']?(\w+)[\"']?([^\n]*)\n(.*?)\n[ \t]*\1[ \t]*(?=\n|$)", re.S)
+CF_KEY_WORD_RE = re.compile(r"[^\s'\"`(),;{}\[\]]+")
+CF_KEY_FIX = ("Only the owner saves Switchboard credentials, with the one line "
+              "`python3 system/scripts/low_risk_secrets.py add-command <name>` prints, such as "
+              "`cmdkey /generic:switchboard-weather-api /user:weather-api /pass` (it prompts for the value), run in "
+              "their own PowerShell. Send just that line through ask-cos.sh; scripts read the values through "
+              "low_risk_secrets.get() and never save them.")
+
+
+def _cf_cmdkey_saves(text: str, target_re: re.Pattern = SWITCHBOARD_CRED_TARGET_RE) -> bool:
+    """A cmdkey call in text that adds, saves, or deletes a switchboard-* credential."""
+    words = CF_KEY_WORD_RE.findall(text)
+    for i, word in enumerate(words):
+        if re.sub(r"\.exe$", "", word.replace("\\", "/").rsplit("/", 1)[-1].lower()) != "cmdkey":
+            continue
+        for arg in words[i + 1:i + 6]:
+            if CF_KEY_SAVE_ARG_RE.match(arg) and target_re.search(arg):
+                return True
+    return False
+
+
+def _cf_code_problem(code: str, target_re: re.Pattern = SWITCHBOARD_CRED_TARGET_RE) -> str | None:
+    if _cf_cmdkey_saves(code, target_re):
+        return "agents never save, change, or delete a switchboard-* credential."
+    if target_re.search(code) and CF_KEY_WRITER_RE.search(code):
+        return "this code writes a switchboard-* credential; agents never save, change, or delete those."
     return None
 
 
-def decide(command: str, project_dir: str = "", cwd: str = "") -> dict | None:
+def _cf_inline_code(seg: list[str]) -> str | None:
+    """The code a command runs inline (cmdkey itself, `bash -c`, `pwsh -Command`, `cmd //c`, iex), else None.
+    Arguments to any other command (a commit message, a report line) are text, never code."""
+    words = [w for w in seg if not re.match(r"^\w+=", w)]
+    while words and (_command_word(words[0]) in CF_KEY_WRAPPERS or re.match(r"^-|^\d+[smh]?$", words[0])):
+        words = words[1:]
+    if not words:
+        return None
+    word = re.sub(r"\.exe$", "", _command_word(words[0]))
+    if word == "cmdkey":
+        return " ".join(words)
+    if word in CF_KEY_EVALUATORS:
+        return " ".join(words[1:])
+    if word in CF_KEY_SHELLS or re.match(r"python[\d.]+$", word):
+        rest = words[1:]
+        for i, arg in enumerate(rest):
+            if arg.lower() in CF_KEY_INLINE_FLAGS:
+                return " ".join(rest[i + 1:])
+        if word in ("pwsh", "powershell") and rest and not any(a.lower() in ("-file", "-f") for a in rest):
+            first = next((a for a in rest if not a.startswith("-")), "")
+            if first and not first.lower().endswith(".ps1"):
+                return " ".join(rest)
+    return None
+
+
+def credential_write_violation(command: str, cwd: str = "") -> str | None:
+    if "cmdkey" not in command.lower() and not SWITCHBOARD_CRED_TARGET_RE.search(command) and not _scripts_run(command, cwd):
+        return None
+    heredocs = []
+
+    def keep_head(match: re.Match) -> str:
+        heredocs.append((command[:match.start()].rsplit("\n", 1)[-1], match.group(3)))
+        return match.group(2)
+    outer = CF_KEY_HEREDOC_RE.sub(keep_head, command)
+    try:
+        segments = _parse_shell(outer)
+    except Exception:  # noqa: BLE001 - an unparsable command is checked as plain words
+        segments = [outer.split()]
+    for seg in segments:
+        code = _cf_inline_code(seg)
+        problem = _cf_code_problem(code) if code else None
+        if problem:
+            return problem
+    for head, body in heredocs:  # `python - <<EOF ... EOF` runs its body; `cat > notes.md <<EOF` does not
+        head_words = _parse_shell(head)[-1:] or [[]]
+        word = re.sub(r"\.exe$", "", _command_word(head_words[0][0])) if head_words[0] else ""
+        if word in CF_KEY_SHELLS or word in CF_KEY_EVALUATORS or re.match(r"python[\d.]+$", word):
+            problem = _cf_code_problem(body)
+            if problem:
+                return problem
+    for path in _scripts_run(command, cwd):
+        if os.path.basename(path) in CF_KEY_SCAN_EXEMPT or os.path.basename(path).startswith("test_credential_write"):
+            continue  # the guard and its tests quote the writers they refuse
+        try:
+            with open(path, encoding="utf-8", errors="ignore") as f:
+                text = f.read(400_000)
+        except OSError:
+            continue
+        # A script file quotes the owner's cmdkey line in help text and messages, so only a real writer call next to
+        # a switchboard-* name counts. low_risk_secrets.py is the one sanctioned writer.
+        problem = None
+        if os.path.basename(path) not in SWITCHBOARD_CRED_WRITER_FILES and \
+                SWITCHBOARD_CRED_TARGET_RE.search(text) and CF_KEY_WRITER_RE.search(text):
+            problem = "this script writes a switchboard-* credential; agents never save, change, or delete those."
+        if problem:
+            return f"{os.path.basename(path)}: {problem}"
+    return None
+
+
+
+
+# Shell-reading helpers rule 15 and rule 2 share: command words, write forms, heredocs and $(...).
+SHELL_WRITE_WORDS = {"cp", "mv", "rm", "del", "erase", "copy", "move", "ren", "rename", "tee", "dd", "truncate",
+                     "install", "ln", "mklink", "robocopy", "xcopy", "set-content", "sc", "add-content", "ac",
+                     "out-file", "copy-item", "cpi", "move-item", "mi", "remove-item", "ri", "rmdir", "rd", "new-item",
+                     "ni", "rename-item", "rni", "clear-content", "clc", "set-itemproperty", "unlink", "shred"}
+SHELL_WRITE_TOKEN_RE = re.compile(r"(?<![-=<])>{1,2}|::(?:Write|Append|Copy|Move|Delete|Replace|Create|Open)\w*", re.I)
+CODE_WRITE_RE = re.compile(r"Set-Content|Out-File|Add-Content|Copy-Item|Move-Item|Remove-Item|New-Item|"
+                           r"write_text|write_bytes|open\([^)]*['\"][wa+]|os\.(?:replace|rename|remove|unlink)|"
+                           r"shutil\.(?:copy|move)|writeFile|::Write|::Copy|::Move|[^-<>=]>{1,2}\s*\S", re.I)
+POSIX_SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
+PS_SHELLS = {"pwsh", "powershell"}
+CODE_RUNNERS = {"python", "python3", "py", "node", "bun", "deno", "ruby", "perl"}
+CMD_PREFIX_WORDS = {"env", "sudo", "nohup", "command", "exec", "call", "time", "&", ".", "!", "xargs", "nice", "doas"}
+RUN_SCRIPT_EXT_RE = re.compile(r"\.(?:py|sh|bash|js|mjs|cjs|ts|ps1|psm1|cmd|bat)$", re.I)
+
+
+def _inner_commands(text: str) -> list[str]:
+    """Command text inside $(...) and backticks, which runs even inside a quoted argument."""
+    return re.findall(r"\$\(([^()]*)\)", text) + re.findall(r"`([^`\n]+)`", text)
+
+
+def _is_code_runner(word: str) -> bool:
+    return word in CODE_RUNNERS or bool(re.match(r"python[\d.]+$", word))
+
+
+def _split_heredocs(text: str) -> tuple[str, list[tuple[str, str]]]:
+    """The command with heredoc bodies taken out, plus (introducing line, body) pairs. Here-strings become one token."""
+    text = re.sub(r"@(['\"])\r?\n(.*?)\r?\n\1@", lambda m: "'" + re.sub(r"[\s'\"]+", " ", m.group(2)) + "'", text, flags=re.S)
+    lines, out, bodies, i = text.split("\n"), [], [], 0
+    while i < len(lines):
+        line = lines[i]
+        out.append(line)
+        m = None if "<<<" in line else re.search(r"<<-?\s*(['\"]?)([\w.-]+)\1", line)
+        if m:
+            body, i = [], i + 1
+            while i < len(lines) and lines[i].strip() != m.group(2):
+                body.append(lines[i])
+                i += 1
+            bodies.append((line, "\n".join(body)))
+        i += 1
+    return "\n".join(out), bodies
+
+
+# Rule 15: asks are answered by the owner, never by a worker (rt-9ec7257b48de; security review of the phone inbox,
+# 2026-12-07, rt-aa399c98c903: "a worker can already answer its own ask"). A worker that ran the reply path would
+# turn its own question, or another task's, into the owner's answer: a steer, a recorded decision, an answered
+# question, a CoS Review reply, an inbox code or a phone inbox pairing. Only CoS, Launchpad and the paired phone do
+# those. Read-only forms stay open to workers (`inbox.py list` and `json`, `inbox_server.py status`, `devices` and
+# `render`, any `--help`). Script files a worker runs, inline code and heredocs are checked too.
+OWNER_ANSWER_SCRIPTS = {
+    "cos_review_reply.py": None,                       # every run answers an item
+    # cap-decide: CoS's call past a limit cap: a worker never decides its own or another's cap.
+    "dispatch.py": {"decide", "steer", "decision", "cap-decide"},
+    "ask_cos.py": {"answered"},
+    "inbox.py": {"answer", "done", "dismiss"},   # done/dismiss close the owner's own follow-up steps (rt-0e76a278cda6)
+    "inbox_server.py": {"pair", "serve", "ensure", "revoke"},
+    "cos-ack.sh": {"--rule"},
+    # The owner's force-push grant (rt-a798f62b6aa6) is the owner's yes: dispatch.py writes it from CoS's steer line,
+    # and a worker never writes one.
+    "force_push_grant.py": {"grant"},
+}
+OWNER_ANSWER_CODE_RE = re.compile(
+    r"force_push_grant(?:\.py)?[\"',\s]+grant\b|\b(?:write_grant|grant_from_steer)\s*\(|"
+    r"\bforce_push_grant\s*\.\s*save\s*\(|\bfrom\s+force_push_grant\s+import\b[^\n]*\b(?:save|write_grant)\b|"
+    r"cos_review_reply(?:\.py)?\b|router-dispatch\.sh[^\n]*--steer\b|dispatch\.py[\"',\s]+(?:cap-decide|decide|steer)\b|[\"']cap-decide[\"'][\s\S]{0,400}?\bdispatch\s*\.\s*main\s*\(|"
+    r"\bdispatch\s*\.\s*(?:command_cap_decide|_cap_decide|cap_narrow|settle_cap)\s*\(|"
+    r"ask_cos\.py[\"',\s]+answered\b|inbox\.py[\"',\s]+(?:answer|done|dismiss)\b|inbox_server(?:\.py)?[\"',\s]+(?:pair|serve|ensure|revoke)\b|"
+    r"\binbox\.(?:deliver|command_answer|dismiss|command_done)\s*\(|\binbox_server\.(?:pair|serve|issue_code|Handler)\b|"
+    r"\bmark_worker_question_answered\s*\(|\bcommand_answered\s*\(|:9791\b|\.ts\.net:8443\b", re.I)
+OWNER_ANSWER_SCAN_EXEMPT = frozenset((
+    "switchboard-guardrails.py", "inbox.py", "inbox_server.py", "cos_review_reply.py", "dispatch.py", "ask_cos.py",
+    "router-dispatch.sh", "cos-ack.sh", "test_inbox.py", "test_inbox_server.py", "test_owner_answer_guard.py",
+    "test_dispatch.py", "test_cos_review_reply.py", "test_ask_cos.py", "report-to-cos.sh", "ask-cos.sh",
+    "owner_browser.py", "test_owner_browser.py", "force_push_grant.py", "test_force_push_guard.py"))
+# The grant module under another name (`import force_push_grant as f` ... `f.save(...)`): importing it and calling a
+# writer, in one piece of code, is writing a grant.
+GRANT_IMPORT_RE = re.compile(r"\bimport\s+force_push_grant\b|"
+                             r"\bfrom\s+force_push_grant\s+import\b|"
+                             r"import_module\(\s*[\"']force_push_grant|"
+                             r"spec_from_file_location\([^)]*force_push_grant", re.I)
+GRANT_WRITER_CALL_RE = re.compile(r"\.\s*(?:save|write_grant|grant_from_steer)\s*\(|\b(?:save|write_grant|grant_from_steer)\s*\(")
+
+
+def _owner_code(text: str):
+    """Code (or a command) that answers in the owner's name: rule 15's patterns, or the grant module's writers."""
+    found = OWNER_ANSWER_CODE_RE.search(text)
+    if found:
+        return found
+    return GRANT_IMPORT_RE.search(text) and GRANT_WRITER_CALL_RE.search(text)
+
+
+# The private folder by its path, in pieces (os.path.join(..., "switchboard", "inbox")), or by its two file names.
+INBOX_PRIVATE_RE = re.compile(r"switchboard[\\/]+inbox(?:[\\/]|\b)|switchboard[\"']?\s*[,+]\s*[\"']?inbox\b|"
+                              r"\binbox[\"']?\s*[,+/\\]+\s*[\"']?(?:devices|pairing)\.json\b", re.I)
+# Interpreter options that take the next word as their value, so that word is not the script.
+OPTION_VALUES = {"-x", "-w", "-o", "--opt-level", "-r", "--require", "--import", "--loader", "-i", "--config"}
+NET_WORDS = {"curl", "wget", "invoke-webrequest", "iwr", "invoke-restmethod", "irm", "http", "xh"}
+OWNER_ANSWER_FIX = ("Asks are answered by the owner, through CoS, Launchpad or the paired phone inbox. A worker asks "
+                    "with ask-cos.sh and keeps working on its default; it never steers, decides or answers a task, "
+                    "its own included, and never pairs or drives the phone inbox.")
+
+
+def _owner_answer_tokens(seg: list[str], depth: int, scripts: list[str], here: str) -> str | None:
+    i = 0
+    while i < len(seg) and (re.match(r"^\w+=", seg[i]) or _command_word(seg[i]) in CMD_PREFIX_WORDS):
+        i += 1
+    seg = seg[i:]
+    if not seg:
+        return None
+    word, args = _command_word(seg[0]), seg[1:]
+    lower = [a.lower() for a in args]
+    if word in ("git", "report-to-cos.sh", "ask-cos.sh"):
+        return None
+    if any(INBOX_PRIVATE_RE.search(a) for a in seg):
+        return "the phone inbox's pairing files are the inbox server's alone; agents never read or change them."
+    if word in ("echo", "printf", "grep", "rg", "cat", "head", "tail", "less", "select-string", "sls", "write-host",
+                "write-output"):
+        return None
+    payload = ""
+    if word == "cmd" and any(t in ("/c", "/k") for t in lower):
+        payload = " ".join(args[lower.index("/c" if "/c" in lower else "/k") + 1:])
+    elif word in POSIX_SHELLS and "-c" in lower:
+        payload = " ".join(args[lower.index("-c") + 1:])
+    elif word in PS_SHELLS:
+        for k, t in enumerate(lower):
+            if t in ("-c", "-command", "-cmd") and k + 1 < len(args):
+                payload = " ".join(args[k + 1:])
+                break
+            if t in ("-e", "-ec", "-enc", "-encodedcommand"):
+                return "an encoded PowerShell command can't be checked; run it in plain text."
+    elif word in ("invoke-expression", "iex", "eval", "invoke-command", "icm", "start-process", "saps", "start", "xargs"):
+        payload = " ".join(a for a in args if not a.startswith("-"))
+    if payload:
+        return _owner_answer_command(payload, depth + 1, scripts, here)
+    # Input redirected into a shell or interpreter (`bash < x.sh`, `python <x.py`), or a sourced file.
+    for k, t in enumerate(args):
+        if t == "<" and k + 1 < len(args):
+            scripts.append(_resolve_organize_script(os.path.expandvars(args[k + 1]), here))
+        elif t.startswith("<") and len(t) > 1 and not t.startswith("<<"):
+            scripts.append(_resolve_organize_script(os.path.expandvars(t[1:]), here))
+    if word == "source" and args:
+        scripts.append(_resolve_organize_script(os.path.expandvars(args[0]), here))
+    if _is_code_runner(word):
+        for k, t in enumerate(lower):
+            if t in ("-c", "-e", "--eval", "-p") and k + 1 < len(args):
+                return "this code answers an ask in the owner's name." if _owner_code(args[k + 1]) else None
+    if word in NET_WORDS and any(re.search(r":9791\b|\.ts\.net:8443\b", a) for a in args):
+        return "the phone inbox answers only the owner's paired phone."
+    # The program: the command word itself, or the script an interpreter runs.
+    program, rest = word, args
+    if word in SCRIPT_RUNNERS or _is_code_runner(word) or word == "uv":
+        k = 0
+        while k < len(args) and (args[k].startswith("-") or args[k] == "<") and args[k].lower() not in ("-m",):
+            k += 2 if args[k].lower() in OPTION_VALUES or args[k] == "<" else 1
+        if k < len(args) and args[k].lower() == "-m" and k + 1 < len(args):
+            program, rest = args[k + 1].split(".")[-1] + ".py", args[k + 2:]
+        elif k < len(args):
+            program, rest = _command_word(args[k]), args[k + 1:]
+            if RUN_SCRIPT_EXT_RE.search(args[k]):
+                scripts.append(_resolve_organize_script(os.path.expandvars(args[k]), here))
+    elif RUN_SCRIPT_EXT_RE.search(seg[0]):
+        scripts.append(_resolve_organize_script(os.path.expandvars(seg[0]), here))
+    rest_lower = [a.lower() for a in rest]
+    if any(a in ("-h", "--help") for a in rest_lower) and len(rest_lower) <= 2:
+        return None
+    if program == "router-dispatch.sh" and "--steer" in rest_lower:
+        return "`router-dispatch.sh --steer` answers a task in the owner's name."
+    if program in OWNER_ANSWER_SCRIPTS:
+        verbs = OWNER_ANSWER_SCRIPTS[program]
+        if verbs is None:
+            return f"`{program}` answers an ask in the owner's name."
+        if program == "cos-ack.sh":
+            if any(a == "--rule" or a.startswith("--rule=") for a in rest_lower):
+                return "`cos-ack.sh --rule` records a ruling in the owner's name."
+            return None
+        first = next((a for a in rest_lower if not a.startswith("-")), "")
+        if first in verbs:
+            return f"`{program} {first}` answers an ask in the owner's name."
+    return None
+
+
+def _owner_answer_command(command: str, depth: int = 0, scripts: list[str] | None = None, here: str = "") -> str | None:
+    if depth > 5:
+        return "this command nests too deep to check; run it in plain text."
+    scripts = scripts if scripts is not None else []
+    text, bodies = _split_heredocs(command)
+    for intro, body in bodies:
+        first = next(iter(_parse_shell(intro)), [""])
+        word = _command_word(next((t for t in first if not re.match(r"^\w+=", t)), ""))
+        if (word in POSIX_SHELLS or word in PS_SHELLS or _is_code_runner(word)) and _owner_code(body):
+            return "this script answers an ask in the owner's name."
+    for inner in _inner_commands(text):
+        problem = _owner_answer_command(inner, depth + 1, scripts, here)
+        if problem:
+            return problem
+    segments = _parse_shell(text)
+    for seg in segments:
+        if _command_word(seg[0]) == "cd" and len(seg) > 1:
+            here = _resolve_organize_script(os.path.expandvars(seg[1]), here)
+            continue
+        # A shell or interpreter reading commands from a pipe (`echo '...' | bash`, `bash -s`, `python -`): what it
+        # runs is somewhere in this command line, so the whole line is checked.
+        rest = [t for t in seg if not re.match(r"^\w+=", t)]
+        word = _command_word(rest[0]) if rest else ""
+        if (word in POSIX_SHELLS or word in PS_SHELLS or _is_code_runner(word)) and \
+                all(t.startswith("-") for t in rest[1:]) and "|" in text and \
+                _owner_code(" ".join(text.split())):
+            return "this command pipes code that answers an ask into a shell."
+        problem = _owner_answer_tokens(seg, depth, scripts, here)
+        if problem:
+            return problem
+    return None
+
+
+# A worker's own dispatch or steer carrying the owner's grant line (code review, rt-e53e98e5b7be): dispatch.py writes
+# a force-push grant from that line, so a worker must never be the one to send it, whatever --origin it claims.
+GRANT_DISPATCH_RE = re.compile(r"router-dispatch|dispatch\.py|owner_tabs\.py", re.I)
+GRANT_LINE_ANY_RE = re.compile(r"force[- ]?push[- ]grant\s*:", re.I)
+# A worker clearing its own markers (code review, second pass): the grant writers, and other rules, tell a worker from
+# CoS by them, and a command that unsets them and changes folder looks like CoS to every check inside the process.
+# The hook's own environment keeps them, so the refusal lives here. Scripts switchboard ships that clear them for a child
+# (report-to-cos.sh) do so inside the script, out of this check's sight.
+_MARKER = r"(?:SWITCHBOARD_WORKER\w*|SWITCHBOARD_WORKTREE)"
+WORKER_ENV_STRIP_RE = re.compile(
+    r"\benv\b[^\n;|&]*\s(?:-u\s*|--unset[= ])" + _MARKER + r"\b"           # env -u SWITCHBOARD_WORKTREE
+    r"|\benv\s+(?:-[a-z]*i\b|--ignore-environment\b|-\s)"                     # env -i: everything goes
+    r"|\bunset\s+[^\n;|&]*\b" + _MARKER + r"\b"                                # unset SWITCHBOARD_WORKER_ID
+    r"|(?:^|[\s;&|(])" + _MARKER + r"=(?=\s|$|[;&|)]|''|\"\")"                  # SWITCHBOARD_WORKTREE= cmd
+    r"|\b(?:remove-item|ri|rm|del|erase|clear-item|clv|set-item|si)\b[^\n;|]*\benv:\\?" + _MARKER + r"\b"
+    r"|\$env:" + _MARKER + r"\s*=(?!=)"                                         # $env:SWITCHBOARD_WORKTREE = $null
+    r"|setenvironmentvariable\s*\(\s*['\"]" + _MARKER + r"['\"]"              # [Environment]::SetEnvironmentVariable
+    r"|\bpop\s*\(\s*['\"]" + _MARKER + r"['\"]|\bdel\s+os\.environ\s*\[\s*['\"]" + _MARKER,  # os.environ.pop / del
+    re.I)
+
+
+def owner_answer_violation(command: str, cwd: str = "") -> str | None:
+    if not _worker_session(cwd):
+        return None
+    if WORKER_ENV_STRIP_RE.search(command):
+        return ("a worker cannot clear its own worker markers (SWITCHBOARD_WORKER_*, SWITCHBOARD_WORKTREE): switchboard tells a worker "
+                "from CoS by them. Run the command with them in place.")
+    unquoted = re.sub(r"[\"'`\\]", "", command)   # `Force-push gr''ant:` is the same line
+    if GRANT_DISPATCH_RE.search(command) and GRANT_LINE_ANY_RE.search(unquoted):
+        return ("a worker cannot send a dispatch or steer with a `Force-push grant:` line; only CoS writes that "
+                "line, after the owner's yes. Ask through ask-cos.sh instead.")
+    scripts: list[str] = []
+    problem = _owner_answer_command(command, 0, scripts, cwd)
+    if problem:
+        return problem
+    for path in scripts[:12]:
+        name = os.path.basename(path)
+        if name in OWNER_ANSWER_SCAN_EXEMPT:
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="ignore") as f:
+                text = f.read(400_000)
+        except OSError:
+            continue
+        code = "\n".join(line for line in text.splitlines() if not line.strip().startswith(("#", "//")))
+        # Whole statements, not single lines: a subprocess list over several lines still names both pieces.
+        if _owner_code(code) or _owner_code(" ".join(code.split())) or \
+                INBOX_PRIVATE_RE.search(code):
+            return f"{name} answers an ask in the owner's name or reaches the phone inbox's pairing files."
+    return None
+
+
+_FORCE_PUSH_PENDING: list = []
+
+
+def _force_push_module():
+    import importlib.util
+    here = os.path.dirname(os.path.abspath(__file__))
+    spec = importlib.util.spec_from_file_location(
+        "force_push_grant", os.path.join(here, "..", "..", "system", "scripts", "force_push_grant.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def force_push_violation(command: str, cwd: str = "", segments: list[str] | None = None) -> str | None:
+    """Rule 2 (rt-a798f62b6aa6): a `git push` that can overwrite or delete remote history, read by the parser of
+    record in system/scripts/force_push_grant.py (a +refspec on any ref or tag, --force and its abbreviations, -f in a
+    cluster, --force-with-lease, --mirror, --delete, :ref, --prune, --no-verify, git -C/-c, shell wrappers). A worker
+    holding the owner's one-time `Force-push grant:` may run exactly the push it names; the module logs every
+    decision. The grant files are written only by dispatch.py, so a shell write to them is refused for everyone."""
+    if FORCE_PUSH_FILES_RE.search(command) and (
+            SHELL_WRITE_TOKEN_RE.search(command) or CODE_WRITE_RE.search(command) or
+            any(_command_word(t) in SHELL_WRITE_WORDS for seg in _parse_shell(command) for t in seg[:1])):
+        return ("the force-push grants and log are written only by dispatch.py and the guard; no shell command "
+                "writes, copies, moves or deletes them.")
+    if not GIT_PUSH_HINT_RE.search(HINT_STRIP_RE.sub("", command)):
+        return None
+    try:
+        mod = _force_push_module()
+        result = mod.check(command, cwd, consume_grant=False)
+        if result.get("allowed") and result.get("grant"):
+            _FORCE_PUSH_PENDING.append((mod, result["grant"]))   # used once every other rule has passed
+    except Exception:
+        segments = segments if segments is not None else command_segments(command)
+        if any(GIT_PUSH_FALLBACK_RE.match(s) or GIT_PUSH_FORCE_RE.match(s) for s in segments):
+            return ("this `git push` can overwrite or delete remote history, and the force-push check could not run. "
+                    "Ask the owner before bypassing safety.")
+        return None
+    if result.get("destructive") and not result.get("allowed"):
+        return f"{result.get('reason')} {mod.FIX}"
+    return None
+
+
+def bridge_rewrites_deletes(env: dict | None = None) -> bool:
+    """True while the switchboard plugin bridge can run its Recycle Bin rewrite: Bun is on PATH and neither the bridge nor
+    switchboard-guardrails is switched off in the plugin config. Otherwise Bash rule 3 keeps its ask (code review,
+    rt-e53e98e5b7be): `--with-plugin` alone would leave an outside `rm -rf` with no check at all."""
+    env = os.environ if env is None else env
+    if not shutil.which("bun"):
+        return False
+    path = env.get("SWITCHBOARD_PLUGIN_CONFIG") or os.path.join(os.path.expanduser("~"), ".claude", "switchboard-plugin-config.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            config = json.load(f)
+    except (OSError, ValueError):
+        return True  # no config file: every plugin runs
+    return not (isinstance(config, dict) and (config.get("switchboard-bridge.disabled") is True
+                                              or config.get("switchboard-guardrails.disabled") is True))
+
+
+def decide(command: str, project_dir: str = "", cwd: str = "", tool: str = "Bash", plugin: bool = False) -> dict | None:
+    """Every shell rule (see _decide). A force-push grant the command matched is used only when nothing refused it, so
+    a refusal by another rule never burns the owner's one-time grant (code review, rt-a798f62b6aa6)."""
+    _FORCE_PUSH_PENDING.clear()
+    result = _decide(command, project_dir, cwd, tool, plugin)
+    if result is None:
+        for mod, grant in _FORCE_PUSH_PENDING:
+            try:
+                ok = mod.consume(grant["task"], grant["id"], grant["command"])
+            except Exception:
+                ok = False
+            if not ok:
+                return deny("Blocked by switchboard-guardrails: the force-push grant for this push is used or expired. "
+                            "Ask the owner through ask-cos.sh for a new one.")
+    _FORCE_PUSH_PENDING.clear()
+    return result
+
+
+def _decide(command: str, project_dir: str = "", cwd: str = "", tool: str = "Bash", plugin: bool = False) -> dict | None:
+    """Every shell rule, for the Bash and the PowerShell tool alike (rt-e53e98e5b7be). Only rule 3 differs: on Bash it
+    asks before an `rm -rf` outside the project, unless the switchboard plugin runs in this session (`plugin`), whose bridge
+    rewrites that delete to the Recycle Bin instead of asking; on PowerShell a recursive Remove-Item outside temp and
+    build output is refused with the Recycle Bin route."""
     violation = organize_execute_violation(command, cwd)
     if violation:
         return deny(f"Blocked by switchboard-guardrails: {violation} {ORGANIZE_FIX}")
@@ -705,13 +1397,30 @@ def decide(command: str, project_dir: str = "", cwd: str = "") -> dict | None:
     violation = git_clone_hardlink_violation(command, cwd)
     if violation:
         return deny(f"Blocked by switchboard-guardrails: {violation} {CLONE_FIX}")
-    segments = command_segments(command)
+    violation = credential_write_violation(command, cwd)
+    if violation:
+        return deny(f"Blocked by switchboard-guardrails: {violation} {CF_KEY_FIX}")
+    violation = owner_answer_violation(command, cwd)
+    if violation:
+        return deny(f"Blocked by switchboard-guardrails: {violation} {OWNER_ANSWER_FIX}")
+    # PowerShell's call operator (`& git push -f`) and a .exe suffix still name the same program.
+    segments = [re.sub(r"^(?:&\s+|\.\s+)?([\w-]+)\.exe\b", r"\1", re.sub(r"^&\s+", "", s), flags=re.I)
+                for s in command_segments(command)]
     if any(GIT_ADD_ALL_RE.match(s) for s in segments):
         return deny("Blocked by switchboard-guardrails: never use `git add -A`/`--all`/`add .`. Stage explicit paths instead.")
-    if any(GIT_PUSH_FORCE_RE.match(s) for s in segments):
-        return deny("Blocked by switchboard-guardrails: `git push --force`/`--no-verify` is destructive. Ask the owner before bypassing safety.")
+    violation = force_push_violation(command, cwd, segments)
+    if violation:
+        return deny(f"Blocked by switchboard-guardrails: {violation}")
     if any(SLACK_WRITE_RE.match(s) for s in segments) and not SLACK_PREFIX_INLINE_RE.search(command):
         return deny(f"Blocked by switchboard-guardrails: bot-authored Slack text must open with `{SLACK_BOT_PREFIX} ` on the same line (AGENTS.md Bot Attribution Prefix).")
+    if tool == "PowerShell":
+        unsafe = ps_recursive_delete_targets(command, project_dir, cwd)
+        if unsafe:
+            return deny(f"Blocked by switchboard-guardrails: a recursive Remove-Item of {', '.join(unsafe)} deletes for good. "
+                        f"{PS_DELETE_FIX}")
+        return None
+    if plugin:   # the bridge's rm-guard moves these to the Recycle Bin; an ask here would stall a worker for nothing
+        return None
     unsafe = rm_rf_unsafe_targets(command, project_dir, cwd)
     if unsafe:
         return ask(f"switchboard-guardrails: confirm destructive delete of {', '.join(unsafe)}")
@@ -742,16 +1451,34 @@ def poll_loop_note(command: str, windows: bool | None = None) -> str | None:
     return None
 
 
+GEMINI_FAIL_CLOSED_RE = re.compile(r"gemini-api-key|GEMINI_API_KEY|GOOGLE_API_KEY|generativelanguage\.googleapis|(?:\.switchboard|switchboard~\d+)[\\/]+secrets", re.I)
+
+
 def main() -> int:
     if "--self-test" in sys.argv:
         return self_test()
+    raw = sys.stdin.read()
     try:
-        payload = json.load(sys.stdin)
+        return _main(raw)
+    except Exception:  # rule 11 fails closed: a crash never lets a call that names the Gemini key through
+        if GEMINI_FAIL_CLOSED_RE.search(raw):
+            json.dump({"hookSpecificOutput": {"hookEventName": "PreToolUse", **deny(
+                f"Blocked by switchboard-guardrails: the guard could not check this call, and it names the Gemini key. {GEMINI_FIX}")}},
+                sys.stdout)
+            return 0
+        raise
+
+
+def _main(raw: str) -> int:
+    try:
+        payload = json.loads(raw)
     except (json.JSONDecodeError, ValueError):
         return 0
     tool = payload.get("tool_name")
     tool_input = payload.get("tool_input") or {}
-    project_dir = os.environ.get("CLAUDE_PROJECT_DIR") or payload.get("cwd") or ""
+    # A worker's project is its whole worktree: its session starts in workstreams/<slug>, which is what Claude Code
+    # passes as CLAUDE_PROJECT_DIR there.
+    project_dir = os.environ.get("SWITCHBOARD_WORKTREE") or os.environ.get("CLAUDE_PROJECT_DIR") or payload.get("cwd") or ""
     cwd = str(payload.get("cwd") or "")
     decision = sensitive_read_decision(tool, tool_input, cwd) if isinstance(tool_input, dict) else None
     if decision is None:
@@ -760,17 +1487,9 @@ def main() -> int:
         command = tool_input.get("command")
         if not isinstance(command, str):
             return 0
-        if tool == "PowerShell":  # the other rules are written for POSIX shell syntax
-            violation = organize_execute_violation(command, cwd)
-            decision = deny(f"Blocked by switchboard-guardrails: {violation} {ORGANIZE_FIX}") if violation else None
-            violation = None if decision else gmail_send_violation(command, cwd)
-            decision = deny(f"Blocked by switchboard-guardrails: {violation}") if violation else decision
-            violation = None if decision else amp_auth_violation(command, cwd)
-            decision = deny(f"Blocked by switchboard-guardrails: {violation} {AMP_FIX}") if violation else decision
-            violation = None if decision else git_clone_hardlink_violation(command, cwd)
-            decision = deny(f"Blocked by switchboard-guardrails: {violation} {CLONE_FIX}") if violation else decision
-        else:
-            decision = decide(command, project_dir.rstrip("/"), cwd)
+        decision = decide(command, project_dir.rstrip("/"), cwd, tool=tool,
+                          plugin="--with-plugin" in sys.argv and bridge_rewrites_deletes())
+        if tool == "Bash":
             if decision is None:
                 note = poll_loop_note(command)
                 if note:
@@ -785,6 +1504,10 @@ def main() -> int:
 
 
 def self_test() -> int:
+    import tempfile
+    scratch = tempfile.mkdtemp(prefix="guardrails-self-test-")   # the force-push log and grants stay out of .state
+    os.environ.update({"SWITCHBOARD_TEST_SANDBOX": "1", "SWITCHBOARD_FORCE_PUSH_LOG": os.path.join(scratch, "log.jsonl"),
+                       "SWITCHBOARD_FORCE_PUSH_GRANT_FILE": os.path.join(scratch, "grants.json")})
     cases = [
         ("git status", None),
         ("git add -A", "deny"),
@@ -795,6 +1518,13 @@ def self_test() -> int:
         ("git push --force origin main", "deny"),
         ("git push -f", "deny"),
         ("git push --no-verify", "deny"),
+        ("git push origin +main", "deny"),
+        ("git push origin main +refs/tags/v1:refs/tags/v1", "deny"),
+        ("git push --mirror origin", "deny"),
+        ("git push origin :old-branch", "deny"),
+        ("git -C ../repo push origin +main", "deny"),
+        ("git push -u origin main", None),
+        ("git commit -m 'never git push origin +main'", None),
         ("rm -rf /tmp/scratch", None),
         ("rm -rf node_modules", None),
         ("rm -rf ~/Documents/x", "ask"),

@@ -105,6 +105,88 @@ class NoteLinksTests(unittest.TestCase):
             nl.dismiss_in_background.assert_called_once_with(key, "workstreams/demo/note.md")
         opened.assert_called_once()
 
+    BRAVE_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/150.0.0.0 Safari/537.36")
+    WMUX_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+               "wmux/2.71.1 Chrome/150.0.7871.46 Electron/43.0.0 Safari/537.36")
+
+    def no_follow(self, path, user_agent):
+        req = urllib.request.Request(self.base + path, headers={"User-Agent": user_agent})
+
+        class NoFollow(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a, **k):
+                return None
+
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.build_opener(NoFollow).open(req, timeout=10)
+        self.assertEqual(caught.exception.code, 303)
+        return caught.exception.headers["Location"]
+
+    @staticmethod
+    def wait_called(*mocks):
+        """The handler calls after_open and log after it sends the redirect."""
+        import time
+
+        deadline = time.monotonic() + 5
+        while not all(m.called for m in mocks) and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    def test_from_system_browser(self):
+        # rt-1a9b4d8ca260: wmux's "Open links in the system browser" sends a click to Brave.
+        self.assertTrue(nl.from_system_browser(self.BRAVE_UA))
+        self.assertFalse(nl.from_system_browser(self.WMUX_UA))
+        self.assertFalse(nl.from_system_browser("Python-urllib/3.12"))
+        self.assertFalse(nl.from_system_browser("curl/8.0"))
+        self.assertFalse(nl.from_system_browser(""))
+
+    def test_click_from_the_system_browser_raises_over_it_and_closes_its_tab(self):
+        import review_surface as rs
+
+        link = "/n/" + rs.note_link_id("workstreams/demo/note.md")
+        with mock.patch.object(nl, "after_open", return_value="front") as after, mock.patch.object(nl, "log") as log:
+            location = self.no_follow(link, self.BRAVE_UA)
+            self.wait_called(after, log)
+        self.assertRegex(location, r"^/view\?file=workstreams/demo/note\.md&opened=1&k=[0-9a-f]{12}&b=1$")
+        nl.dismiss_in_background.assert_not_called()   # no wmux panel to close
+        after.assert_called_once()
+        self.assertEqual(after.call_args.kwargs, {"browser_ok": True})
+        self.assertRegex(log.call_args[0][0], r"^open workstreams/demo/note.md: front from the system browser")
+        body = self.get(location)[1]
+        self.assertIn("This tab closes once Obsidian is in front.", body)
+        self.assertIn("window.close()", body)
+        self.assertIn(r"if(/Electron\/|wmux\//i.test(navigator.userAgent))return;", body)
+        self.assertIn("addEventListener('blur',shut)", body)        # closes when Obsidian takes the front
+        self.assertIn(f"setTimeout(shut,{nl.CLOSE_TAB_MS})", body)    # fallback after the raise's wait
+        self.assertGreater(nl.CLOSE_TAB_MS / 1000, nl.RAISE_WAIT_SECONDS)
+        self.assertIn("d.addEventListener('toggle',keep)", body)     # reading the note keeps the tab
+        # b=1 without opened=1 adds nothing.
+        self.assertNotIn("window.close", self.get(location.replace("opened=1&", ""))[1])
+
+    def test_click_in_the_wmux_panel_keeps_the_panel_behaviour(self):
+        import review_surface as rs
+
+        link = "/n/" + rs.note_link_id("workstreams/demo/note.md")
+        with mock.patch.object(nl, "after_open", return_value="front") as after, mock.patch.object(nl, "log") as log:
+            location = self.no_follow(link, self.WMUX_UA)
+            self.wait_called(after, log)
+        self.assertNotIn("&b=1", location)
+        nl.dismiss_in_background.assert_called_once()
+        self.assertEqual(after.call_args.kwargs, {"browser_ok": False})
+        self.assertNotIn("from the system browser", log.call_args[0][0])
+        body = self.get(location)[1]
+        self.assertIn("Opened in Obsidian", body)
+        self.assertNotIn("window.close", body)
+
+    def test_part_of_click(self):
+        pids = {1: 100, 2: 200, 3: 300}
+        exes = {1: "wmux.exe", 2: "brave.exe", 3: "notepad.exe"}
+        part = lambda hwnd, ok: nl.part_of_click(hwnd, 100, pids.get, exes.get, ok)
+        self.assertTrue(part(1, False))     # the window clicked in
+        self.assertFalse(part(2, False))    # Brave, for a click in wmux's panel: a switch away
+        self.assertTrue(part(2, True))      # Brave, for a click Brave itself received
+        self.assertFalse(part(3, True))     # any other app still cancels the raise
+        self.assertFalse(nl.part_of_click(2, 0, pids.get, lambda h: None, True))
+
     def test_view_never_opens_obsidian(self):
         with mock.patch.object(nl, "open_in_obsidian") as opened:
             code, body = self.get("/view?file=workstreams/demo/note.md")
@@ -215,7 +297,7 @@ class NoteLinksTests(unittest.TestCase):
                 mock.patch.object(nl, "after_open", return_value="opened") as after:
             self.assertEqual(self.get("/open?file=workstreams/demo/note.md")[0], 200)
         self.assertEqual(order, ["watch", "open"])
-        after.assert_called_once_with("workstreams/demo/note.md", "W")
+        after.assert_called_once_with("workstreams/demo/note.md", "W", browser_ok=False)
 
     def test_refuses_sensitive_notes(self):
         root = nl._VAULT_ROOT

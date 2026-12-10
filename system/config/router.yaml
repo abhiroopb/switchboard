@@ -37,6 +37,16 @@ dispatch:
   # raise it on a machine with more memory. 0 means no cap; commit_hold_pct
   # below still holds launches near the memory limit.
   max_workers_windows: 3
+  # A live worker parked on the owner (a needs-ruling report or turn_wait.py) and idle
+  # this many minutes stops counting toward the cap, so a queued task takes its slot.
+  # It keeps its tab and session, and the owner's answer still resumes it as a steer.
+  # A worker with a turn in flight, recent transcript writes, or a background command
+  # still running stays counted. 0 = parked workers always count.
+  owner_wait_free_slot_minutes: 10
+  # An owner-urgent row (dispatch.py jump-queue with the owner's reason) may start
+  # one worker above the cap, only while this much RAM is free and no memory hold
+  # applies; otherwise it waits first in line and says so. 0 = never above the cap.
+  owner_urgent_overflow_free_gb: 1.5
   # Queue order under a cap, so a fresh dispatch never jumps rows that queued
   # earlier. A free slot goes to the queued row first in line, and a fresh
   # dispatch launches at once only when no eligible queued row is ahead of it (rows held

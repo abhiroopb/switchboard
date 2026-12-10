@@ -25,6 +25,9 @@ import time
 from pathlib import Path
 
 REFRESH_SECONDS = 1800
+HOLD_KEY = "_dispatch_hold"   # not a surface: the hold signature rides with the counts
+# None: dispatch_hold reads main's hold even from a worktree's copy of this script.
+HOLD_STATE_DIR = Path(os.environ["STATE_DIR"]) if os.environ.get("STATE_DIR") else None
 REPO_ROOT = Path(os.environ.get("REPO_ROOT") or Path(__file__).resolve().parents[2])
 STATE_DIR = Path(os.environ.get("STATE_DIR") or REPO_ROOT / "system" / "state")
 SCRIPTS = Path(__file__).resolve().parent
@@ -49,11 +52,16 @@ def run_script(name: str, argv: list[str]) -> str:
     return out.getvalue()
 
 
-def current_counts() -> dict[str, list[int]]:
-    counts: dict[str, list[int]] = {}
+def current_counts() -> dict[str, list]:
+    counts: dict[str, list] = {}
     for surface in run_script("surface-registry.py", ["list", "--where", "command_center_badge"]).split():
         summary = json.loads(run_script("running-task-state.py", ["summary", "--origin", surface]))
         counts[surface] = [int(summary["active_count"]), int(summary.get("pending_report_count", 0))]
+    # The switchboard hold's status line (dispatch.py hold) publishes with the badge, so a hold
+    # set or lifted republishes at once instead of after REFRESH_SECONDS (rt-5173ebc3e043).
+    sys.path.insert(0, str(SCRIPTS))
+    import dispatch_hold
+    counts[HOLD_KEY] = [dispatch_hold.signature(HOLD_STATE_DIR)]
     return counts
 
 

@@ -1,17 +1,31 @@
 {
-  "$comment": "switchboard project settings for Claude Code. CLAUDE.md imports AGENTS.md for the policy; this file wires the shell-expressible guardrails as a PreToolUse hook. Personal overrides go in .claude/settings.local.json (git-ignored).",
-  "hooks": {
-    "PreToolUse": [
-      {
-        "matcher": "Bash|PowerShell",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 \"$CLAUDE_PROJECT_DIR\"/.claude/hooks/switchboard-guardrails.py",
-            "timeout": 10
-          }
-        ]
-      }
+  "$comment": "switchboard project settings for Claude Code. CLAUDE.md imports AGENTS.md for the policy; this file denies Read and Edit of the low-risk password store and the other private folders natively (Grep and Glob honor Read rules, Write honors Edit rules). The guardrail hook (.claude/hooks/switchboard-guardrails.py, matcher Bash|PowerShell) is not wired here: worker tabs start in workstreams/<slug> and never load this file, so every hook and deny rule every session needs lives in ~/.claude/settings.json, which install-claude-skills.py fills from claude_hooks and claude_permissions in system/config/claude-skills-manifest.yaml, running main's copy of the hook (rt-b4c4b86b4728, rt-e53e98e5b7be). Personal overrides go in .claude/settings.local.json (git-ignored).",
+  "permissions": {
+    "deny": [
+      "Read(~/.switchboard/secrets/**)",
+      "Edit(~/.switchboard/secrets/**)",
+      "Read(~/switchboard~1/secrets/**)",
+      "Edit(~/switchboard~1/secrets/**)",
+      "Read(~/AppData/Local/switchboard/inbox/**)",
+      "Edit(~/AppData/Local/switchboard/inbox/**)"
+    ],
+    "allow": [
+      "Bash(bash system/scripts/router-dispatch.sh:*)",
+      "Bash(timeout 115 bash system/scripts/router-dispatch.sh:*)",
+      "Bash(bash system/scripts/cos-ack.sh:*)",
+      "Bash(timeout 60 bash system/scripts/cos-ack.sh:*)",
+      "Bash(python3 system/scripts/dispatch.py release:*)",
+      "Bash(python3 system/scripts/running-task-state.py:*)",
+      "Bash(python3 system/scripts/inbox.py list:*)",
+      "Bash(python3 system/scripts/inbox.py json:*)",
+      "Bash(timeout 60 python3 system/scripts/inbox.py json:*)",
+      "Bash(python3 system/scripts/image_compare.py:*)",
+      "Bash(python3 system/scripts/review_surface.py:*)",
+      "Bash(python3 system/scripts/owner_time.py:*)",
+      "Bash(python3 system/scripts/cos_stuck_watch.py:*)",
+      "Read(~/.switchboard/messages/**)",
+      "Edit(**/local/cos-pending-after-restart.md)",
+      "Edit(**/local/cos-held-briefs/*)"
     ]
   }
 }

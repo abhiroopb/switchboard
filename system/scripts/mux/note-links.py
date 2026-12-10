@@ -26,8 +26,17 @@ the fallback). When Obsidian did not open, the page shows the whole note.
 /catcher is the catcher tab's own page.
 /view?file= shows the note without opening Obsidian.
 
+Live notes: a worker's mid-task ask links a review note that is
+still only in its worktree, outside the vault, where Obsidian cannot open it. On a
+/n/<id> miss the bridge finds the note in a live task worktree (main's
+.state/note-links/<id>.json, else a scan of live worktrees' workstreams/ and
+outputs/), copies its current text to local/live-notes/<vault path> with a "Live
+copy" banner, and opens that copy. Once the task lands, the same link opens main's
+note, and ensure removes copies whose note has landed.
+
 Safety: binds 127.0.0.1 only, GET only, serves only .md files inside the vault
-(no path traversal, no worktrees), sends no CORS headers, and never writes.
+(no path traversal, no worktrees) and sends no CORS headers. Its one write is a
+live note's copy under local/live-notes/ (below).
 
 Compare pages: ``/c/<id>`` opens the page's Obsidian compare note (the .md
 image_compare.py writes beside the page) in Obsidian, like a /n/ link, once
@@ -98,11 +107,16 @@ DEFAULT_PORT = 7472
 # Obsidian without waiting for its title, and shows an "Opened in Obsidian"
 # page; 7 accepts the Host obsidian.localhost, the name links
 # carry now, and opens a /c/<id> page's Obsidian compare note in Obsidian
-#; 8 keeps a hidden "link catcher" tab in the CoS pane so a click opens
-# nothing in wmux, and closes a split when the catcher is missing; a server that sends no header is
-# protocol 1. ensure replaces an older server,
+# 8 keeps a hidden "link catcher" tab in the CoS pane so a
+# click opens nothing in wmux, and closes a split a click opened when the catcher
+# is missing (rt-0532e042ef81); 9 opens a /n/<id> note that is still only in a
+# live task worktree, through a copy at local/live-notes/ (rt-e6fff393da69); 10
+# serves a click that came from the system browser (wmux's "Open links in the
+# system browser" on, or Ctrl+click): Obsidian is still raised over that browser
+# and the browser tab closes itself (rt-1a9b4d8ca260); a
+# server that sends no header is protocol 1. ensure replaces an older server,
 # and review_surface renders the long /open?file= form while one still answers.
-PROTOCOL = "8"
+PROTOCOL = "10"
 PROTOCOL_HEADER = "X-Note-Links-Protocol"
 
 
@@ -155,6 +169,34 @@ def note_for_id(link_id: str) -> str | None:
     import review_surface
 
     return review_surface.note_for_link_id(link_id, vault_root())
+
+
+# Obsidian notices a new file within about a second; opening it sooner can find nothing.
+LIVE_SETTLE_SECONDS = 1.0
+
+
+def live_note_for_id(link_id: str) -> str | None:
+    """For a /n/<id> link whose note is not on main but is in a live task worktree
+    (a mid-task ask): copy the note's current text into the vault
+    at local/live-notes/<vault path> and return that copy's vault path, so Obsidian
+    can open it. None when no live task holds the note."""
+    import time
+
+    import review_surface
+
+    found = review_surface.live_note_for_link_id(link_id, vault_root())
+    if found is None:
+        return None
+    rel, live, checkout = found
+    try:
+        mirror, created = review_surface.mirror_live_note(rel, live, checkout, vault_root())
+    except OSError as exc:
+        log(f"live copy {rel}: failed ({exc.__class__.__name__})")
+        return None
+    log(f"live copy {rel}: from {checkout.name}")
+    if created:
+        time.sleep(LIVE_SETTLE_SECONDS)
+    return mirror
 
 
 PAGES_FILE = ("local", "note-links-pages.json")
@@ -415,7 +457,54 @@ def input_tick() -> int:
     return int(ctypes.WinDLL("kernel32").GetTickCount())
 
 
-def after_open(rel: str, watch: "KeyWatch | None") -> str:
+# Clicks from the system browser (rt-1a9b4d8ca260). wmux's one link setting,
+# Settings > Browser > Links > "Open links in the system browser", sends every
+# clicked http(s) link to the Windows default browser (Brave, for example), and Ctrl+click
+# does the opposite of the setting. A note link then reaches this server from
+# Brave, not from wmux's panel: Brave comes to the front first, which the raise
+# would read as "owner switched to brave.exe" and leave Obsidian behind, and the
+# "Opened in Obsidian" page would stay behind as a Brave tab. So a request whose
+# User-Agent is a browser but not wmux's own (wmux's says "wmux/" and
+# "Electron/") counts the system browser's window as part of the click, and its
+# page closes its own tab (a tab the OS opened has one history entry, so
+# window.close() is allowed) once Obsidian takes the front (the tab's blur), or
+# after CLOSE_TAB_MS, longer than the raise's wait. A fixed short timer could
+# close a one-tab Brave window before a cold Obsidian showed, and the window
+# Windows brought up next read as a switch away (code review, rt-1a9b4d8ca260).
+# A key, a click or "Show the note here" in the tab keeps it open.
+SYSTEM_BROWSER_EXES = frozenset({"brave.exe", "chrome.exe", "msedge.exe", "firefox.exe",
+                                 "vivaldi.exe", "opera.exe", "arc.exe"})
+CLOSE_TAB_MS = 9000   # longer than RAISE_WAIT_SECONDS
+# The tab's script: fixed text, no request data in it; never runs in wmux's panel.
+CLOSE_TAB_SCRIPT = (
+    r"<script>(function(){if(/Electron\/|wmux\//i.test(navigator.userAgent))return;"
+    r"var stay=false,shut=function(){if(!stay)window.close();},keep=function(){stay=true;};"
+    r"addEventListener('blur',shut);setTimeout(shut," + str(CLOSE_TAB_MS) + r");"
+    r"addEventListener('keydown',keep);addEventListener('mousedown',keep);"
+    r"var d=document.querySelector('details');if(d)d.addEventListener('toggle',keep);})();</script>")
+
+
+def from_system_browser(user_agent: str) -> bool:
+    """True for a click that reached this server from a browser other than the
+    wmux panel: a browser User-Agent (Mozilla/...) without wmux's "wmux/" or
+    "Electron/" tokens. An empty or tool User-Agent (curl, urllib) is not one."""
+    ua = (user_agent or "").strip()
+    if not ua.startswith("Mozilla/"):
+        return False
+    low = ua.lower()
+    return "electron/" not in low and "wmux/" not in low
+
+
+def part_of_click(hwnd, click_pid: int, pid_of, exe_name, browser_ok: bool) -> bool:
+    """True when the foreground window ``hwnd`` belongs to the click: the app the
+    owner clicked in (``click_pid``), or, for a click that came through the
+    system browser (``browser_ok``), any window of a known browser."""
+    if click_pid and pid_of(hwnd) == click_pid:
+        return True
+    return bool(browser_ok) and str(exe_name(hwnd) or "").lower() in SYSTEM_BROWSER_EXES
+
+
+def after_open(rel: str, watch: "KeyWatch | None", browser_ok: bool = False) -> str:
     """What happened after a launch: "front" when Obsidian came to the front
     showing the note, "opened" when the front is unconfirmed, "opened (owner
     typed: ...)" or "opened (owner switched to ...)" when the owner moved on
@@ -432,7 +521,7 @@ def after_open(rel: str, watch: "KeyWatch | None") -> str:
     click = next_click()
     try:
         return raise_obsidian(Path(rel).stem, vault_name(), watch,
-                              superseded=lambda: latest_click() != click)
+                              superseded=lambda: latest_click() != click, browser_ok=browser_ok)
     except Exception:  # best effort: the note is already open in Obsidian
         return "opened"
 
@@ -771,14 +860,15 @@ def wait_for_quiet(watch: KeyWatch, wait: float, clock=None, sleep=None, cancell
 
 
 def raise_obsidian(stem: str, vault: str, watch: KeyWatch, wait: float | None = None,
-                   superseded=None) -> str:
+                   superseded=None, browser_ok: bool = False) -> str:
     """Bring the Obsidian window for ``vault`` to the front once it shows ``stem``
     (see after_open). Waits up to ``wait`` seconds for the note (a cold start
     takes a few); when the title never names it, the vault's window is raised
     anyway. A keystroke after the grace period (``watch``), or a switch to
     another window, cancels the raise, before or after the window shows. The
     raise waits for a pause in typing that started inside the grace period.
-    Windows only."""
+    Windows only. ``browser_ok``: the click came through the system browser, so
+    that browser coming to the front is part of the click, not a switch away."""
     import ctypes
     from ctypes import wintypes
 
@@ -840,9 +930,6 @@ def raise_obsidian(stem: str, vault: str, watch: KeyWatch, wait: float | None = 
 
     click_pid = pid_of(watch.fg_at_click) if watch.fg_at_click else 0
 
-    def same_app(hwnd) -> bool:
-        return bool(click_pid) and pid_of(hwnd) == click_pid
-
     def exe_name(hwnd) -> str:
         handle = kernel32.OpenProcess(0x1000, False, pid_of(hwnd))
         if not handle:
@@ -854,6 +941,9 @@ def raise_obsidian(stem: str, vault: str, watch: KeyWatch, wait: float | None = 
             return Path(buf.value).name if ok else "another window"
         finally:
             kernel32.CloseHandle(handle)
+
+    def same_app(hwnd) -> bool:
+        return part_of_click(hwnd, click_pid, pid_of, exe_name, browser_ok)
 
     return raise_when_ready(
         find, watch, lambda: user32.GetForegroundWindow() or 0, is_obsidian, same_app, exe_name,
@@ -955,10 +1045,12 @@ def page(title: str, body: str, status_line: str = "", heading: str | None = Non
             + body).encode("utf-8")
 
 
-def opened_page(rel: str, text: str) -> bytes:
-    """What the wmux panel shows after a click: a short
+def opened_page(rel: str, text: str, close_tab: bool = False) -> bytes:
+    """What the wmux panel shows after a click (rt-22c7f598a369): a short
     confirmation, not the bare /view page, with the note's text one click away
-    and a link that opens and raises it again."""
+    and a link that opens and raises it again. ``close_tab``: the click came
+    through the system browser, so the tab closes itself (rt-1a9b4d8ca260); the
+    script is fixed text and never closes a wmux panel."""
     import review_surface
 
     name = Path(rel).stem
@@ -968,6 +1060,8 @@ def opened_page(rel: str, text: str) -> bytes:
             f"<p class=s>Not in front? <a href=\"{again}\">Open it in Obsidian again</a>"
             " or click Obsidian on the taskbar.</p>"
             f"<details><summary>Show the note here</summary>{text}</details>")
+    if close_tab:
+        body += "<p class=s>This tab closes once Obsidian is in front.</p>" + CLOSE_TAB_SCRIPT
     return page(f"Opened in Obsidian: {name}", body, heading="Opened in Obsidian")
 
 
@@ -1096,9 +1190,17 @@ class Handler(BaseHTTPRequestHandler):
         if short:
             # The short link review_surface.http_note_url renders: it
             # opens like /open, and an id that names no note is a 404 like a bad path.
-            rel = note_for_id(parts.path[len("/n/"):]) or ""
+            link_id = parts.path[len("/n/"):]
+            rel = note_for_id(link_id) or ""
+            if not rel:
+                # A mid-task ask links a note still in its task's worktree.
+                rel = live_note_for_id(link_id) or ""
         else:
             rel = (parse_qs(parts.query).get("file") or [""])[0]
+            if parts.path == "/open" and rel and resolve_note(rel) is None:
+                import review_surface
+
+                rel = live_note_for_id(review_surface.note_link_id(rel)) or rel
         note = resolve_note(rel)
         if note is None:
             if parts.path != "/view":
@@ -1107,8 +1209,10 @@ class Handler(BaseHTTPRequestHandler):
         if parts.path == "/view":
             rel_path = note.relative_to(vault_root()).as_posix()
             text = f"<pre>{html.escape(note.read_text(encoding='utf-8', errors='replace'))}</pre>"
-            if (parse_qs(parts.query).get("opened") or [""])[0] == "1":
-                return self.send(200, opened_page(rel_path, text))
+            query = parse_qs(parts.query)
+            if (query.get("opened") or [""])[0] == "1":
+                close_tab = (query.get("b") or [""])[0] == "1"
+                return self.send(200, opened_page(rel_path, text, close_tab=close_tab))
             return self.send(200, page(rel_path, text))
         return self.open_note(note)
 
@@ -1117,6 +1221,7 @@ class Handler(BaseHTTPRequestHandler):
         then bring Obsidian forward (Windows)."""
         rel_path = note.relative_to(vault_root()).as_posix()
         text = f"<pre>{html.escape(note.read_text(encoding='utf-8', errors='replace'))}</pre>"
+        external = from_system_browser(self.headers.get("User-Agent") or "")
         started = input_tick()
         watch = key_watch()  # before the launch, so a press while Obsidian starts counts
         if not open_in_obsidian(rel_path):
@@ -1127,13 +1232,18 @@ class Handler(BaseHTTPRequestHandler):
         # never opens Obsidian again.
         # The one-time key k names this click's page, so only the browser this
         # click opened is closed afterwards (dismiss_click_panel).
+        # A click from the system browser opened no wmux panel, so there is none
+        # to dismiss, and its tab closes itself (b=1).
         key = secrets.token_hex(6)
-        self.send(303, b"", extra={"Location": f"/view?file={quote(rel_path, safe='/')}&opened=1&k={key}"})
-        dismiss_in_background(key, rel_path)
-        outcome = after_open(rel_path, watch)
+        self.send(303, b"", extra={"Location": f"/view?file={quote(rel_path, safe='/')}&opened=1&k={key}"
+                                               + ("&b=1" if external else "")})
+        if not external:
+            dismiss_in_background(key, rel_path)
+        outcome = after_open(rel_path, watch, browser_ok=external)
         took = (input_tick() - started) & 0xFFFFFFFF
         ignored = getattr(watch, "ignored", 0)
-        log(f"open {rel_path}: {outcome}" + (f" after {took} ms" if IS_WINDOWS else "")
+        log(f"open {rel_path}: {outcome}" + (" from the system browser" if external else "")
+            + (f" after {took} ms" if IS_WINDOWS else "")
             + (f" ({ignored} key press{'es' if ignored != 1 else ''} in the first second ignored)" if ignored else ""))
 
 
@@ -1240,6 +1350,16 @@ def server_log():
         return subprocess.DEVNULL
 
 
+def prune_live_copies() -> None:
+    """Remove live note copies whose note has landed, or that are old (best effort)."""
+    try:
+        import review_surface
+
+        review_surface.prune_live_mirrors(vault_root())
+    except Exception:  # noqa: BLE001  (housekeeping never fails ensure)
+        pass
+
+
 def ensure(p: int) -> int:
     running = protocol(p)
     if running is None and port_held(p):
@@ -1299,6 +1419,7 @@ def main(argv: list[str] | None = None) -> int:
         return serve(args.port)
     if args.command == "ensure":
         rc = ensure(args.port)
+        prune_live_copies()  # every 10 minutes from the scheduled task
         if rc == 0:
             # The link catcher (ensure_catcher): one hidden browser tab in the CoS pane,
             # so a note-link click opens nothing in wmux. Best effort, never fails ensure.

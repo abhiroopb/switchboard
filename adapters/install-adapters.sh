@@ -117,7 +117,7 @@ elif [ -f "$ROOT/system/scripts/install-claude-skills.py" ]; then
 else
   say "       skills: $ROOT/system/scripts/install-claude-skills.py missing; skipped"
 fi
-say "       project hook: $ROOT/.claude/settings.json -> .claude/hooks/switchboard-guardrails.py (already in the repo)"
+say "       guardrail hook: ~/.claude/settings.json -> $ROOT/.claude/hooks/switchboard-guardrails.py (Bash|PowerShell; install-claude-skills.py writes it from claude_hooks in the skills manifest)"
 say "       memory, plugins, MCP servers: bash $ROOT/system/scripts/install-claude-code.sh"
 say ""
 

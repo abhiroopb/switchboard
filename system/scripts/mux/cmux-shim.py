@@ -356,10 +356,14 @@ class Wmux:
             except OSError:
                 pass  # wmux closed or the pipe busy: the CLI fallback reports it
 
-        # A daemon thread gives a blocking pipe read the same timeout the CLI call had.
+        # A daemon thread bounds the blocking pipe read. Its budget is short so the CLI fallback
+        # still fits in the caller's (rt-14078b3b29aa): a stalled pipe used to cost a
+        # flat 10 s, all of dispatch's first workspace.list budget, so on a loaded evening the
+        # first try of a list failed with "did not answer within 10s (try 1/3)" and each launch
+        # waited out the retries before the CLI was ever asked.
         worker = threading.Thread(target=exchange, daemon=True)
         worker.start()
-        worker.join(min(timeout, 10))
+        worker.join(min(timeout, direct_wait_seconds()))
         if not reply or b"\n" not in reply[0]:
             # A status or log line already sent must not go out a second time through the CLI.
             if written and args[0] in ("log", "set-status"):
@@ -378,12 +382,17 @@ class Wmux:
     def run(self, args: list[str], timeout: float = 20, stdin: str | None = None,
             env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
         if stdin is None and not env:
+            began = time.monotonic()
             try:
                 direct = self._direct(args, timeout)
             except (OSError, RuntimeError):
                 direct = None
             if direct is not None:
                 return direct
+            # The CLI gets what is left of the caller's time, not a fresh full timeout, so a
+            # stalled pipe plus the fallback stays inside the caller's budget (code review,
+            # rt-14078b3b29aa). The floor gives the CLI a real chance to answer.
+            timeout = max(timeout - (time.monotonic() - began), CLI_FALLBACK_FLOOR_SECONDS)
         cmd = [*self.argv, *args]
         if self.trace:
             print("[cmux-shim] " + " ".join(cmd), file=sys.stderr)
@@ -456,6 +465,21 @@ def note_injected(sid: str, text: str) -> None:
             path.write_bytes(tail[tail.find(b"\n") + 1:])
     except OSError:
         pass
+
+
+# The longest an in-process pipe request waits for wmux before the CLI takes over (seconds),
+# and the least time the CLI fallback is then given.
+DIRECT_WAIT_SECONDS = 4.0
+CLI_FALLBACK_FLOOR_SECONDS = 3.0
+
+
+def direct_wait_seconds() -> float:
+    """SWITCHBOARD_WMUX_DIRECT_WAIT_SECONDS, else DIRECT_WAIT_SECONDS; anything unreadable is the default."""
+    try:
+        value = float(os.environ.get("SWITCHBOARD_WMUX_DIRECT_WAIT_SECONDS") or DIRECT_WAIT_SECONDS)
+    except ValueError:
+        return DIRECT_WAIT_SECONDS
+    return value if value > 0 else DIRECT_WAIT_SECONDS
 
 
 DEFAULT_WORKSPACE_SHELL = "bash.exe"

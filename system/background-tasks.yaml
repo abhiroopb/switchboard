@@ -22,6 +22,18 @@
 # see routines/comms-triage/CONTEXT.md for the contract they feed.
 
 tasks:
+  - name: dropbox-drift
+    # First in the list so a long build earlier in a tick never squeezes its time limit.
+    # A sync client (Dropbox) can rewrite the checkout behind git (conflicted copies,
+    # tracked files missing or reverted, rules in local/ back to older text) with nothing
+    # telling CoS. Read-only check, about one second; one urgent CoS line per new
+    # finding, again at most every 6 hours.
+    # The runner also starts it from git HEAD when this file itself is missing.
+    enabled: true
+    interval_minutes: 30
+    timeout_seconds: 240
+    description: "Every 30 min: alert CoS when Dropbox conflicted copies, missing core files, or mass tracked-file changes appear in the switchboard folder"
+
   - name: todo-refresh
     enabled: true
     interval_minutes: 30
@@ -169,6 +181,9 @@ execution:
   build-knowledge-graph:
     type: command
     command: python3 system/scripts/build-knowledge-graph.py --if-installed
+  dropbox-drift:
+    type: command
+    command: python3 system/scripts/dropbox_drift.py check --alert
   local-backup-health:
     type: command
     command: python3 system/scripts/local_backup.py health --alert

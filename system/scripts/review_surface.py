@@ -1247,7 +1247,7 @@ def note_link_public_host() -> str:
 _BRIDGE_UPGRADE_STARTED = False
 
 
-def _upgrade_bridge(protocol: str | None) -> bool:
+def _upgrade_bridge(protocol: str | None, need: int = PUBLIC_HOST_MIN_PROTOCOL) -> bool:
     """Start main's ``mux/note-links.py ensure`` detached when the probed bridge
     is older than PUBLIC_HOST_MIN_PROTOCOL and so refuses Host obsidian.localhost.
     ensure stops only an older note-links server and starts the current one, so
@@ -1255,7 +1255,7 @@ def _upgrade_bridge(protocol: str | None) -> bool:
     task's next 10-minute check. Once per process; never in a test sandbox or
     with SWITCHBOARD_NOTE_LINK_UPGRADE=off. True when it started ensure."""
     global _BRIDGE_UPGRADE_STARTED
-    if _BRIDGE_UPGRADE_STARTED or _protocol_number(protocol) >= PUBLIC_HOST_MIN_PROTOCOL:
+    if _BRIDGE_UPGRADE_STARTED or _protocol_number(protocol) >= need:
         return False
     if os.environ.get("SWITCHBOARD_TEST_SANDBOX") == "1" or os.environ.get("SWITCHBOARD_NOTE_LINK_UPGRADE", "").lower() == "off":
         return False
@@ -1551,6 +1551,391 @@ def compare_page_for_link_id(link_id: str, root: Path | None = None) -> tuple[Pa
     return live, checkout
 
 
+# Live notes. A worker that asks the owner something
+# mid-task (ask-cos.sh, a needs-ruling or blocked report, a waiting-on-the-owner
+# callback) links its review note, which is still only in its own worktree. The
+# link names the note's vault path, so it opened nothing: the bridge found no
+# such note on main, and Obsidian opens only files inside the vault, never a
+# task worktree outside it.
+#
+# Now the link keeps its id, so the same link opens main's copy once the task
+# lands, and until then:
+#   * rendering a link to a note that is only in a live task worktree records it
+#     in main's .state/note-links/<id>.json (``register_live_note``); the bridge
+#     also finds one by scanning live worktrees' workstreams/ and outputs/ on a
+#     miss, so a hand-copied link works too (``live_note_for_link_id``);
+#   * at click time the bridge copies the live note into the vault at
+#     local/live-notes/<vault path> (gitignored, machine-local) with a banner, and
+#     opens that copy in Obsidian (``mirror_live_note``). A click always copies the
+#     current text, so the owner reads what the worker has written by then.
+# Landing the note on main before the question goes out was the other option. A
+# worker never writes main's checkout (finish refuses a branch whose paths main
+# holds edits to), and a half-written note would land with the question, so the
+# copy goes to a gitignored folder instead.
+LIVE_NOTE_REGISTRY = (".state", "note-links")
+LIVE_NOTE_REGISTRY_MAX = 500
+LIVE_NOTE_MIRROR = ("local", "live-notes")
+LIVE_NOTE_MIN_PROTOCOL = 9  # the bridge protocol that opens live notes
+LIVE_NOTE_MARK = "<!-- switchboard-live-copy -->"
+LIVE_NOTE_KEEP_DAYS = 14
+LIVE_ASSET_MAX_BYTES = 20 * 1024 * 1024
+LIVE_ASSETS_MAX_TOTAL = 60 * 1024 * 1024
+_LIVE_SCAN_DIRS = ("workstreams", "outputs")
+_LIVE_TREES: dict[str, tuple[float, list[Path]]] = {}
+_LIVE_IDS: dict[str, tuple[float, dict[str, Path]]] = {}
+_LIVE_COPIES: dict[tuple, tuple[float, Path | None]] = {}
+# A Markdown link or embed: [label](target), [label](<target with spaces>),
+# [label](target "title"), and a reference definition "[ref]: target".
+_MD_TARGET = re.compile(r"(!?\[[^\]\n]*\]\()(<[^<>\n]+>|[^)\s<>]+)((?:\s+\"[^\"\n]*\")?\))")
+_MD_REF_DEF = re.compile(r"^([ \t]{0,3}\[[^\]\n]+\]:[ \t]*)(<[^<>\n]+>|\S+)()", re.M)
+_FENCE_SPLIT = re.compile(r"(^```.*?^```[ \t]*$|^~~~.*?^~~~[ \t]*$)", re.M | re.S)
+
+
+def note_rel_ok(rel: str) -> bool:
+    """True for a vault-relative Markdown path a link may name: no hidden folder,
+    no ``..``, not the sensitive notes folders, not a live copy itself."""
+    parts = tuple(p for p in (rel or "").replace("\\", "/").split("/") if p)
+    low = tuple(p.lower() for p in parts)
+    if not parts or not low[-1].endswith((".md", ".markdown")):
+        return False
+    if any(p in ("..", ".") or p.startswith(".") for p in parts) or low[:2] in _NOTE_BLOCKED:
+        return False
+    return low[:2] != LIVE_NOTE_MIRROR
+
+
+def live_mirror_rel(rel: str) -> str:
+    """Vault-relative path of a live note's copy: local/live-notes/<vault path>."""
+    return "/".join(LIVE_NOTE_MIRROR) + "/" + rel.replace("\\", "/").lstrip("/")
+
+
+def live_note_copy(rel: str, task_id: str | None = None) -> Path | None:
+    """The copy of a note that is not on main yet in a task worktree this call
+    may read (``worktree_roots``), or None (on main, or nowhere). The answer is
+    kept for NOTE_RESCAN_SECONDS, so rendering stored summaries that name a note
+    no longer anywhere does not start a git process per link."""
+    import time
+
+    if not note_rel_ok(rel) or (vault_root() / rel).is_file():
+        return None
+    key = (rel, task_id, os.environ.get("SWITCHBOARD_WORKER_TASK_ID"), os.environ.get("SWITCHBOARD_WORKTREE"), os.getcwd())
+    now = time.monotonic()
+    cached = _LIVE_COPIES.get(key)
+    if cached and now - cached[0] < NOTE_RESCAN_SECONDS and (cached[1] is None or cached[1].is_file()):
+        return cached[1]
+    found = None
+    for tree in worktree_roots(task_id):
+        cand = tree / rel
+        if cand.is_file():
+            found = cand
+            break
+    _LIVE_COPIES[key] = (now, found)
+    return found
+
+
+def register_live_note(rel: str, live: str | Path, root: Path | None = None) -> None:
+    """Record where a note that is not on main lives now, so the bridge opens a
+    /n/<id> link to it before it lands. Best effort, one file per id."""
+    import time
+
+    root = (root or vault_root()).resolve()
+    reg = root.joinpath(*LIVE_NOTE_REGISTRY)
+    entry = reg / f"{note_link_id(rel)}.json"
+    try:
+        reg.mkdir(parents=True, exist_ok=True)
+        tmp = entry.with_name(f"{entry.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({"rel": rel, "path": str(Path(os.path.abspath(live))), "at": int(time.time())})
+                       + "\n", encoding="utf-8")
+        tmp.replace(entry)
+        files = sorted(reg.glob("*.json"), key=lambda f: f.stat().st_mtime)
+        for old in files[:max(0, len(files) - LIVE_NOTE_REGISTRY_MAX)]:
+            old.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def live_worktrees(root: Path | None = None) -> list[Path]:
+    """Linked git worktrees of main that exist now (``git worktree list``), cached
+    for NOTE_RESCAN_SECONDS."""
+    import time
+
+    base = (root or vault_root()).resolve()
+    key = str(base)
+    now = time.monotonic()
+    cached = _LIVE_TREES.get(key)
+    if cached and now - cached[0] < NOTE_RESCAN_SECONDS:
+        return cached[1]
+    trees: list[Path] = []
+    try:
+        out = subprocess.run(["git", "-C", str(base), "worktree", "list", "--porcelain"],
+                             capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    for line in out.splitlines():
+        if line.startswith("worktree "):
+            tree = Path(line[len("worktree "):].strip())
+            try:
+                tree = tree.resolve()
+            except OSError:
+                continue
+            if tree != base and tree.is_dir() and is_worktree_of(tree, base):
+                trees.append(tree)
+    _LIVE_TREES[key] = (now, trees)
+    return trees
+
+
+def _scan_live_note_ids(root: Path) -> dict[str, Path]:
+    found: dict[str, Path] = {}
+    for tree in live_worktrees(root):
+        for top in _LIVE_SCAN_DIRS:
+            for dirpath, dirs, files in os.walk(tree / top):
+                rel_dir = Path(dirpath).relative_to(tree).parts
+                dirs[:] = [d for d in dirs if not d.startswith(".") and d not in _NOTE_SCAN_SKIP]
+                for name in files:
+                    rel = "/".join(rel_dir + (name,))
+                    if name.endswith((".md", ".markdown")) and note_rel_ok(rel) and not (root / rel).is_file():
+                        found.setdefault(note_link_id(rel), Path(dirpath) / name)
+    return found
+
+
+def _live_entry_ok(rel: str, live: Path, link_id: str, base: Path) -> Path | None:
+    """The checkout holding ``live`` when it is ``rel`` inside a linked worktree of
+    main, so neither the registry nor a scan can point the bridge elsewhere on disk.
+    The checkout must be one ``git worktree list`` names: a folder with a planted
+    ``.git`` file that only claims a gitdir under main is refused."""
+    if not (note_rel_ok(rel) and note_link_id(rel) == link_id and live.is_absolute() and live.is_file()):
+        return None
+    checkout = checkout_of(live, rel)
+    if checkout is None or not is_worktree_of(checkout, base) or not _under(live.resolve(), checkout.resolve()):
+        return None
+    norm = os.path.normcase(str(checkout.resolve()))
+    if not any(os.path.normcase(str(tree)) == norm for tree in live_worktrees(base)):
+        return None
+    return checkout
+
+
+def live_note_for_link_id(link_id: str, root: Path | None = None) -> tuple[str, Path, Path] | None:
+    """(vault path, live file, its checkout) for a /n/<id> link whose note is not on
+    main but is in a live task worktree: the registry first, then a scan of live
+    worktrees (at most once per NOTE_RESCAN_SECONDS on a miss). Else None."""
+    import time
+
+    link_id = (link_id or "").strip().lower()
+    if not _NOTE_LINK_ID.fullmatch(link_id):
+        return None
+    base = (root or vault_root()).resolve()
+    try:
+        entry = json.loads(base.joinpath(*LIVE_NOTE_REGISTRY, f"{link_id}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        entry = None
+    if isinstance(entry, dict) and isinstance(entry.get("rel"), str) and isinstance(entry.get("path"), str):
+        rel, live = entry["rel"], Path(entry["path"])
+        checkout = _live_entry_ok(rel, live, link_id, base)
+        if checkout is not None and not (base / rel).is_file():
+            return rel, live, checkout
+    key = str(base)
+    now = time.monotonic()
+    scanned = _LIVE_IDS.get(key)
+    hit = scanned[1].get(link_id) if scanned else None
+    # Rescan on a miss, and on a hit whose file is gone (its worktree was removed
+    # and a continuation task may hold the note now).
+    if scanned is None or ((hit is None or not hit.is_file()) and now - scanned[0] >= NOTE_RESCAN_SECONDS):
+        scanned = _LIVE_IDS[key] = (now, _scan_live_note_ids(base))
+    live = scanned[1].get(link_id)
+    if live is None:
+        return None
+    for tree in live_worktrees(base):
+        if _under(live, tree):
+            rel = live.relative_to(tree).as_posix()
+            checkout = _live_entry_ok(rel, live, link_id, base)
+            if checkout is not None and not (base / rel).is_file():
+                return rel, live, checkout
+    return None
+
+
+def _live_banner(task: str, clicked: bool = True) -> str:
+    try:
+        import owner_time
+
+        when = owner_time.now_label()
+    except Exception:  # noqa: BLE001  (the banner's clock is best effort)
+        import time
+
+        when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
+    made = "when you clicked its link" if clicked else "when its link was written"
+    return ("> [!warning] Live copy\n"
+            f"> A task is still writing this note ({task}), so this is a copy made {made}, "
+            f"at {when}. Edits made here are not kept. The task's own copy takes its place when the task lands.\n"
+            f"{LIVE_NOTE_MARK}\n\n")
+
+
+def _with_banner(text: str, banner: str) -> str:
+    """The banner after any YAML frontmatter (and after a byte-order mark), so
+    Obsidian still reads the properties."""
+    bom = "﻿" if text.startswith("﻿") else ""
+    text = text[len(bom):]
+    if text.startswith("---\n") or text.startswith("---\r\n"):
+        end = re.search(r"\r?\n---[ \t]*(?:\r?\n|$)", text[3:])
+        if end:
+            cut = 3 + end.end()
+            return bom + text[:cut] + ("\n" if not text[:cut].endswith("\n") else "") + banner + text[cut:]
+    return bom + banner + text
+
+
+def _asset_ok(path: Path, checkout: Path) -> bool:
+    """A file the copy may bring along: inside the checkout, not hidden, not
+    sensitive, and not a note (a copied note would carry no live-copy mark, so
+    prune could never tell it from one the owner saved)."""
+    if path.suffix.lower() in (".md", ".markdown"):
+        return False
+    try:
+        target = path.resolve()
+    except (OSError, RuntimeError):
+        return False
+    if not _under(target, checkout.resolve()) or not target.is_file():
+        return False
+    parts = tuple(p.lower() for p in target.relative_to(checkout.resolve()).parts)
+    return not any(p.startswith(".") for p in parts) and parts[:2] not in _NOTE_BLOCKED
+
+
+def _write_atomic(dest: Path, text: str) -> None:
+    """Write through a unique temp file, so two clicks at once never share one."""
+    import tempfile
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+        os.replace(tmp, dest)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def mirror_live_note(rel: str, live: Path, checkout: Path, root: Path | None = None,
+                     clicked: bool = True) -> tuple[str, bool]:
+    """Copy a live note into the vault at ``live_mirror_rel(rel)`` with a banner,
+    and return (that vault path, whether the copy is new). A relative link to a
+    file the task's checkout has (an image the worker made or changed) keeps its
+    text, and that file is copied beside the copy under the same layout, within
+    LIVE_ASSET_MAX_BYTES each and LIVE_ASSETS_MAX_TOTAL in all. A link to a note,
+    or to a file only main has, is rewritten to reach main's copy from the copy's
+    folder. Fenced code is left as written. Raises OSError when the copy cannot
+    be written."""
+    import posixpath
+    import shutil
+
+    base = (root or vault_root()).resolve()
+    mirror_root = base.joinpath(*LIVE_NOTE_MIRROR)
+    mrel = live_mirror_rel(rel)
+    dest = base / mrel
+    note_dir = posixpath.dirname(rel)
+    mirror_dir = posixpath.dirname(mrel)
+    copied = [0]
+
+    def fix(match: re.Match) -> str:
+        target = match.group(2)
+        angled = target.startswith("<") and target.endswith(">")
+        if angled:
+            target = target[1:-1]
+        if re.match(r"^[a-z][a-z0-9+.-]*:", target, re.I) or target.startswith(("#", "/")):
+            return match.group(0)
+        path, frag = (target.split("#", 1) + [""])[:2]
+        target_rel = posixpath.normpath(posixpath.join(note_dir, unquote(path)))
+        if not path or target_rel.startswith("..") or target_rel == ".":
+            return match.group(0)
+        source = checkout / target_rel
+        if _asset_ok(source, checkout):
+            size = source.stat().st_size
+            if size <= LIVE_ASSET_MAX_BYTES and copied[0] + size <= LIVE_ASSETS_MAX_TOTAL:
+                out = mirror_root / target_rel
+                out.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, out)
+                copied[0] += size
+                return match.group(0)
+        if (base / target_rel).exists():
+            new_path = posixpath.relpath(target_rel, mirror_dir)
+            new = (f"<{new_path}>" if angled else quote(new_path, safe="/")) + (f"#{frag}" if frag else "")
+            return match.group(1) + new + match.group(3)
+        return match.group(0)
+
+    text = live.read_text(encoding="utf-8", errors="replace")
+    pieces = _FENCE_SPLIT.split(text)
+    body = "".join(p if i % 2 else _MD_REF_DEF.sub(fix, _MD_TARGET.sub(fix, p)) for i, p in enumerate(pieces))
+    created = not dest.is_file()
+    _write_atomic(dest, _with_banner(body, _live_banner(checkout.name, clicked)))
+    prune_live_mirrors(base)
+    return mrel, created
+
+
+def prune_live_mirrors(root: Path | None = None, keep_days: float = LIVE_NOTE_KEEP_DAYS) -> list[str]:
+    """Remove live copies whose note has landed on main, and anything in the copy
+    folder older than ``keep_days``. A Markdown file goes only when it carries the
+    live-copy mark, so a note the owner saved there by hand is kept. Returns the
+    vault paths removed."""
+    import time
+
+    base = (root or vault_root()).resolve()
+    mirror_root = base.joinpath(*LIVE_NOTE_MIRROR)
+    if not mirror_root.is_dir():
+        return []
+    cutoff = time.time() - keep_days * 86400
+    removed: list[str] = []
+    for dirpath, dirs, files in os.walk(mirror_root, topdown=False):
+        for name in files:
+            path = Path(dirpath) / name
+            rel = path.relative_to(mirror_root).as_posix()
+            try:
+                old = path.stat().st_mtime < cutoff
+                if name.endswith((".md", ".markdown")):
+                    marked = LIVE_NOTE_MARK in path.read_text(encoding="utf-8", errors="replace")
+                    if not marked or not (old or (base / rel).is_file()):
+                        continue
+                elif not old:
+                    continue
+                path.unlink()
+                removed.append(live_mirror_rel(rel))
+            except OSError:
+                continue
+        if Path(dirpath) != mirror_root:
+            try:
+                Path(dirpath).rmdir()  # only when empty
+            except OSError:
+                pass
+    return removed
+
+
+def infer_live_task(pointer: str) -> str | None:
+    """The task whose worktree holds the note ``pointer`` names, when the caller
+    gave no task id: an absolute path inside a live worktree, or a vault path or
+    obsidian:// URI that exactly one live worktree has and main does not."""
+    raw = (pointer or "").strip().rstrip(".,;:)")
+    if not raw:
+        return None
+    trees = live_worktrees()
+    if raw.startswith("obsidian://"):
+        rel = obsidian_note_path(raw)
+    else:
+        path = Path(raw).expanduser()
+        if path.is_absolute():
+            try:
+                resolved = path.resolve()
+            except OSError:
+                return None
+            for tree in trees:
+                if _under(resolved, tree):
+                    return tree.name
+            return None
+        rel = path.as_posix().removeprefix("./")
+    if not note_rel_ok(rel) or (vault_root() / rel).is_file():
+        return None
+    hits = [tree.name for tree in trees if (tree / rel).is_file()]
+    return hits[0] if len(hits) == 1 else None
+
+
 # Compare pages open in Obsidian. The /c/ page opened in a wmux browser split
 # about a third of the pane wide, where 37 images showed as thumbnails.
 # image_compare.py writes a Markdown note beside every page (same folder and
@@ -1647,9 +2032,28 @@ def http_url_note(url: str) -> str | None:
     return file if file.endswith((".md", ".markdown")) else None
 
 
-def note_click_url(rel_note: str) -> str:
-    """The link the owner clicks for a vault note on this surface (``note_link_mode``)."""
+def note_click_url(rel_note: str, task_id: str | None = None) -> str:
+    """The link the owner clicks for a vault note on this surface (``note_link_mode``).
+
+    A note that is only in a live task worktree (a mid-task ask)
+    is recorded for the bridge (``register_live_note``), which copies it into the
+    vault when the owner clicks, and the link keeps the note's own id. The
+    handler and file:// forms cannot wait for a click, so they get a copy made
+    now (``mirror_live_note``) and link that."""
     mode = note_link_mode()
+    live = live_note_copy(rel_note, task_id)
+    if live is not None:
+        register_live_note(rel_note, live)
+        if mode == "http":
+            if _NOTE_LINK_PROTOCOL is not None:
+                _upgrade_bridge(_NOTE_LINK_PROTOCOL, LIVE_NOTE_MIN_PROTOCOL)
+        else:
+            checkout = checkout_of(live, rel_note)
+            if checkout is not None:
+                try:
+                    rel_note = mirror_live_note(rel_note, live, checkout, clicked=False)[0]
+                except OSError:
+                    pass
     if mode == "handler":
         return handler_url(rel_note)
     if mode == "http":
@@ -1681,7 +2085,7 @@ def file_url_note(url: str) -> str | None:
     return _relative_to_root(path, root) if path.is_absolute() else None
 
 
-def review_link(url: str) -> str:
+def review_link(url: str, task_id: str | None = None) -> str:
     """Render a stored pointer, without revalidating it against the filesystem.
 
     An Obsidian pointer renders as the note path, then one line with the
@@ -1695,7 +2099,7 @@ def review_link(url: str) -> str:
     if not url.startswith("obsidian://"):
         return f"[Review artifact]({owner_safe_links(url)})"
     path = obsidian_note_path(url)
-    return owner_safe_links(f"{path}\n[Open in Obsidian]({note_click_url(path)}) · [obsidian:// link]({url})")
+    return owner_safe_links(f"{path}\n[Open in Obsidian]({note_click_url(path, task_id)}) · [obsidian:// link]({url})")
 
 
 # A ``` fenced block inside a report is a draft the owner must see verbatim. Fences are matched after `` ⏎ `` expansion, so a block whose lines
@@ -1726,7 +2130,7 @@ def link_title(url: str) -> str:
     path for an Obsidian pointer, host plus path (no scheme, query or
     fragment) for anything else, the middle of a long path elided."""
     if url.startswith("obsidian://"):
-        return review_link(url).splitlines()[0].rsplit("/", 1)[-1]
+        return obsidian_note_path(url).rsplit("/", 1)[-1]
     if url.startswith("file://"):
         # A local file (an image, an export) shows its file name, never its path.
         return unquote(urlsplit(url).path).rstrip("/").rsplit("/", 1)[-1] or url
@@ -1827,7 +2231,7 @@ def report_text(text: str, limit: int | None = None, review_url: str = "", *,
         # in its original order, so rendering twice is stable and leaves nothing extra inline.
         # The click link may be either form (file:// from an Amp render, switchboard-obsidian://
         # from a Claude render), whatever this surface would render now.
-        path = review_link(url).splitlines()[0]
+        path = obsidian_note_path(url)
         click = "|".join(re.escape(f"[Open in Obsidian]({u})") for u in dict.fromkeys((
             note_file_url(path), handler_url(path), http_note_url(path), *http_click_forms(path))))
         text = re.sub(re.escape(path) + r"\s*(?:" + click + r")\s*·\s*(?=\[obsidian:// link\]\(" + re.escape(url) + r"\))",
@@ -1842,7 +2246,7 @@ def report_text(text: str, limit: int | None = None, review_url: str = "", *,
             # Move an existing plain path into the protected suffix too, leaving the note's basename
             # inline as a hoisted link would, so "Review: <path>." never becomes "Review:.". When the basename is already inline (a bare
             # pointer beside the path), the path goes without a stand-in.
-            path = review_link(url).splitlines()[0]
+            path = obsidian_note_path(url)
             title = link_title(url)
             text = text.replace(path, "" if title in text.replace(path, "") else title)
     text = re.sub(r"Open in Obsidian:\s*|\(\s*\)", "", text)
@@ -1862,7 +2266,7 @@ def report_text(text: str, limit: int | None = None, review_url: str = "", *,
         rest = [u for u in order if u not in compare]
         at = rest.index(images[0]) if images else len(rest)
         order = rest[:at] + compare + rest[at:]
-    suffix = [review_link(url) if url.startswith("obsidian://") else f"[{urls[url]}]({url})" for url in order]
+    suffix = [review_link(url, task_id) if url.startswith("obsidian://") else f"[{urls[url]}]({url})" for url in order]
     # No 127.0.0.1 anywhere the owner sees: a stored or
     # hand-written loopback bridge link left in prose, a draft or the suffix
     # names obsidian.localhost.
@@ -2073,12 +2477,34 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "link":
         # For a note CoS names itself: the same lines review_link renders for a report
-        #, so a hand-written link never picks a form this pane cannot open.
-        rel = vault_relative_note(args.note, args.task_id)
+        # so a hand-written link never picks a form this pane cannot open.
+        task_id = args.task_id
+        rel = vault_relative_note(args.note, task_id)
+        if not rel and not task_id:
+            # CoS names a worker's note from main: find the live
+            # worktree that holds it rather than refuse a note the owner must read.
+            task_id = infer_live_task(args.note)
+            rel = vault_relative_note(args.note, task_id) if task_id else None
         if not rel:
-            print(f"[review-surface] not a vault note: {args.note}", file=sys.stderr)
+            print(f"[review-surface] not a vault note: {args.note} (not on main and in no live task "
+                  "worktree; pass --task-id when it is a task's note)", file=sys.stderr)
             return 2
-        print(review_link(obsidian_uri(rel)))
+        if not (vault_root() / rel).is_file():
+            # Never a silent dead link: say the link opens a live copy, and when it may not open.
+            live = live_note_copy(rel, task_id)
+            where = checkout_of(live, rel) if live else None
+            print(f"[review-surface] warning: {rel} is not on main yet; the link opens a live copy from "
+                  f"{where.name if where else 'its task worktree'} at {live_mirror_rel(rel)} until the task lands",
+                  file=sys.stderr)
+            link = review_link(obsidian_uri(rel), task_id)  # probes the bridge, may start its upgrade
+            if note_link_mode() == "http" and _NOTE_LINK_PROTOCOL is not None and \
+                    _protocol_number(_NOTE_LINK_PROTOCOL) < LIVE_NOTE_MIN_PROTOCOL:
+                print(f"[review-surface] warning: the note-links bridge speaks protocol {_NOTE_LINK_PROTOCOL} "
+                      f"and live copies need {LIVE_NOTE_MIN_PROTOCOL}; an upgrade was started, so give the "
+                      "link a few seconds", file=sys.stderr)
+            print(link)
+            return 0
+        print(review_link(obsidian_uri(rel), task_id))
         return 0
 
     pointer = args.review_artifact if isinstance(args.review_artifact, str) else None

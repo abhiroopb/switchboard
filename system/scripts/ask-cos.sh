@@ -5,6 +5,7 @@
 #
 #   bash system/scripts/ask-cos.sh --task-id rt-123 --option "Keep the old name" \
 #        --option "Rename it" --default a "Rename the workstream to X?"
+# Options read best as "Short label: one sentence"; --summary "<what is being decided>" sets the phone inbox line.
 set -uo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 exec "${SWITCHBOARD_PYTHON:-python3}" "$here/ask_cos.py" ask "$@"

@@ -41,6 +41,19 @@ In the commands below `<skill>` is this skill's folder. Run them from the projec
 working files land in `.taste-skill/` there. The scripts need Node 22+ and an installed Chrome, Edge
 or Chromium, and install nothing. `assets.mjs` also needs network access; it uses no API keys.
 
+## Owner exemplars first (switchboard local edit)
+
+When the project has `knowledge/build-exemplars.md` (the switchboard repo root has it), read it before
+step 1. It indexes the owner's own template library and saved sites by job, with a house style
+the owner approved. When its "Pick by job" table names a close match (a readout, a plan, a gallery, a
+dashboard, a deck-like page, a hub, a prototype, a personal page), that exemplar sets the
+structure, components and look: open its file and its poster, follow it, borrow missing parts
+from its template library, and name it in the report. Skip `draw.mjs` then, and use this skill
+for the build discipline, the inspector and the look-and-fix loop (steps 6 to 9). Deal a new
+direction only when nothing in the note fits, such as a public landing page for a new brand, and
+keep the note's house style (takeaway headings, one accent, quiet containers) inside it. Copy an
+exemplar's structure and style, never its content or brand marks.
+
 ## Page or app screen
 
 Decide first which of two kinds of work this is.

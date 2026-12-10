@@ -1,3 +1,11 @@
 {
-  "promptSuggestionEnabled": false
+  "promptSuggestionEnabled": false,
+  "permissions": {
+    "deny": [
+      "Read(~/.switchboard/secrets/**)",
+      "Edit(~/.switchboard/secrets/**)",
+      "Read(~/switchboard~1/secrets/**)",
+      "Edit(~/switchboard~1/secrets/**)"
+    ]
+  }
 }

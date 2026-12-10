@@ -14,12 +14,21 @@ fi
 source "$REPO_ROOT/system/cmux-helpers.sh"
 
 all_published=1
+# The switchboard hold (dispatch.py hold on|off): "Workers held by <who> since <when>: <why>" on
+# every badge surface while it is on, cleared when it lifts (rt-5173ebc3e043).
+hold_text="$(python3 "$REPO_ROOT/system/scripts/dispatch_hold.py" status --short 2>/dev/null || true)"
 while IFS= read -r surface; do
     [[ -n "$surface" ]] || continue
     source_type="$(python3 "$REPO_ROOT/system/scripts/surface-registry.py" get "$surface" source_type)"
     source_key="$(python3 "$REPO_ROOT/system/scripts/surface-registry.py" get "$surface" source_key)"
     surface_ref="$(find_workspace_ref_for_source_key "$source_type" "$source_key" 2>/dev/null || true)"
     [[ -n "$surface_ref" ]] || { all_published=0; continue; }
+
+    if [[ -n "$hold_text" ]]; then
+        cmux_cmd set-status dispatch-hold "$hold_text"             --workspace "$surface_ref" --icon pause --color "#FFB3A8" >/dev/null 2>&1 || all_published=0
+    else
+        cmux_cmd clear-status dispatch-hold --workspace "$surface_ref" >/dev/null 2>&1 || all_published=0
+    fi
 
     summary="$(python3 "$REPO_ROOT/system/scripts/running-task-state.py" summary --origin "$surface")"
     read -r active_count pending_count <<< "$(printf '%s' "$summary" | python3 -c '

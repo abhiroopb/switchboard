@@ -77,11 +77,16 @@ class OrganizeExecuteGuard(unittest.TestCase):
             self.assertEqual(self.decide(command, "PowerShell"), "deny", command)
         self.assertIsNone(self.decide('& python "organize.py" --execute --manifest plan.json', "PowerShell"))
 
-    def test_powershell_tool_only_gets_this_rule(self) -> None:
-        self.assertIsNone(self.decide("git add -A", "PowerShell"))
+    def test_powershell_tool_gets_every_shell_rule(self) -> None:
+        # rt-e53e98e5b7be: PowerShell used to get only a subset of the rules, so `git add -A` went through there.
+        self.assertEqual(self.decide("git add -A", "PowerShell"), "deny")
 
     def test_settings_route_powershell_to_the_hook(self) -> None:
-        matcher = json.loads(SETTINGS.read_text(encoding="utf-8"))["hooks"]["PreToolUse"][0]["matcher"]
+        # Wired for every session from the manifest into ~/.claude/settings.json (rt-e53e98e5b7be); the repo file is
+        # never read in a worker tab, which starts in workstreams/<slug>.
+        import yaml
+        hooks = yaml.safe_load((ROOT / "system/config/claude-skills-manifest.yaml").read_text(encoding="utf-8"))["claude_hooks"]
+        matcher = next(h["matcher"] for h in hooks if h["script"] == ".claude/hooks/switchboard-guardrails.py")
         self.assertIn("Bash", matcher.split("|"))
         self.assertIn("PowerShell", matcher.split("|"))
 

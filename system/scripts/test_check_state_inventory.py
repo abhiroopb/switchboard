@@ -519,6 +519,26 @@ class StructuralTripTests(InventoryCase):
         self.assertTrue(record["ok"], record.get("alert"))
         self.assertEqual(record["paths"][".state"]["files"], first["paths"][".state"]["files"])
 
+    def test_cos_outbox_delivery_churn_never_counts(self) -> None:
+        # rt-7ba64c748b09: CoS takes many parked callbacks at once and spill copies land in full/; the next
+        # tick must not read that churn as lost files.
+        outbox = self.repo / ".state" / "cos-outbox"
+        (outbox / "full").mkdir(parents=True, exist_ok=True)
+        for n in range(20):
+            (outbox / ("report-rt-" + str(n) + ".json")).write_text("{}\n")
+        (self.repo / ".state" / "cos-autobind").mkdir(exist_ok=True)
+        (self.repo / ".state" / "cos-autobind" / "a.json").write_text("{}\n")
+        (self.repo / ".state" / "keep.json").write_text("{}\n")
+        first = self.tick()
+        for path in list(outbox.glob("*.json")) + list((self.repo / ".state" / "cos-autobind").iterdir()):
+            path.unlink()
+        for n in range(3):
+            (outbox / "full" / ("report-rt-" + str(n) + ".md")).write_text("x\n")
+        (self.repo / ".state" / "x.json.tmp-1234").write_text("x\n")
+        record = self.tick()
+        self.assertTrue(record["ok"], record.get("alert"))
+        self.assertEqual(record["paths"][".state"]["files"], first["paths"][".state"]["files"])
+
     def test_a_ledger_that_never_had_a_count_is_not_a_loss(self) -> None:
         # A triage-ledger.json that never existed leaves the reference with no count
         # ("? -> missing"). Nothing was there to lose.

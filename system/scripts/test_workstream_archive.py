@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -298,6 +299,128 @@ class NewWorkstreamRefusesArchivedTests(unittest.TestCase):
         payload = json.loads(out.stdout.strip().splitlines()[-1])
         self.assertTrue(payload.get("archived"), payload)
         self.assertFalse((repo / "workstreams" / slug).exists())
+
+
+class ArchiveSkipsUnchangedFilesTests(Repo):
+    """A large workstream's done close hung for many minutes after the move,
+    because the commit step ran every moved line (280,000 message ids) through the
+    private-identifier matcher. A file HEAD already holds byte for byte adds nothing to
+    history, so only new or edited files are scanned. Invented values only."""
+
+    FAKE_ACCOUNT = "4417-2291-0083"
+    FAKE_MIXED = "zq81xw27vk55rt09"      # same shape as a 16-character hex message id
+
+    def setUp(self) -> None:
+        super().setUp()
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("SWITCHBOARD_PRIVATE_IDENTIFIERS", None)
+        import private_identifiers as pi
+        self.pi = pi
+        with (self.root / ".gitignore").open("a", encoding="utf-8") as handle:
+            handle.write("local/\n")
+        pi.add_values(self.root, "account", [self.FAKE_ACCOUNT, self.FAKE_MIXED])
+        ids = "".join(f"{(i * 2654435761) % 16**16:016x}\n" for i in range(1, 20001))
+        write(self.root / "workstreams" / "shopping-list" / "restore" / "ids.txt", ids)
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "ids")
+
+    def scanned(self) -> tuple[dict, list[str]]:
+        seen: list[str] = []
+        real = self.pi.redact_files
+
+        def spy(root, rels, known=None):
+            rels = list(rels)
+            seen.extend(rels)
+            return real(root, rels, known)
+
+        with patch.object(self.pi, "redact_files", side_effect=spy):
+            return wa.archive(self.root, "shopping-list"), seen
+
+    def test_moved_files_skip_the_scan_and_edited_ones_do_not(self) -> None:
+        started = time.monotonic()
+        out, seen = self.scanned()
+        elapsed = time.monotonic() - started
+        self.assertTrue(out["commit"]["committed"], out)
+        arch = "workstreams/_archive/shopping-list"
+        self.assertNotIn(f"{arch}/restore/ids.txt", seen, "a moved, unchanged file is not rescanned")
+        self.assertNotIn(f"{arch}/notes.md", seen)
+        self.assertIn(f"{arch}/CONTEXT.md", seen, "the status edit is new text and is scanned")
+        self.assertIn(f"{arch}/config.yaml", seen)
+        self.assertIn(f"{arch}/restore/ids.txt", self.head_files())
+        self.assertEqual(self.dirty(), "")
+        # 20,000 id lines took about 80 s through the matcher before; the skip makes it seconds.
+        self.assertLess(elapsed, 30, f"archive took {elapsed:.0f}s")
+
+    def test_a_new_file_with_a_listed_value_is_still_withheld(self) -> None:
+        write(self.root / "workstreams" / "shopping-list" / "late.md", f"acct {self.FAKE_ACCOUNT}\nfine line\n")
+        out, seen = self.scanned()
+        self.assertTrue(out["commit"]["committed"], out)
+        self.assertIn("workstreams/_archive/shopping-list/late.md", seen)
+        committed = git(self.root, "show", "HEAD:workstreams/_archive/shopping-list/late.md")
+        self.assertNotIn(self.FAKE_ACCOUNT, committed)
+        self.assertIn("fine line", committed)
+
+    def test_an_edited_tracked_file_is_scanned(self) -> None:
+        path = self.root / "workstreams" / "shopping-list" / "notes.md"
+        write(path, f"note\n{self.FAKE_MIXED}\n")
+        out, seen = self.scanned()
+        self.assertTrue(out["commit"]["committed"], out)
+        self.assertIn("workstreams/_archive/shopping-list/notes.md", seen)
+        self.assertNotIn(self.FAKE_MIXED, git(self.root, "show", "HEAD:workstreams/_archive/shopping-list/notes.md"))
+
+    def test_an_edited_file_checks_only_its_new_lines(self) -> None:
+        context = self.root / "workstreams" / "shopping-list" / "CONTEXT.md"
+        long_line = "Long history line " * 40 + "\n"
+        write(context, context.read_text(encoding="utf-8") + long_line * 50)
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "history")
+        write(context, context.read_text(encoding="utf-8") + f"new line {self.FAKE_ACCOUNT}\n")
+        calls: list[str] = []
+        real = self.pi.IdentifierList.kinds_in
+
+        def counting(listed, text):
+            calls.append(text)
+            return real(listed, text)
+
+        with patch.object(self.pi.IdentifierList, "kinds_in", counting):
+            out = wa.archive(self.root, "shopping-list")
+        self.assertTrue(out["commit"]["committed"], out)
+        self.assertFalse(any(text.startswith("Long history line") for text in calls), "committed lines are not rechecked")
+        self.assertTrue(any("Status: Done" in text for text in calls), "the edited status line is checked")
+        committed = git(self.root, "show", "HEAD:workstreams/_archive/shopping-list/CONTEXT.md")
+        self.assertNotIn(self.FAKE_ACCOUNT, committed, "a new line with a listed value is withheld")
+        self.assertEqual(committed.count("Long history line ") , 40 * 50)
+
+    def test_no_scope_or_no_head_match_scans_everything(self) -> None:
+        self.assertEqual(wa._already_in_head(self.root, ["workstreams/shopping-list/notes.md"], None), set())
+        self.assertEqual(wa._already_in_head(self.root, ["workstreams/shopping-list/notes.md"], ["no/such/dir"]), set())
+
+    def test_unchanged_file_matches_head(self) -> None:
+        self.assertEqual(wa._already_in_head(self.root, ["workstreams/shopping-list/notes.md"], ["workstreams/shopping-list"]),
+                         {"workstreams/shopping-list/notes.md"})
+
+    def test_crlf_copy_of_committed_lines_is_known(self) -> None:
+        listed = self.pi.load_list(self.root)
+        known = {b"old line", b"old 4417-2291-0083"}
+        new, kinds = self.pi.redact_bytes(b"old line\r\nold 4417-2291-0083\r\nnew 4417-2291-0083\r\n", listed, known)
+        self.assertIn(b"old line\r\nold 4417-2291-0083\r\n", new, "known lines kept, CRLF or not")
+        self.assertNotIn(b"new 4417-2291-0083", new, "a new line with a listed value is withheld")
+        self.assertEqual(kinds, ["account"])
+
+    def test_value_listed_after_commit_moves_unchanged_by_design(self) -> None:
+        # The trade-off in _already_in_head: it is in history already, and auto-push's
+        # guard (which reads a move as added lines) still refuses it.
+        notes = self.root / "workstreams" / "shopping-list" / "notes.md"
+        write(notes, "note\nacct 8812-0047-3391\n")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "before listing")
+        self.pi.add_values(self.root, "account", ["8812-0047-3391"])
+        out, seen = self.scanned()
+        self.assertTrue(out["commit"]["committed"], out)
+        self.assertNotIn("workstreams/_archive/shopping-list/notes.md", seen)
+        self.assertIn("8812-0047-3391", git(self.root, "show", "HEAD:workstreams/_archive/shopping-list/notes.md"))
 
 
 class EmitArchivesOnOwnerDoneTests(Repo):

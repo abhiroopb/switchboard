@@ -3,8 +3,14 @@
 // switchboard-guardrails — enforces deterministic policies from AGENTS.md.
 //
 // Rules enforced (all on tool.call unless noted):
+//  9g. (first, on every tool) Nothing reads, copies, searches or writes ~/.switchboard/secrets: the Claude bridge's gate
+//     (hooks/secrets-gate.ts) through switchboard/secrets-amp.ts, failing closed. Kill switch
+//     `low-risk-secrets-guard.disabled` (the owner's).               (AGENTS.md Automation Routing)
 //  1. Block `git add -A` / `git add --all`            (~/AGENTS.md Non-Negotiables)
-//  2. Block `git push --force` / `--no-verify`        (~/AGENTS.md Side Effects)
+//  2. Block a `git push` that can overwrite or delete remote history: --force, -f, --force-with-lease, a +refspec
+//     on any ref or tag, --mirror, --delete, :ref, --prune, --no-verify (rt-a798f62b6aa6). The parser and the
+//     owner's one-time `Force-push grant:` live in system/scripts/force_push_grant.py; see switchboard/force-push.ts.
+//                                                      (~/AGENTS.md Side Effects)
 //  3. `rm -rf` outside switchboard, temp, and build paths moves to the Trash
 //     (the command word is rewritten to
 //     system/scripts/switchboard-trash.py, no prompt); repo root, `.git`, and
@@ -168,12 +174,14 @@ import {
   logEvent,
   runDetached,
 } from './switchboard/lib'
-import { assignedVars, expand, planRmRf, redirectCwds, helperWord, rewriteToTrash, rewriteNulRedirects, isWindowsHost, isAbsPath, slashPath } from './switchboard/rm-guard'
+import { assignedVars, expand, planRmRf, redirectCwds, helperWord, rewriteToTrash, rewriteNulRedirects, isWindowsHost, isAbsPath, slashPath, shellWriteTargets } from './switchboard/rm-guard'
 import { tmpdir } from 'node:os'
 import { organizeExecuteViolation, ORGANIZE_EXECUTE_FIX } from './switchboard/organize-execute'
 import { envDumpViolation, ENV_FIX } from './switchboard/sensitive-reads'
 import { ampAuthViolation, AMP_FIX } from './switchboard/amp-auth'
 import { dropboxCloneViolation } from './switchboard/dropbox-clone'
+import { forcePushViolation } from './switchboard/force-push'
+import { ampSecretsDecision } from './switchboard/secrets-amp'
 
 const PLUGIN = 'switchboard-guardrails'
 
@@ -354,8 +362,6 @@ const COMMS_TRIAGE_SEND_AT_COMMAND_START =
   /^(?:python3?\s+)?(?:\S*\/)?system\/scripts\/send-triage-draft\.py\b/
 const GIT_ADD_ALL_AT_COMMAND_START =
   /^git\s+add\s+(?:-A\b|--all\b|\.(?=[ \t]*(?:$|[;&|]|\n)))/
-const GIT_PUSH_FORCE_AT_COMMAND_START =
-  /^git\s+push\b[^\n;&|]*(?:--force\b|--no-verify\b|-f\b)/
 
 /** Find a match only when its first token starts a shell command.
  *
@@ -1243,8 +1249,11 @@ const GDRIVE_READ_OPERATION_RE = /(?:--operation(?:=|\s+)|["']?operation["']?\s*
 // The sanctioned CoS/Router handoff. Its prompt argument is data, not a
 // command, so the CoS delivery gate does not read it. Recognised only at a
 // shell command start, never inside quoted text.
+// `timeout 115 bash system/scripts/router-dispatch.sh` is how CoS runs it; without the second form the steer
+// text inside it was read as redirect targets and raised the gate (rt-7ba64c748b09). The timeout form needs the
+// script's own system/scripts/ path, so a copy in a temp folder never counts as the handoff.
 const DISPATCH_SCRIPT_AT_COMMAND_START =
-  /^(?:(?:env\s+)?(?:\w+=(?:"(?:\\.|[^"])*"|'[^']*'|\S+)\s+)*)?(?:bash\s+)?(?:"[^"]*\/|'[^']*\/|\S*\/)?(?:router-dispatch|route-to-workspace)\.sh["']?(?=\s|$)/
+  /^(?:(?:env\s+)?(?:\w+=(?:"(?:\\.|[^"])*"|'[^']*'|\S+)\s+)*)?(?:bash\s+)?(?:"[^"]*\/|'[^']*\/|\S*\/)?(?:router-dispatch|route-to-workspace)\.sh["']?(?=\s|$)|^timeout\s+(?:-[ks]\s+\S+\s+)*\d+[smh]?\s+bash\s+(?:\S*\/)?system\/scripts\/(?:router-dispatch|route-to-workspace)\.sh(?=\s|$)/
 
 // ── Rule 10: dispatch guard ─────────────────────────────────────────────
 // Dispatch-origin sessions (CoS, Launchpad, Router N) must hand work off via
@@ -1467,6 +1476,18 @@ function isUnderTmpdir(p: string): boolean {
 }
 
 /**
+ * The ~/.claude/projects folder names (lower case) of the sessions CoS can run as: Claude Code names a
+ * project after its working folder with every character other than a letter or digit turned into "-",
+ * and CoS runs in the switchboard repo or the folder above it.
+ */
+export function cosMemoryProjects(repo: string = SWITCHBOARD_REPO): string[] {
+  const clean = slashPath(repo).replace(/\/+$/, '')
+  const parent = clean.includes('/') ? clean.slice(0, clean.lastIndexOf('/')) : ''
+  return [clean, parent].filter(x => x && x !== '/' && !/^[A-Za-z]:$/.test(x))
+    .map(x => x.replace(/[^A-Za-z0-9]/g, '-').toLowerCase())
+}
+
+/**
  * True when a path is legitimate CoS orchestration state — the morning flow
  * writes these (today-plan, daily note, workstream config scaffolds, launch
  * state, outputs) and must never hit the gate (alarm fatigue kills confirm
@@ -1484,6 +1505,13 @@ export function isCosAllowlistedPath(raw: string): boolean {
   if (windowsTempRoots().some(t => lower.startsWith(`${t.toLowerCase()}/`))) return true
   // start-of-day completion state lives outside the switchboard repo
   if (p === `${HOME}/.config/start-of-day` || p.startsWith(`${HOME}/.config/start-of-day/`)) return true
+  // CoS's own Claude Code auto-memory (~/.claude/projects/<project>/memory/*.md). Writing a
+  // memory note is orchestration, not delivery; the gate's ask here stalled CoS (rt-7ba64c748b09).
+  // Only the CoS projects: the folders Claude Code names after the repo and its parent (CoS runs in
+  // one of them), never another project's memory (code review, rt-43b1d857027f).
+  const home = slashPath(HOME).replace(/\/+$/, '').toLowerCase()
+  const memory = /^\.claude\/projects\/([^/]+)\/memory\/[^/.][^/]*\.md$/i.exec(p.slice(home.length + 1))
+  if (lower.startsWith(`${home}/`) && memory && cosMemoryProjects().includes(memory[1].toLowerCase())) return true
   // unresolved-but-temp-looking shell vars (e.g. "$tmpfile" from mktemp) are
   // NOT auto-allowed — the gate is confirm-style, so a false fire is a click,
   // not a break. Only literal paths below are allowed.
@@ -1502,6 +1530,11 @@ export function isCosAllowlistedPath(raw: string): boolean {
   if (rel === 'workstreams/README.md') return true
   if (/^workstreams\/[a-z0-9-]+\/config\.yaml$/i.test(rel)) return true
   if (/^workstreams\/[a-z0-9-]+\/inbox\//i.test(rel)) return true
+  // CoS restart snapshot and held briefs: CoS's own hand-off state for its next start.
+  // The gate's ask on this exact file once held CoS on a dialog overnight
+  // while every callback piled up (rt-7ba64c748b09).
+  if (rel === 'local/cos-pending-after-restart.md') return true
+  if (/^local\/cos-held-briefs\/[^/]+$/i.test(rel)) return true
   return false
 }
 
@@ -1531,8 +1564,26 @@ export function shellTextWithoutDataHeredocs(cmd: string): string {
  * redirect form. Skips fd duplication (`>&2`, `2>&1`) and numeric-fd
  * redirects of stderr (`2> path` IS a write and is kept). Heredoc bodies fed
  * to a non-shell command are data and are not scanned.
+ *
+ * The shell parser in rm-guard.ts reads it (shellWriteTargets), so a `>` in
+ * quotes, after a backslash, in a here-string, in `((…))` or in `[[ … ]]` is
+ * text. Before rt-7ad704f9f54e a regex read `grep -nE "… >= …"` as a write to a
+ * file named `=` and held CoS on a dialog (rt-7ad704f9f54e). Text the parser
+ * cannot close (an open quote) falls back to that regex, which over-reports.
  */
-export function bashWriteTargets(rawCmd: string): string[] {
+export function bashWriteTargets(rawCmd: string, opts: { powershell?: boolean } = {}): string[] {
+  // PowerShell does not read backslash as an escape, and a script handed to `cmd /c`, `powershell -Command`
+  // or `find -exec sh -c` is not parsed here, so those keep the old reading (code review, rt-7ad704f9f54e).
+  if (opts.powershell || NESTED_SHELL_RE.test(rawCmd)) return legacyBashWriteTargets(rawCmd)
+  const parsed = shellWriteTargets(rawCmd, { home: HOME, repo: SWITCHBOARD_REPO })
+  return parsed ?? legacyBashWriteTargets(rawCmd)
+}
+
+/** A script run by another shell or interpreter this file's parser does not read. */
+const NESTED_SHELL_RE = /(?:^|[\s;&|(`'"])(?:cmd(?:\.exe)?\s+\/[ck]\b|(?:powershell|pwsh)(?:\.exe)?\b|(?:-exec(?:dir)?|-ok|xargs(?:\s+-\S+)*)\s+(?:\S*\/)?(?:ba|z|da|k)?sh\b)/i
+
+/** The regex reading bashWriteTargets used before rt-7ad704f9f54e: blind to quotes, so it over-reports. */
+export function legacyBashWriteTargets(rawCmd: string): string[] {
   const cmd = shellTextWithoutDataHeredocs(rawCmd)
   const targets: string[] = []
   // Redirects: optional fd digit, > or >>, then the target token.
@@ -1553,7 +1604,7 @@ export function bashWriteTargets(rawCmd: string): string[] {
 }
 
 /** Non-allowlisted write targets in a bash command (empty = nothing gated). */
-export function gatedBashWriteTargets(cmd: string): string[] {
+export function gatedBashWriteTargets(cmd: string, shell: { powershell?: boolean } = {}): string[] {
   // Read `$sd/q.json` the way the shell will when the same command set `sd`
   // (`sd=<session scratchpad>; … > $sd/q.json`). Only names assigned one value resolve; a single-quoted target
   // stays literal.
@@ -1578,7 +1629,7 @@ export function gatedBashWriteTargets(cmd: string): string[] {
     // `$sd/../…` must not climb out of the scratchpad and still pass.
     return isAbsPath(path) ? posix.normalize(path) : value
   }
-  const targets = bashWriteTargets(cmd).filter(t => !isCosAllowlistedPath(resolve(t)))
+  const targets = bashWriteTargets(cmd, shell).filter(t => !isCosAllowlistedPath(resolve(t)))
   // An actual helper execution can write without a shell redirect. Keep the
   // existing noncanonical-write gate, but do not gate rg/cat/quoted mentions.
   // Bare help/dry-run reads fall through; redirects still use the normal gate.
@@ -1588,6 +1639,21 @@ export function gatedBashWriteTargets(cmd: string): string[] {
 }
 
 const EOD_UNKNOWN_WRITE_TARGET = '<noncanonical EOD helper write>'
+
+/** A Bash command that opens with this assignment passes the CoS delivery gate, logged (rt-7ad704f9f54e). */
+export const COS_WRITE_OK = 'SWITCHBOARD_COS_WRITE_OK=1'
+const COS_WRITE_OK_RE = /^\s*SWITCHBOARD_COS_WRITE_OK=1[ \t]+\S/
+
+/** What the CoS delivery gate tells CoS when it refuses a write instead of opening a dialog. */
+export function cosGateDenyMessage(what: string, targets: string[]): string {
+  const named = targets.filter(t => t !== 'gdrive:' && t !== EOD_UNKNOWN_WRITE_TARGET)
+  return `Blocked by switchboard-guardrails (CoS delivery gate): ${what}${named.length ? ` (${named.join(', ')})` : ''}. `
+    + 'CoS plans and routes; deliverables are written by a worker. In CoS this gate refuses instead of opening a dialog, '
+    + 'so nothing waits on a click. Route the work with system/scripts/router-dispatch.sh. '
+    + `If the owner asked CoS itself for this exact write in this conversation, or the command writes nothing and the gate misread it, `
+    + `run it on the Bash tool with \`${COS_WRITE_OK}\` as its first word (for a file: \`${COS_WRITE_OK} cat > <path> <<'EOF'\`); `
+    + 'every use is logged. A misread also gets a switchboard-maintenance fix dispatched.'
+}
 
 /** Explicit CoS lifecycle exception, not an opaque-script bypass. Only the
  * canonical append-only helper with literal arguments qualifies, repeated on
@@ -1833,6 +1899,15 @@ export default function (amp: PluginAPI) {
       })
       return null
     }
+    // In Claude Code a hook "ask" opens a dialog in the CoS tab, and nothing presses it: the permission
+    // relay leaves operator tabs to the owner and the stuck watch only alerts. Twice that
+    // dialog held every callback (overnight, then on a read-only grep), so CoS gets a refusal
+    // with a reason instead and never waits on a click (rt-7ad704f9f54e). Amp keeps its timed dialog;
+    // `cos-delivery-gate.dialog: true` brings the dialog back.
+    if (process.env.SWITCHBOARD_CLAUDE_BRIDGE === '1' && config[`${PLUGIN}.cos-delivery-gate.dialog`] !== true) {
+      await logEvent(PLUGIN, { rule: 'cos-delivery-gate', action: 'deny-no-dialog', what, detail })
+      return { action: 'reject-and-continue', message: cosGateDenyMessage(what, stickyTargets) }
+    }
     const ok = await confirm(ctx, 'cos-delivery-gate', {
       title: 'switchboard-guardrails: CoS delivery gate',
       message: `CoS is an orchestrator — delivery work belongs in a routed workstream workspace.\n\n${what}:\n${detail}\n\nAllow this write in the CoS session anyway?`,
@@ -1870,13 +1945,23 @@ export default function (amp: PluginAPI) {
   async function checkCosBash(
     cmd: string,
     ctx: { ui: { confirm: (o: unknown) => Promise<boolean> } },
+    powershell = false,
   ) {
     if (!ruleEnabled('cos-delivery-gate')) return null
+    // CoS's own marker: the owner asked CoS for this exact write, or the gate misread a command that writes
+    // nothing (the refusal message names both). It covers the whole command, and every use in CoS is logged.
+    // Bash only: PowerShell has no leading `NAME=1` form, so the text there would never run as written.
+    if (!powershell && COS_WRITE_OK_RE.test(cmd)) {
+      if (await isCosSession()) {
+        await logEvent(PLUGIN, { rule: 'cos-delivery-gate', action: 'allowed-write-ok', gated: gatedBashWriteTargets(cmd), gdrive: isGdriveWrite(cmd), cmd })
+      }
+      return null
+    }
     if (isCosEodContextAppend(cmd) && await isCosSession()) {
       await logEvent(PLUGIN, { rule: 'cos-delivery-gate', action: 'allowed-eod-context-append' })
       return null
     }
-    const gated = gatedBashWriteTargets(cmd)
+    const gated = gatedBashWriteTargets(cmd, { powershell })
     const gdrive = isGdriveWrite(cmd)
     if (gated.length === 0 && !gdrive) return null
     if (!(await isCosSession())) return null
@@ -1897,6 +1982,15 @@ export default function (amp: PluginAPI) {
   amp.on('tool.call', async (event, ctx) => {
     if (!isPluginEnabled(config, PLUGIN)) return { action: 'allow' }
     const sh = amp.helpers.shellCommandFromToolCall(event)
+    // Rule 9g: nothing reads, copies, searches or writes ~/.switchboard/secrets (the low-risk password store and API
+    // keys). The same gate Claude Code runs (hooks/secrets-gate.ts), on every tool; see switchboard/secrets-amp.ts. Inside
+    // the Claude bridge the gate already ran before any plugin loaded, so it is not loaded a second time.
+    const secretsProblem = process.env.SWITCHBOARD_CLAUDE_BRIDGE === '1' ? null
+      : await ampSecretsDecision(event.tool, event.input ?? {}, sh ? sh.command : null, config)
+    if (secretsProblem) {
+      await logEvent(PLUGIN, { rule: 'low-risk-secrets', action: 'reject', tool: event.tool })
+      return { action: 'reject-and-continue', message: `Blocked by switchboard-guardrails: ${secretsProblem}` }
+    }
     if (!sh) {
       return await checkWait(event, ctx) ?? await checkDispatch(event, ctx) ?? await checkCosFileWrite(event, ctx) ?? await checkSlackTool(event, ctx) ?? await checkGmail(event, ctx) ?? await checkCalendar(event, ctx) ?? { action: 'allow' }
     }
@@ -1906,7 +2000,9 @@ export default function (amp: PluginAPI) {
     // Rule 3b: on Windows a Git Bash redirect to `nul` writes a real file named nul that
     // Win32 tools cannot read or delete. Point it at /dev/null first,
     // so every rule below sees the command that will run.
-    const nulFixed = ruleEnabled('nul-redirect') && isWindowsHost() ? rewriteNulRedirects(sh.command) : null
+    // PowerShell (through the Claude bridge) handles `> nul` itself, so the rule is Git Bash only (rt-e53e98e5b7be).
+    const fromPowerShell = (event.input as Record<string, unknown> | undefined)?.__switchboard_bridge_shell === 'PowerShell'
+    const nulFixed = ruleEnabled('nul-redirect') && isWindowsHost() && !fromPowerShell ? rewriteNulRedirects(sh.command) : null
     const command = nulFixed ?? sh.command
     const cmd = isCosEodContextAppend(command)
       ? command.replace(/'[^']*'/g, "'<EOD data>'")
@@ -1921,12 +2017,14 @@ export default function (amp: PluginAPI) {
       }
     }
 
-    // Rule 2: git push --force / --no-verify
-    if (ruleEnabled('git-push-force') && bashCommandStartMatch(cmd, GIT_PUSH_FORCE_AT_COMMAND_START)) {
-      await logEvent(PLUGIN, { rule: 'git-push-force', action: 'reject', cmd })
-      return {
-        action: 'reject-and-continue',
-        message: 'Blocked by switchboard-guardrails: `git push --force`/`--no-verify` is destructive. Ask user before bypassing safety.',
+    // Rule 2: a push that can overwrite or delete remote history (+refspec, --force, --mirror, --delete, ...), unless
+    // the worker holds the owner's one-time grant for exactly that push (rt-a798f62b6aa6). See switchboard/force-push.ts.
+    if (ruleEnabled('git-push-force')) {
+      const pushCwd = [event.input.workdir, event.input.cwd].find(v => typeof v === 'string') as string | undefined
+      const pushProblem = forcePushViolation(cmd, pushCwd ?? process.cwd(), SWITCHBOARD_REPO)
+      if (pushProblem) {
+        await logEvent(PLUGIN, { rule: 'git-push-force', action: 'reject', cmd })
+        return { action: 'reject-and-continue', message: pushProblem }
       }
     }
 
@@ -2114,7 +2212,7 @@ export default function (amp: PluginAPI) {
     if (waitBashDecision) return waitBashDecision
 
     // Rule 8 (bash-side): CoS delivery confirm-gate.
-    const cosBashDecision = await checkCosBash(cmd, ctx)
+    const cosBashDecision = await checkCosBash(cmd, ctx, fromPowerShell)
     if (cosBashDecision) return cosBashDecision
 
     const toolDecision = await checkSlack(event, ctx) ?? await checkGmail(event, ctx) ?? await checkCalendar(event, ctx)

@@ -80,6 +80,77 @@ refresh_actions_map_on_skip() {
     echo "command-center tick: action map refresh failed; the last map stays"
   fi
 }
+# Tick watchdog (rt-14078b3b29aa). Two ticks once ran for more than two hours each: a sweep
+# spent 30 minutes on slow tab lists, release timed out, and the CoS chrome calls hung, with
+# nothing to stop them. The tick lock then counted the
+# first as stale after 30 minutes and let the second run beside it, Task Scheduler's 2-hour
+# limit stopped only the conhost wrapper, and for two hours no sweep finished, so nothing
+# was released or reaped. A --once tick now runs as a child under CC_TICK_MAX_SECONDS
+# (25 min, under the 30-minute stale limit, so a hung tick is gone before the next one
+# could take over its lock). Past it, the watchdog stops the tick and everything it started:
+# taskkill /T on Windows, where a plain kill leaves the native Python children running.
+# CC_TICK_MAX_SECONDS=0 turns it off.
+stop_process_tree() {
+  local pid="$1" winpid="" child
+  if [[ -n "${MSYSTEM:-}" && -r "/proc/$pid/winpid" ]]; then
+    read -r winpid < "/proc/$pid/winpid" || winpid=""
+    if [[ -n "$winpid" ]] && taskkill //F //T //PID "$winpid" >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  for child in $(ps -A -o pid= -o ppid= 2>/dev/null | awk -v pp="$pid" '$2 == pp { print $1 }'); do
+    stop_process_tree "$child"
+  done
+  kill -KILL "$pid" 2>/dev/null || true
+}
+tick_max="${CC_TICK_MAX_SECONDS:-1500}"
+if [[ " $* " == *" --once "* && -z "${CC_TICK_CHILD:-}" && "$tick_max" =~ ^[0-9]+$ ]] && (( tick_max > 0 )); then
+  # Written by this shell once the tick has ended. The watchdog checks it before stopping
+  # anything: an ended tick the shell has not reaped yet still answers kill -0 (code review).
+  tick_done="${TMPDIR:-/tmp}/cc-tick-done.$$"
+  rm -f "$tick_done"
+  CC_TICK_CHILD=1 bash "${BASH_SOURCE[0]}" "$@" &
+  tick_child=$!
+  (
+    sleep "$tick_max" &
+    sleeper=$!
+    trap 'kill "$sleeper" 2>/dev/null; exit 0' TERM
+    wait "$sleeper" 2>/dev/null || exit 0
+    trap '' TERM   # past the limit: finish the stop even if the tick ends meanwhile
+    if [[ ! -e "$tick_done" ]] && kill -0 "$tick_child" 2>/dev/null; then
+      echo "$(tick_stamp)command-center tick (pid $tick_child) ran past ${tick_max}s; stopping it and every process it started"
+      stop_process_tree "$tick_child"
+      exit 124
+    fi
+    exit 0
+  ) &
+  tick_watchdog=$!
+  tick_rc=0
+  wait "$tick_child" || tick_rc=$?
+  : >"$tick_done" 2>/dev/null || true
+  kill -TERM "$tick_watchdog" 2>/dev/null || true
+  watchdog_rc=0
+  wait "$tick_watchdog" 2>/dev/null || watchdog_rc=$?
+  # A tick the watchdog stopped exits 124 (as timeout(1) does), whatever its killed shell reported.
+  (( watchdog_rc == 124 )) && tick_rc=124
+  rm -f "$tick_done"
+  exit "$tick_rc"
+fi
+
+# Slow-step log (rt-14078b3b29aa): that hang could only be placed from the start times
+# in eight separate logs. A step that takes CC_SLOW_STEP_SECONDS (60) or more now says so in
+# this log. $SECONDS is a shell builtin, so this costs no process.
+STEP_NAME=""
+STEP_STARTED=0
+step_mark() {
+  local now=$SECONDS
+  if [[ -n "$STEP_NAME" ]] && (( now - STEP_STARTED >= ${CC_SLOW_STEP_SECONDS:-60} )); then
+    echo "$(tick_stamp)command-center slow step: $STEP_NAME took $(( now - STEP_STARTED ))s"
+  fi
+  STEP_NAME="$1"
+  STEP_STARTED=$now
+}
+
 if [[ " $* " == *" --once "* && "${CC_TICK_GUARD_DISABLED:-0}" != "1" ]]; then
   stale_after="${CC_TICK_STALE_SECONDS:-1800}"
   tick_now="$(date +%s)"
@@ -370,15 +441,37 @@ flush_cos_outbox() {
   return 0
 }
 
+# CoS stuck on a dialog for 10 minutes, or a worker prompt CoS never got: a generic phone alert and an inbox ask
+# (cos_stuck_watch.py, rt-7ba64c748b09). One CoS dialog once held every callback overnight and nothing told the phone.
+check_cos_stuck() {
+  local ts="$1" script="$REPO_ROOT/system/scripts/cos_stuck_watch.py" output
+  [[ "${SWITCHBOARD_COS_STUCK_WATCH:-on}" == "off" ]] && return 0
+  [[ -f "$script" ]] || return 0
+  output="$(cd "$REPO_ROOT" && timeout 90 python3 "$script" check 2>&1)" || true
+  case "$output" in
+    *'"status": "blocked"'*|*'"alert"'*|*'"status": "clear"'*|*Error*|*Traceback*)
+      echo "[loop $ts] cos stuck watch: ${output//$'\n'/ }" ;;
+  esac
+  return 0
+}
+
 run_delivery_sweep() {
   local ts
   ts="$(date -u +%Y%m%dT%H%M%SZ)"
   local rc=0
+  step_mark cos-outbox
   flush_cos_outbox "$ts"
+  step_mark report-retry
   retry_pending_direct_reports "$ts" || rc=1
+  step_mark next-up-digest
   post_next_up_digest "$ts" || rc=1
+  step_mark comms-review
   post_comms_review "$ts" || rc=1
+  step_mark phone-push
   flush_phone_push "$ts"
+  step_mark cos-stuck
+  check_cos_stuck "$ts"
+  step_mark ""
   return "$rc"
 }
 
@@ -394,6 +487,7 @@ run_once() {
   [[ -d "$STATE_DIR/worker-dispatch" ]] || mkdir -p "$STATE_DIR/worker-dispatch"
   printf '%s\n' "$ts" >> "$STATE_DIR/worker-dispatch/loop-ticks.log" 2>/dev/null || true
 
+  step_mark digest
   if ! python3 "$DIGEST_SCRIPT" --format markdown > "$snapshot.tmp"; then
     echo "[loop $ts] digest script failed" >&2
     rm -f "$snapshot.tmp"
@@ -411,6 +505,7 @@ run_once() {
   # (at most hourly) and shows in the digest. Holds nothing. Runs before the
   # sweep so a deletion is noticed before anything else acts on the tree.
   # Kill switch: INVENTORY_CHECK_DISABLED=1. Never breaks the loop.
+  step_mark inventory
   if [[ "${INVENTORY_CHECK_DISABLED:-0}" != "1" && -f "$REPO_ROOT/system/scripts/check-state-inventory.py" ]]; then
     [[ -d "$STATE_DIR/worker-dispatch" ]] || mkdir -p "$STATE_DIR/worker-dispatch"
     { tick_stamp; INVENTORY_REPO_ROOT="$REPO_ROOT" \
@@ -422,6 +517,7 @@ run_once() {
   # python3 on each minor bump and drop installed modules; the checker is stdlib-only so it still runs on the broken interpreter and sends
   # one CoS line (at most hourly) with the reinstall command. Holds nothing.
   # Kill switch: PYTHON_DEPS_CHECK_DISABLED=1. Never breaks the loop.
+  step_mark python-deps
   if [[ "${PYTHON_DEPS_CHECK_DISABLED:-0}" != "1" && -f "$REPO_ROOT/system/scripts/check-python-deps.py" ]]; then
     [[ -d "$STATE_DIR/worker-dispatch" ]] || mkdir -p "$STATE_DIR/worker-dispatch"
     { tick_stamp; PYDEPS_REPO_ROOT="$REPO_ROOT" \
@@ -433,6 +529,7 @@ run_once() {
   # one direct CoS line per day through the same report-to-cos.sh path as the
   # inventory check, so a stalled digest is never silent. Kill switch: DIGEST_STALE_CHECK_DISABLED=1.
   # Never breaks the loop.
+  step_mark digest-stale
   if [[ "${DIGEST_STALE_CHECK_DISABLED:-0}" != "1" && -f "$REPO_ROOT/system/scripts/check-digest-staleness.py" ]]; then
     [[ -d "$STATE_DIR/worker-dispatch" ]] || mkdir -p "$STATE_DIR/worker-dispatch"
     { tick_stamp; DIGEST_STALE_REPO_ROOT="$REPO_ROOT" \
@@ -446,6 +543,7 @@ run_once() {
   # profile as system/scripts/profile-tick.d/<job>.sh, which apply-profile.py copies
   # here only while that profile is active, so it cannot run on any other machine.
   # The check skips the fork where no profile has any. Never breaks the loop.
+  step_mark profile-hooks
   if [[ -d "$REPO_ROOT/system/scripts/profile-tick.d" ]]; then
     REPO_ROOT="$REPO_ROOT" STATE_DIR="$STATE_DIR"       bash "$REPO_ROOT/system/scripts/run-profile-tick-hooks.sh" || true
   fi
@@ -462,6 +560,7 @@ run_once() {
     # waiting tasks, reap finished worker tabs whose report landed, reconcile
     # blocked receipts, and nudge idle workers whose branch has not landed
     # (one resume, then one line to the origin). Never relaunches a worker.
+    step_mark sweep
     { tick_stamp; RUNNING_TASKS_FILE="$STATE_DIR/running-tasks.json" \
       python3 "$REPO_ROOT/system/scripts/dispatch.py" sweep 2>&1 || true; } >>"$STATE_DIR/worker-dispatch/sweep.log"
     # Parked-draft reconcile: a sent or dismissed
@@ -472,8 +571,19 @@ run_once() {
         (cd "$REPO_ROOT" && python3 system/scripts/parked_draft_tracker.py reconcile --create-missing --json) 2>&1 || true; printf '\n'; } \
         >>"$STATE_DIR/worker-dispatch/parked-drafts.log"
     fi
+    # Inbox sweep: a worker question a later steer, ruling, continuation or
+    # superseding task answered is marked answered on its row, and a follow-up a later task
+    # covered or that aged out is closed in CoS Review, so the inbox, the phone page and the
+    # to-dos read one state. Runs before owner-actions so question to-dos close this tick.
+    step_mark inbox-sweep
+    if [[ "${INBOX_SWEEP_DISABLED:-0}" != "1" ]]; then
+      { tick_stamp; printf 'sweep ';
+        (cd "$REPO_ROOT" && python3 system/scripts/inbox.py sweep --apply) 2>&1 || true; printf '\n'; } \
+        >>"$STATE_DIR/worker-dispatch/inbox-sweep.log"
+    fi
     # Owner-action to-dos: an answered question, or a task that ended with no report, closes
     # the to-do it raised. Starts no to-do CLI unless one needs closing.
+    step_mark owner-actions
     { tick_stamp; printf 'reconcile ';
       (cd "$REPO_ROOT" && python3 system/scripts/owner_action_capture.py reconcile) 2>&1 || true; printf '\n'; } \
       >>"$STATE_DIR/worker-dispatch/owner-actions.log"
@@ -483,11 +593,13 @@ run_once() {
     # in the triage ledger with the classification as the reason and its
     # mirror todo is completed, so --pending, the digests, start-day seeds,
     # and the CoS Review feed agree. Logs the ids it closes.
+    step_mark already-answered
     if [[ "${ALREADY_ANSWERED_RECONCILE_DISABLED:-0}" != "1" ]]; then
       { tick_stamp; printf 'reconcile ';
         (cd "$REPO_ROOT" && python3 system/scripts/reply_check.py reconcile --budget 20 --json) 2>&1 || true; printf '\n'; } \
         >>"$STATE_DIR/worker-dispatch/already-answered.log"
     fi
+    step_mark ledger-summary
     ledger_md="$(RUNNING_TASKS_FILE="$STATE_DIR/running-tasks.json" \
       python3 "$REPO_ROOT/system/scripts/running-task-state.py" summary 2>/dev/null \
       | python3 -c '
@@ -526,6 +638,7 @@ for t in stale:
   # shows in the same tick. Kill switch: COS_REVIEW_FEED_DISABLED=1. Never
   # breaks the loop. The same wrapper runs from run-comms-fastpath.sh with a
   # 300 s throttle, so between ticks the feed stays under 5 min old.
+  step_mark cos-review-feed
   if [[ -f "$REPO_ROOT/system/scripts/cos-review-feed-rebuild.sh" ]]; then
     REPO_ROOT="$REPO_ROOT" STATE_DIR="$STATE_DIR" bash "$REPO_ROOT/system/scripts/cos-review-feed-rebuild.sh" --reason loop || true
   fi
@@ -556,6 +669,7 @@ for t in stale:
   # settings.json only when the manifest's listing changes, and sends CoS one line
   # for news or three failed runs in a row. Only the real state dir syncs: a
   # redirected STATE_DIR is a fixture. Kill switch: SKILL_SYNC_DISABLED=1.
+  step_mark skill-sync
   if [[ "${SKILL_SYNC_DISABLED:-0}" != "1" && "$STATE_DIR" == "$REPO_ROOT/system/state" \
         && -f "$REPO_ROOT/system/scripts/sync-skills.py" ]]; then
     [[ -d "$STATE_DIR/logs" ]] || mkdir -p "$STATE_DIR/logs"
@@ -567,6 +681,7 @@ for t in stale:
   # so hook fixes on main never reach it on their own. sync-claude-plugin.py copies what changed,
   # holds an installed file edited by hand, keeps the Windows hook profile, and skips during a
   # rebase. Same fixture rule as skill sync. Kill switch: PLUGIN_SYNC_DISABLED=1.
+  step_mark plugin-sync
   if [[ "${PLUGIN_SYNC_DISABLED:-0}" != "1" && "$STATE_DIR" == "$REPO_ROOT/system/state" \
         && -f "$REPO_ROOT/system/scripts/sync-claude-plugin.py" ]]; then
     [[ -d "$STATE_DIR/logs" ]] || mkdir -p "$STATE_DIR/logs"
@@ -574,6 +689,7 @@ for t in stale:
       >>"$STATE_DIR/logs/plugin-sync.log"
   fi
 
+  step_mark cos-chrome
   local cos_ref
   cos_ref="$(find_cos_ws || true)"
   if [[ -n "$cos_ref" ]]; then
@@ -601,10 +717,12 @@ for t in stale:
     echo "[loop $ts] CoS workspace not open — wrote $LATEST_FILE only"
   fi
 
+  step_mark prune-history
   # Prune old snapshots after a full day at the current 10-minute cadence.
   ls -1t "$HISTORY_DIR"/*.md 2>/dev/null \
     | tail -n "+$((HISTORY_RETENTION_COUNT + 1))" \
     | xargs -I {} rm -f {}
+  step_mark ""
 }
 
 if [[ "${1:-}" == "--flush-outbox-only" ]]; then

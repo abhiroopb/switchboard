@@ -22,15 +22,23 @@ Commands (run from anywhere; all paths resolve to the main checkout):
     python3 system/scripts/local_backup.py restore --apply restore; newer local files are kept
     python3 system/scripts/local_backup.py restore-git --into <folder>
     python3 system/scripts/local_backup.py health --alert  CoS line on failure or age over 48 h
+    python3 system/scripts/local_backup.py scrub           list members older backups hold that today's rules leave out
+    python3 system/scripts/local_backup.py scrub --apply   remove them from those backups (archive and manifest)
 
 Rules:
   * Secrets stay out. Credential files are never read into a backup. Other files
     are scanned for token patterns: a transcript keeps its text with the token
     replaced by [REDACTED:<kind>]; any other file with a hit is left out whole.
     A transcript also loses any run of plain lowercase words that reads like a recovery
-    phrase. The scan is still pattern-based, so a short password in plain words is not caught.
+    phrase. Every value stored in ~/.switchboard/secrets or in a switchboard-* Windows Credential Manager entry
+    (rt-5bf8364a0596) is also replaced with [REDACTED:known-secret] in transcripts, and any other file holding one is left out whole (rt-2da6001bf910). A plain
+    password that was never stored has no shape to match, so it is still not caught.
   * Every backup is built in a .staging folder, verified member by member, then
     renamed into place. A refused or crashed run publishes nothing and deletes nothing.
+    When local/backups sits in Dropbox or OneDrive, the staging folder is built outside it
+    (%LOCALAPPDATA%\\switchboard\\backup-staging on Windows), so the sync client never sees, and
+    never holds, a half-built copy. If the folder still cannot be renamed in, the files move
+    in one by one, manifest.json last, so the dated folder reads as a backup only once whole.
     One case publishes on purpose: when only the git bundle fails, the verified home
     copy still goes out, with no repo.bundle, marked partial, and the run still counts
     as failed and alerts CoS. It prunes nothing, and a later run that day replaces it.
@@ -51,6 +59,8 @@ loads this file before the destination exists. Guide: docs/backup-and-restore.md
 from __future__ import annotations
 
 import argparse
+import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -63,6 +73,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import zipfile
 from datetime import date as date_cls, datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
@@ -109,6 +120,11 @@ RECOVERY = {
     "undo-history": "Not recoverable. It is Claude Code's per-session edit undo history.",
     "secure-store": "Nothing to do. Files in ~/.switchboard/secure stay on this machine and never go to Dropbox, and they are never "
                     "opened by a backup.",
+    "secrets-folder": "Files in ~/.switchboard/secrets (the low-risk password store, API keys and tokens) stay on this machine and "
+                      "never go to Dropbox, and they are never opened by a backup. Windows Credential Manager entries (switchboard-*) "
+                      "stay in Windows too. On a new machine, save each key or password again with the one line "
+                      "python system/scripts/low_risk_secrets.py add-command <name> prints, and issue each key or token "
+                      "again from its service.",
     "transcripts-off": "SWITCHBOARD_BACKUP_TRANSCRIPTS=off is set. Remove that line from ~/.switchboard/env to back them up again.",
     "history-secret": "Commit history holds a token shape, so repo.bundle was left out of this backup. Remove it from "
                       "history, or set SWITCHBOARD_BACKUP_ALLOW_HISTORY=on in ~/.switchboard/env if it is a false alarm.",
@@ -152,6 +168,7 @@ SWITCHBOARD_SKIP_PREFIXES = {
     "connectors/dropbox-token.json": "dropbox-connector",
     "connectors": "secret-file",
     "secure": "secure-store",
+    "secrets": "secrets-folder",  # the low-risk password store and API keys (rt-71409e743802)
     "logs": "transient",
     "verify-logs": "transient",
     "wmux-session-store.json": "transient",
@@ -387,16 +404,171 @@ def atomic_write(path: Path, text: str) -> None:
         raise
 
 
-def rename_retry(src: Path, dst: Path, attempts: int = 6) -> None:
-    """Rename, retrying while a sync client holds the folder on Windows."""
-    for i in range(attempts):
+# A busy folder on Windows. A nightly run can build a verified copy in its staging folder and
+# then fail the final rename with WinError 5, Access is denied, after its retries: something has a file inside the fresh folder open
+# without delete sharing (Dropbox hashing new files, an antivirus scan, the search indexer),
+# and Windows refuses to rename a folder while that holds. WinError 32 (in use by another
+# process) is the same refusal. Both are retried with the trash helper's busy-folder pattern
+# (switchboard-trash.py, BUSY_WAIT_S): pauses of 1, 2, 3 and 5 s, then 5 s each, for about 20 s.
+# When the holder is a sync client (Dropbox, OneDrive) the wait runs on to the trash helper's
+# Dropbox wait, because a sync client lets go once it has read the new files; 15.5 s was not
+# always enough. When the wait runs out, the error names the program holding the folder,
+# from the Windows Restart Manager.
+RENAME_BUSY_WINERRORS = (5, 32)
+RENAME_WAIT_S = 20.0          # SWITCHBOARD_BACKUP_RENAME_WAIT_S overrides
+RENAME_SYNC_WAIT_S = 90.0     # when the holder is a sync client; SWITCHBOARD_BACKUP_RENAME_SYNC_WAIT_S overrides
+RENAME_WAIT_MAX_S = 1800.0    # an override is capped at 30 minutes
+RENAME_PAUSES_S = (1, 2, 3, 5)
+SYNC_CLIENTS = re.compile(r"dropbox|onedrive|google ?drive|icloud", re.I)
+IS_WINDOWS = os.name == "nt"
+
+
+def _wait_setting(name: str, default: float) -> float:
+    try:
+        value = float(os.environ.get(name, default))
+    except ValueError:
+        return default
+    return min(max(0.0, value), RENAME_WAIT_MAX_S) if value == value else default   # NaN: default
+
+
+def busy_refusal(exc: BaseException) -> bool:
+    """True for the two Windows refusals a holder that lets go soon causes."""
+    return IS_WINDOWS and isinstance(exc, OSError) and getattr(exc, "winerror", None) in RENAME_BUSY_WINERRORS
+
+
+def folder_holders(folder: Path, limit: int = 200) -> list[str] | None:
+    """Programs with a file under `folder` open, as 'Name (pid N)', from the Windows Restart
+    Manager. None when it cannot tell (not Windows, the API failed). Restart Manager sees files
+    only, so a program holding just the folder itself is not listed."""
+    if not IS_WINDOWS:
+        return None
+    files: list[str] = [str(folder)] if os.path.isfile(folder) else []
+    try:
+        for base, _dirs, names in os.walk(folder):
+            files += [os.path.join(base, n) for n in names]
+            if len(files) >= limit:
+                break
+    except OSError:
+        return None
+    files = files[:limit]
+    if not files:
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+    except ImportError:
+        return None
+
+    class UniqueProcess(ctypes.Structure):
+        _fields_ = [("dwProcessId", wintypes.DWORD), ("ProcessStartTime", wintypes.FILETIME)]
+
+    class ProcessInfo(ctypes.Structure):
+        _fields_ = [("Process", UniqueProcess), ("strAppName", wintypes.WCHAR * 256),
+                    ("strServiceShortName", wintypes.WCHAR * 64), ("ApplicationType", ctypes.c_int),
+                    ("AppStatus", wintypes.ULONG), ("TSSessionId", wintypes.DWORD), ("bRestartable", wintypes.BOOL)]
+    try:
+        rm = ctypes.WinDLL("rstrtmgr")
+    except OSError:
+        return None
+    session, key = wintypes.DWORD(), ctypes.create_unicode_buffer(64)
+    if rm.RmStartSession(ctypes.byref(session), 0, key) != 0:
+        return None
+    try:
+        paths = (wintypes.LPCWSTR * len(files))(*files)
+        if rm.RmRegisterResources(session, len(paths), paths, 0, None, 0, None) != 0:
+            return None
+        needed, count, reasons = wintypes.UINT(0), wintypes.UINT(0), wintypes.DWORD(0)
+        result = rm.RmGetList(session, ctypes.byref(needed), ctypes.byref(count), None, ctypes.byref(reasons))
+        if result == 0:
+            return []
+        for _ in range(3):   # ERROR_MORE_DATA (234): read the holders; a holder that appears in between asks again
+            if result != 234:
+                return None
+            info = (ProcessInfo * max(needed.value, 1))()
+            count = wintypes.UINT(len(info))
+            result = rm.RmGetList(session, ctypes.byref(needed), ctypes.byref(count), info, ctypes.byref(reasons))
+            if result == 0:
+                break
+        else:
+            return None
+        if result != 0:
+            return None
+        found = []
+        for row in info[:count.value]:
+            name = row.strAppName or row.strServiceShortName or "a program"
+            found.append(f"{name} (pid {row.Process.dwProcessId})")
+        return sorted(set(found))
+    except (OSError, ValueError):
+        return None
+    finally:
+        rm.RmEndSession(session)
+
+
+def in_sync_folder(path: Path, env: dict[str, str] | None = None) -> bool:
+    """True when `path` sits in a Dropbox folder (an ancestor holds Dropbox's `.dropbox` marker
+    or `.dropbox.cache` folder, as switchboard-trash.py checks) or under a OneDrive root."""
+    env = os.environ if env is None else env
+    full = Path(os.path.abspath(path))
+    for parent in full.parents:
+        if (parent / ".dropbox").is_file() or (parent / ".dropbox.cache").is_dir():
+            return True
+    for key in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
+        root = env.get(key)
+        if root and os.path.normcase(str(full)).startswith(os.path.normcase(os.path.abspath(root)) + os.sep):
+            return True
+    return False
+
+
+def holder_text(holders: list[str] | None) -> str:
+    if holders:
+        return "held by " + ", ".join(holders[:5])
+    if holders == []:
+        return ("no program had a file inside it open, so a program held the folder itself "
+                "(Dropbox and other sync clients watch folders), which Windows cannot name")
+    return "the holder could not be named (Restart Manager unavailable)"
+
+
+def rename_retry(src: Path, dst: Path, wait: float | None = None, sync_wait: float | None = None,
+                 holders: Callable[[Path], list[str] | None] | None = None,
+                 sleep: Callable[[float], None] | None = None, clock: Callable[[], float] | None = None) -> None:
+    """Rename, retrying WinError 5 and 32 while another program holds the folder on Windows
+    (the trash helper's busy-folder pattern). Any other error fails at once. When the wait
+    runs out, the error names the holder."""
+    wait = _wait_setting("SWITCHBOARD_BACKUP_RENAME_WAIT_S", RENAME_WAIT_S) if wait is None else wait
+    sync_wait = (_wait_setting("SWITCHBOARD_BACKUP_RENAME_SYNC_WAIT_S", RENAME_SYNC_WAIT_S)
+                 if sync_wait is None else sync_wait)
+    holders, sleep, clock = holders or folder_holders, sleep or time.sleep, clock or time.monotonic
+    started, tries, named, limit, sync_folder = clock(), 0, None, wait, None
+    while True:
+        tries += 1
         try:
             os.rename(src, dst)
+            if tries > 1:
+                print(f"local_backup: renamed {src.name} to {dst.name} after {tries} tries over "
+                      f"{int(clock() - started)} s ({holder_text(named)})", file=sys.stderr)
             return
-        except OSError:
-            if os.name != "nt" or i == attempts - 1:
+        except OSError as exc:
+            if not busy_refusal(exc):
                 raise
-            time.sleep(0.5 * 2 ** i)
+            if sync_folder is None:
+                sync_folder = in_sync_folder(src)
+            waited = clock() - started
+            if tries == 1 or waited + RENAME_PAUSES_S[-1] >= limit:
+                named = holders(src)   # first, and again just before giving up, since the holder can change
+            # A sync client named as the holder, or no named holder inside a synced folder (Dropbox can
+            # hold the folder itself, which the Restart Manager cannot see), gets the sync client's wait.
+            synced = bool(named and any(SYNC_CLIENTS.search(h) for h in named)) or (not named and bool(sync_folder))
+            limit = max(wait, sync_wait) if synced else wait
+            pause = min(RENAME_PAUSES_S[min(tries - 1, len(RENAME_PAUSES_S) - 1)], limit - waited)
+            if pause <= 0:
+                error = PermissionError(exc.errno, f"{exc.strerror}; {src.name} could not be renamed to {dst.name} "
+                                        f"after {tries} tries over {int(waited)} s, {holder_text(named)}")
+                error.winerror = getattr(exc, "winerror", None)   # type: ignore[attr-defined]
+                raise error from exc
+            if tries == 1:
+                print(f"local_backup: {src.name} is busy ({holder_text(named)}); retrying the rename for up to "
+                      f"{int(limit)} s", file=sys.stderr)
+            sleep(pause)
 
 
 def remove_tree(path: Path, attempts: int = 5) -> None:
@@ -419,6 +591,96 @@ def remove_tree(path: Path, attempts: int = 5) -> None:
             time.sleep(0.5 * 2 ** i)
 
 
+# Build outside the sync folder (rt-f99070d02378). A nightly run built a verified copy in
+# local/backups/<host>/.staging-<day>-<pid> and then failed the final rename after 21 tries over
+# 90 s, held by Dropbox: Dropbox reads every new file in a synced folder, and a 1.5 GB archive
+# took longer than the wait. So when local/backups sits in a sync folder, the copy
+# is built in a local folder the sync client never watches and moved in at the end. On the same
+# volume that is one rename of a folder nobody holds; on another volume, or if the rename is still
+# refused, the files move in one at a time, manifest.json last (publish_files).
+STAGING_ENV = "SWITCHBOARD_BACKUP_STAGING_DIR"
+MANIFEST_NAME = "manifest.json"
+
+
+def local_cache_dir(env: dict[str, str] | None = None) -> Path:
+    """This machine's unsynced per-user folder for switchboard scratch."""
+    env = os.environ if env is None else env
+    if IS_WINDOWS:
+        return Path(env.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "switchboard"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Caches" / "switchboard"
+    return Path(env.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "switchboard"
+
+
+def staging_parent(host_dir: Path, host: str, override: str | None = None,
+                   env: dict[str, str] | None = None) -> Path:
+    """Where the .staging folder is built: SWITCHBOARD_BACKUP_STAGING_DIR/<host> when set, a local
+    folder outside the sync client when host_dir sits in Dropbox or OneDrive, else host_dir."""
+    if override:
+        return Path(override).expanduser() / host
+    if in_sync_folder(host_dir, env):
+        return local_cache_dir(env) / "backup-staging" / host
+    return host_dir
+
+
+def cross_device(exc: BaseException) -> bool:
+    """A rename refused because the two paths sit on different volumes."""
+    return isinstance(exc, OSError) and (getattr(exc, "winerror", None) == 17 or exc.errno == errno.EXDEV)
+
+
+def move_file(src: Path, dst: Path) -> bool:
+    """Move one file, retrying a busy refusal; copy then delete across volumes. True when copied."""
+    try:
+        rename_retry(src, dst)
+        return False
+    except OSError as exc:
+        if not cross_device(exc):
+            raise
+    part = dst.with_name(f".{dst.name}.part")
+    try:
+        shutil.copyfile(src, part)
+        rename_retry(part, dst)   # the sync client may be reading the fresh .part file
+    except BaseException:
+        with contextlib.suppress(OSError):
+            part.unlink(missing_ok=True)
+        raise
+    src.unlink()
+    return True
+
+
+def publish_files(staging: Path, final: Path, reuse: bool = False) -> bool:
+    """Move the staging files into `final` one at a time, manifest.json last, so the dated folder
+    reads as a backup only once every member is in. `reuse` fills an incomplete dated folder
+    (no readable manifest) in place. True when any file was copied rather than renamed."""
+    names = sorted((p.name for p in staging.iterdir() if p.is_file()), key=lambda n: (n == MANIFEST_NAME, n))
+    if reuse:
+        (final / MANIFEST_NAME).unlink(missing_ok=True)
+        for extra in final.iterdir():
+            if extra.is_file() and extra.name not in names:
+                extra.unlink()   # a stale member, such as a repo.bundle this copy does not have
+    final.mkdir(exist_ok=reuse)
+    copied = False
+    for name in names:
+        if reuse:
+            (final / name).unlink(missing_ok=True)
+        copied = move_file(staging / name, final / name) or copied
+    return copied
+
+
+def publish(staging: Path, final: Path, reuse: bool = False) -> str:
+    """Put the verified staging folder at its dated name: one folder rename when it goes through,
+    else file by file. Returns 'folder' or 'files' (or 'files-copied' across volumes)."""
+    if not reuse:
+        try:
+            rename_retry(staging, final)
+            return "folder"
+        except OSError as exc:
+            if final.exists():
+                raise
+            print(f"local_backup: moving {staging.name} into {final.name} file by file ({exc})", file=sys.stderr)
+    return "files-copied" if publish_files(staging, final, reuse) else "files"
+
+
 # ---------------------------------------------------------------- scanning
 
 def decode_wide(data: bytes) -> bytes | None:
@@ -435,10 +697,84 @@ def decode_wide(data: bytes) -> bytes | None:
     return None
 
 
+# Values stored in ~/.switchboard/secrets (rt-2da6001bf910) and switchboard-* Credential Manager entries (rt-5bf8364a0596). A plain password has no token shape, so the patterns above
+# miss it when it is pasted into a chat or printed by a script. run_backup loads every stored value once, in memory
+# only, and redact_line replaces each one with [REDACTED:known-secret]. A plain password that was never stored still
+# has nothing to match; storing it (low_risk_secrets.py add) lets the next backup catch it.
+KNOWN_SECRET_KIND = "known-secret"
+KNOWN_SECRET_MARKER = b"[REDACTED:" + KNOWN_SECRET_KIND.encode() + b"]"
+MIN_KNOWN_SECRET_LEN = 6
+MAX_SECRET_FILE_BYTES = 256 * 1024
+_KNOWN_SECRETS: tuple[bytes, ...] = ()
+
+
+def credential_manager_values() -> list[str]:
+    """Every switchboard-* value in Windows Credential Manager (rt-5bf8364a0596), through low_risk_secrets, which masks
+    each one in this process's output as it reads it. Empty off Windows or when the read fails. Never printed."""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import low_risk_secrets  # noqa: PLC0415 - only the backup run needs it
+        return low_risk_secrets.credential_values()
+    except Exception:  # noqa: BLE001 - redaction falls back to the folder's values
+        return []
+
+
+def known_secret_values(folder: Path, extra: list[str] | tuple[str, ...] = ()) -> tuple[bytes, ...]:
+    """Every value in the files of folder, plus extra (Credential Manager values), longest first, in each form a
+    transcript may hold it. Never printed.
+
+    A line with no = or : counts whole (a key file holds the key alone); a name=value or name: value line counts by
+    its value, and NAME= with nothing after is a blank template line. Comments and values shorter than
+    MIN_KNOWN_SECRET_LEN are skipped, because a short value would mask ordinary words."""
+    found: set[bytes] = set()
+
+    def add(part: str) -> None:
+        if len(part) < MIN_KNOWN_SECRET_LEN:
+            return
+        found.add(part.encode("utf-8"))
+        for ascii_only in (False, True):  # the forms a JSON transcript writes it in
+            found.add(json.dumps(part, ensure_ascii=ascii_only)[1:-1].encode("utf-8"))
+        found.add(urllib.parse.quote(part, safe="").encode("ascii"))  # in a URL or a form body
+        found.add(urllib.parse.quote_plus(part, safe="").encode("ascii"))
+
+    for value in extra:
+        add(value.strip())
+    try:
+        files = sorted(p for p in folder.iterdir() if p.is_file())
+    except OSError:
+        return tuple(sorted(found, key=len, reverse=True))
+    for path in files:
+        try:
+            raw = path.read_bytes()[:MAX_SECRET_FILE_BYTES]
+        except OSError:
+            continue
+        text = (decode_wide(raw) or raw).decode("utf-8", "replace").lstrip("﻿")
+        for line in text.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            pair = re.match(r"^[^=:]*?\s*[=:]\s*(.*)$", line)
+            parts = [pair.group(1).strip().strip("\"'")] if pair else [line]
+            for part in parts:
+                add(part)
+    return tuple(sorted(found, key=len, reverse=True))
+
+
+def set_known_secrets(values: tuple[bytes, ...]) -> None:
+    global _KNOWN_SECRETS
+    _KNOWN_SECRETS = values
+
+
+def known_secret_hit(data: bytes) -> bool:
+    return any(value in data for value in _KNOWN_SECRETS)
+
+
 def secret_kinds(data: bytes, transcript: bool = False) -> list[str]:
     view = decode_wide(data) or data
     kinds = [name for name, pat in candidates(view)
              if (transcript or name not in TRANSCRIPT_ONLY_KINDS) and pat.search(view)]
+    if known_secret_hit(view):
+        kinds.append(KNOWN_SECRET_KIND)
     if transcript and word_run_spans(view):
         kinds.append(WORD_RUN_KIND)
     return kinds
@@ -447,6 +783,11 @@ def secret_kinds(data: bytes, transcript: bool = False) -> list[str]:
 def redact_line(line: bytes) -> tuple[bytes, list[str]]:
     """Replace every token on one line. Returns the new line and the kinds found."""
     found: list[str] = []
+    if _KNOWN_SECRETS and known_secret_hit(line):
+        for value in _KNOWN_SECRETS:  # longest first, so a value inside a longer one is not cut in half
+            if value in line:
+                line = line.replace(value, KNOWN_SECRET_MARKER)
+        found.append(KNOWN_SECRET_KIND)
     for name, pat in candidates(line):
         if not pat.search(line):
             continue
@@ -935,17 +1276,47 @@ def prune(host_dir: Path, daily: int = DAILY_KEEP, weekly: int = WEEKLY_KEEP) ->
     for name in sorted(set(names) - keep):
         # Renamed first, so a delete that a sync client interrupts cannot leave a dated
         # folder that reads as a backup. clear_stale_staging finishes it on a later run.
-        doomed = host_dir / f".replaced-{name}-{os.getpid()}"
+        # .pruned-, never .replaced-: recover_replaced puts a stranded .replaced- copy back.
+        doomed = host_dir / f".pruned-{name}-{os.getpid()}"
         rename_retry(host_dir / name, doomed)
         removed.append(name)
         remove_tree(doomed)
     return removed
 
 
+REPLACED_RE = re.compile(r"^\.replaced-(\d{4}-\d{2}-\d{2})-\d+$")
+
+
+def stranded(path: Path) -> bool:
+    """A .replaced-<date>-<pid> copy that is good while <date> is missing or broken: a same-day rerun
+    moved it aside and could not put it back. It may be the only copy of that day, so it is never swept."""
+    match = REPLACED_RE.match(path.name)
+    if not match or verify_dir(path, quick=True):
+        return False
+    dated = path.parent / match.group(1)
+    return not dated.is_dir() or bool(verify_dir(dated, quick=True))
+
+
+def recover_replaced(host_dir: Path) -> list[str]:
+    """Put each stranded copy back under its date, moving a broken dated folder aside first.
+    Runs under the lock, so no live run owns these folders. A copy that cannot go back stays."""
+    restored = []
+    for path in sorted(host_dir.glob(".replaced-*")):
+        if not path.is_dir() or not stranded(path):
+            continue
+        dated = host_dir / REPLACED_RE.match(path.name).group(1)   # type: ignore[union-attr]
+        if dated.exists():
+            rename_retry(dated, host_dir / f".pruned-{dated.name}-{os.getpid()}")
+        rename_retry(path, dated)
+        restored.append(dated.name)
+    return restored
+
+
 def clear_stale_staging(host_dir: Path, older_than_hours: float = 24) -> None:
     cutoff = time.time() - older_than_hours * 3600
     for path in host_dir.glob(".*-*"):
-        if path.is_dir() and path.name.startswith((".staging-", ".replaced-")) and path.stat().st_mtime < cutoff:
+        if (path.is_dir() and path.name.startswith((".staging-", ".replaced-", ".pruned-"))
+                and path.stat().st_mtime < cutoff and not stranded(path)):
             remove_tree(path)
 
 
@@ -1069,25 +1440,41 @@ def not_due_reason(repo: Path, host: str, day: str) -> str | None:
 
 
 def run_backup(repo: Path, home: Path | None = None, day: str | None = None, host: str | None = None,
-               fail_after_archives: bool = False, allow_shrink: bool = False) -> dict[str, Any]:
+               fail_after_archives: bool = False, allow_shrink: bool = False,
+               staging_dir: Path | None = None) -> dict[str, Any]:
+    """`staging_dir` is the folder the .staging copy is built in; by default staging_parent picks
+    it. A run with an explicit home (a test or scratch run) never builds in the real local folder."""
     started = now_utc()
     host = host or host_name()
     day = day or datetime.now().strftime("%Y-%m-%d")
     roots = home_roots(home, repo=repo)
     host_dir = backups_root(repo) / host
     host_dir.mkdir(parents=True, exist_ok=True)
+    if staging_dir is None:
+        staging_dir = host_dir if home is not None else staging_parent(
+            host_dir, host, env_setting(roots, STAGING_ENV))
     lock = take_lock(host_dir)
-    staging = host_dir / f".staging-{day}-{os.getpid()}"
+    staging = staging_dir / f".staging-{day}-{os.getpid()}"
     warnings: list[str] = []
     try:
         try:
-            clear_stale_staging(host_dir)
+            for name in recover_replaced(host_dir):
+                warnings.append(f"the {name} copy a failed rerun left aside was put back")
         except OSError as exc:
-            warnings.append(f"stale staging not cleared: {exc}")
+            warnings.append(f"a copy left aside by a failed rerun could not be put back yet: {exc}")
+        for folder in dict.fromkeys((host_dir, staging_dir)):
+            try:
+                clear_stale_staging(folder)
+            except OSError as exc:
+                warnings.append(f"stale staging not cleared: {exc}")
         previous = newest_manifest(host_dir)
+        staging_dir.mkdir(parents=True, exist_ok=True)
         staging.mkdir()
         left = LeftOut()
         include_transcripts = transcripts_enabled(roots)
+        # A test run passes its own home and never reads the real Credential Manager.
+        set_known_secrets(known_secret_values(roots["switchboard"] / "secrets",
+                                              credential_manager_values() if home is None else ()))
         root_info: dict[str, Any] = {}
         all_files: dict[str, list[dict[str, Any]]] = {}
         for name in ROOT_NAMES:
@@ -1133,15 +1520,34 @@ def run_backup(repo: Path, home: Path | None = None, day: str | None = None, hos
         if problems:
             raise BackupError("verification failed: " + "; ".join(problems[:5]))
         final = host_dir / day
-        replaced = None
+        replaced, reuse = None, False
         if final.exists():
             replaced = host_dir / f".replaced-{day}-{os.getpid()}"
-            rename_retry(final, replaced)
+            try:
+                rename_retry(final, replaced)
+            except OSError:
+                if not verify_dir(final, quick=True):
+                    raise   # a good copy that cannot be moved aside stays, and this run fails
+                # An incomplete copy (a file-by-file move cut short) holds nothing worth keeping.
+                replaced, reuse = None, True
         try:
-            rename_retry(staging, final)
-        except OSError:
+            how = publish(staging, final, reuse)
+            if how != "folder":
+                problems = verify_dir(final, quick=how == "files")
+                if problems:
+                    # Renamed with the busy wait, so the folder reads as incomplete, never as good.
+                    rename_retry(final / MANIFEST_NAME, final / f".{MANIFEST_NAME}.failed")
+                    raise BackupError("verification after the move failed: " + "; ".join(problems[:5]))
+                warnings.append(f"the copy moved into {day} file by file ({how}), because the folder rename was refused")
+        except (OSError, BackupError) as exc:
             if replaced:
-                rename_retry(replaced, final)  # the earlier backup goes back
+                try:
+                    if final.exists():
+                        remove_tree(final)   # a file-by-file move cut short
+                    rename_retry(replaced, final)  # the earlier backup goes back
+                except OSError as back:
+                    raise BackupError(f"{exc}; the earlier {day} copy could not be put back ({back}), so it stays in "
+                                      f"{replaced.name} and the next run restores it") from exc
             raise
         # The copy is published. Nothing below can undo that, so a sync client holding a
         # file is a warning, and the next run clears it. A failed bundle prunes nothing:
@@ -1170,6 +1576,7 @@ def run_backup(repo: Path, home: Path | None = None, day: str | None = None, hos
                                "with no repo.bundle, and nothing was pruned")
         return result
     finally:
+        set_known_secrets(())
         try:
             if staging.exists():
                 remove_tree(staging)
@@ -1719,6 +2126,120 @@ def record_run(repo: Path, result: dict[str, Any] | None, error: str | None) -> 
 
 # ---------------------------------------------------------------- CLI
 
+# ---------------------------------------------------------------- scrub
+
+# Kinds that must never sit in a published backup. scrub removes them from copies made before the rule existed
+# (rt-71409e743802: ~/.switchboard/secrets once went into every copy in the sync folder for about a week).
+SCRUB_KINDS = frozenset({"secrets-folder", "secure-store", "secret-file", "claude-login", "google-connector",
+                         "google-client", "slack-connector", "dropbox-connector", "claude-json"})
+
+
+def scrub_plan(repo: Path) -> list[dict[str, Any]]:
+    """Published archives holding members today's rules leave out as a secret: one row per archive, names only."""
+    rows: list[dict[str, Any]] = []
+    for row in list_backups(backups_root(repo)):
+        if row.get("broken"):
+            continue
+        backup = Path(row["path"])
+        manifest = read_manifest(backup)
+        for name, info in manifest.get("roots", {}).items():
+            if name not in SKIP_PREFIXES:
+                continue
+            archive = backup / info.get("archive", f"{name}.zip")
+            if not archive.is_file():
+                continue
+            with zipfile.ZipFile(archive) as handle:
+                drop = {n: skip_reason(name, n.rstrip("/")) for n in handle.namelist()}
+            drop = {n: k for n, k in drop.items() if k in SCRUB_KINDS}
+            if drop:
+                rows.append({"backup": backup, "root": name, "archive": archive, "members": drop})
+    return rows
+
+
+def scrub_archive(item: dict[str, Any]) -> list[str]:
+    """Rewrite one archive without its dropped members, check every kept member against the manifest, then swap the
+    archive, manifest and LEFT-OUT.txt in. Returns problems; empty means the backup verifies after the swap."""
+    backup, name, archive, drop = item["backup"], item["root"], item["archive"], item["members"]
+    manifest = read_manifest(backup)
+    info = manifest["roots"][name]
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{archive.name}.scrub-", dir=str(backup))
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        with zipfile.ZipFile(archive) as src, \
+                zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=6, allowZip64=True) as dst:
+            for member in src.infolist():
+                if member.filename in drop:
+                    continue
+                fresh = zipfile.ZipInfo(member.filename, member.date_time)
+                fresh.compress_type = zipfile.ZIP_DEFLATED
+                fresh.external_attr = member.external_attr
+                with src.open(member) as fin, dst.open(fresh, "w", force_zip64=True) as fout:
+                    shutil.copyfileobj(fin, fout, 1024 * 1024)
+        rows = manifest.get("files", {}).get(name, [])
+        kept = [r for r in rows if r["p"] not in drop]
+        gone = [r for r in rows if r["p"] in drop]
+        with zipfile.ZipFile(tmp) as check:
+            names = set(check.namelist())
+            for r in kept:
+                if r["p"] not in names:
+                    return [f"{name}:{r['p']} missing after the rewrite; nothing changed"]
+                if hashlib.sha256(check.read(r["p"])).hexdigest() != r["h"]:
+                    return [f"{name}:{r['p']} hash differs after the rewrite; nothing changed"]
+            if names & set(drop):
+                return ["a dropped member is still in the rewrite; nothing changed"]
+        dropped_bytes = sum(int(r.get("s", 0)) for r in gone)
+        manifest["files"][name] = kept
+        old_archive_bytes = int(info.get("archive_bytes", 0))
+        info.update({"archive_bytes": tmp.stat().st_size, "archive_sha256": sha256_file(tmp),
+                     "files": len(kept), "bytes": max(0, int(info.get("bytes", 0)) - dropped_bytes)})
+        by_kind: dict[str, list[str]] = {}
+        for member, kind in drop.items():
+            by_kind.setdefault(kind, []).append(member)
+        for kind, members in sorted(by_kind.items()):
+            top = sorted({m.split("/", 1)[0] for m in members})
+            manifest["left_out"].append({"root": name, "path": ", ".join(top), "recovery": kind, "files": len(members),
+                                         "bytes": sum(int(r.get("s", 0)) for r in gone if r["p"] in members),
+                                         "scrubbed_at": iso(now_utc())})
+        totals = manifest.get("totals", {})
+        totals["files"] = sum(len(v) for v in manifest["files"].values())
+        totals["bytes"] = sum(int(i.get("bytes", 0)) for i in manifest["roots"].values())
+        totals["archive_bytes"] = int(totals.get("archive_bytes", 0)) - old_archive_bytes + info["archive_bytes"]
+        os.replace(tmp, archive)
+        atomic_write(backup / "manifest.json", json.dumps(manifest, indent=1) + "\n")
+        atomic_write(backup / "LEFT-OUT.txt", left_out_text(manifest))
+    finally:
+        tmp.unlink(missing_ok=True)
+    return verify_dir(backup)
+
+
+def cmd_scrub(args: argparse.Namespace) -> int:
+    plan = scrub_plan(args.repo)
+    if not plan:
+        print("no published backup holds a member today's rules leave out")
+        return 0
+    if args.apply:
+        busy = sorted({str(item["backup"].parent.name) for item in plan if lock_is_live(item["backup"].parent)})
+        if busy:
+            print(f"a backup run is going for {', '.join(busy)}: nothing changed. Run scrub --apply after it finishes.")
+            return 1
+    failed = 0
+    for item in plan:
+        kinds = sorted(set(item["members"].values()))
+        tops = sorted({m.split("/", 1)[0] for m in item["members"]})
+        line = f"{item['backup']}  {item['archive'].name}: {len(item['members'])} members ({', '.join(tops)}; {', '.join(kinds)})"
+        if not args.apply:
+            print(line)
+            continue
+        problems = scrub_archive(item)
+        failed += bool(problems)
+        print(line + ("  removed, verified" if not problems else "  PROBLEM: " + "; ".join(problems[:3])))
+    if not args.apply:
+        print("nothing changed. Add --apply to remove them. Dropbox keeps earlier versions of a changed file in its "
+              "version history for its retention window.")
+    return 1 if failed else 0
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     repo = args.repo
     started = now_utc()
@@ -1840,6 +2361,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     git.add_argument("--backup", default="latest")
     git.add_argument("--into", type=Path, required=True)
     git.set_defaults(func=cmd_restore_git)
+    scrub = sub.add_parser("scrub", help="remove members today's rules leave out from older backups")
+    scrub.add_argument("--apply", action="store_true")
+    scrub.set_defaults(func=cmd_scrub)
     check = sub.add_parser("health")
     check.add_argument("--alert", action="store_true")
     check.set_defaults(func=cmd_health)

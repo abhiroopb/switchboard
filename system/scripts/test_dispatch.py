@@ -28,12 +28,15 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
+
+REAL_SLEEP = time.sleep   # kept before any test patches time.sleep
 
 SCRIPTS = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPTS.parents[1]
@@ -934,6 +937,386 @@ class PickOwnerTierTests(unittest.TestCase):
         self.assertEqual((picked["slug"], tier), ("photo-book-kit", "subject"))
 
 
+class LandPartialTests(unittest.TestCase):
+    """Blocked and needs-ruling reports land their edits (rt-f053b161f78a).
+
+    Several tasks stopped blocked with CONTEXT and note edits in their worktrees; nothing
+    landed them, and each continuation, made from main, redid them.
+    Hermetic git repo per test, like FinishOnDirtyMainTests."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = Path(self.tmp.name) / "repo"
+        self.repo.mkdir()
+        self._git("init", "-q", "-b", "main")
+        (self.repo / "CONTEXT.md").write_text("# ctx\n")
+        (self.repo / ".gitignore").write_text(".amp/\n")
+        self._git("add", "-A")
+        self._git("commit", "-q", "-m", "base")
+        self.patches = [patch.object(dispatch, "REPO_ROOT", self.repo),
+                        patch.object(dispatch, "WORKTREES", self.repo / ".amp" / "worktrees"),
+                        patch.object(ledger, "REPO_ROOT", self.repo),
+                        patch.object(dispatch, "spawn_skill_sync", return_value="stubbed")]
+        for p in self.patches:
+            p.start()
+        self.path, self.branch = dispatch.create_worktree("rt-part")
+        self.task = {"id": "rt-part", "status": "active", "branch": self.branch, "worktree": str(self.path),
+                     "prompt": "update the example notes", "attempt_id": "rt-part.a1.abc"}
+        write_ledger(self.task)
+
+    def tearDown(self) -> None:
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    def _git(self, *args: str, cwd: Path | None = None) -> str:
+        return dispatch.run(["git", "-C", str(cwd or self.repo), "-c", "user.name=t", "-c", "user.email=t@t", *args]).stdout
+
+    def _cli(self, status: str, needs_ruling: bool = False) -> tuple[int, dict]:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = dispatch.command_land_partial(argparse.Namespace(task_id="rt-part", status=status, needs_ruling=needs_ruling))
+        return code, json.loads(out.getvalue().strip())
+
+    def row(self) -> dict:
+        return ledger.find_task(ledger.load_payload(), "rt-part")
+
+    def test_blocked_report_lands_uncommitted_edits_and_keeps_the_row(self) -> None:
+        # Wrong impl: land nothing (the stranding), or land through command_finish and flip the row.
+        (self.path / "CONTEXT.md").write_text("# ctx\nblocked on the owner's pick\n")
+        (self.path / "note.md").write_text("review note\n")
+        code, result = self._cli("blocked")
+        self.assertEqual((code, result["landed"], result["partial"]), (0, True, True), result)
+        self.assertIn("blocked on the owner's pick", (self.repo / "CONTEXT.md").read_text())
+        self.assertTrue((self.repo / "note.md").exists())
+        row = self.row()
+        self.assertEqual(row["status"], "active", "report-to-cos.sh writes the status; land-partial never does")
+        self.assertNotIn("landed_commit", row, "landed_commit would let a sweep close the row as done")
+        self.assertEqual((row["partial_landing"]["status"], row["partial_landing"]["commit"]), ("blocked", result["commit"]))
+        self.assertEqual(dispatch.unlanded_work(row), "")
+
+    def test_needs_ruling_report_lands_and_keeps_scratch_for_the_worker(self) -> None:
+        # Wrong impl: move .amp/in into main mid-task, as finish does on a done landing.
+        scratch = self.path / ".amp" / "in" / "rt-part" / "probe.py"
+        scratch.parent.mkdir(parents=True, exist_ok=True)
+        scratch.write_text("print(1)\n")
+        (self.path / "CONTEXT.md").write_text("# ctx\nwaiting on a ruling\n")
+        code, result = self._cli("active", needs_ruling=True)
+        self.assertTrue(result["landed"], result)
+        self.assertNotIn("scratch", result)
+        self.assertTrue(scratch.exists())
+
+    def test_later_done_report_lands_the_rest(self) -> None:
+        (self.path / "CONTEXT.md").write_text("# ctx\nfirst half\n")
+        self.assertTrue(self._cli("active", needs_ruling=True)[1]["landed"])
+        (self.path / "CONTEXT.md").write_text("# ctx\nfirst half\nsecond half\n")
+        outcome = dispatch.finish_branch(self.row())
+        self.assertTrue(outcome["landed"], outcome)
+        self.assertIn("second half", (self.repo / "CONTEXT.md").read_text())
+
+    def test_other_statuses_and_settled_rows_are_skipped(self) -> None:
+        (self.path / "CONTEXT.md").write_text("# ctx\nedit\n")
+        for status, ruling in (("done", False), ("failed", False), ("cancelled", False), ("done", True), ("active", False)):
+            code, result = self._cli(status, ruling)
+            self.assertEqual((code, result.get("skipped"), result["landed"]), (0, True, False), (status, ruling, result))
+        write_ledger({**self.task, "status": "blocked"})
+        self.assertTrue(self._cli("blocked")[1]["skipped"])
+        self.assertEqual((self.repo / "CONTEXT.md").read_text(), "# ctx\n")
+
+    def test_deferred_lands_like_blocked(self) -> None:
+        (self.path / "CONTEXT.md").write_text("# ctx\ndeferred\n")
+        self.assertTrue(self._cli("deferred")[1]["landed"])
+
+    def test_kill_switch(self) -> None:
+        (self.path / "CONTEXT.md").write_text("# ctx\nedit\n")
+        with patch.dict(os.environ, {"SWITCHBOARD_LAND_BLOCKED": "off"}):
+            code, result = self._cli("blocked")
+        self.assertTrue(result["skipped"])
+        self.assertEqual((self.repo / "CONTEXT.md").read_text(), "# ctx\n")
+
+    def test_conflict_keeps_the_branch_and_names_it_without_a_grace_window(self) -> None:
+        # Wrong impl: open finish's grace window (holds the owner's question) or lose either side.
+        (self.path / "CONTEXT.md").write_text("# ctx\nbranch side\n")
+        (self.repo / "CONTEXT.md").write_text("# ctx\nmain side\n")
+        self._git("commit", "-q", "-am", "main moved")
+        code, result = self._cli("blocked")
+        self.assertEqual((code, result["landed"]), (1, False), result)
+        self.assertIn("rebase conflict", result["reason"])
+        self.assertTrue(result["note"].startswith("⚠️ Edits not on main: rebase conflict on branch task/rt-part"))
+        self.assertEqual(self._git("show", f"{self.branch}:CONTEXT.md"), "# ctx\nbranch side\n")
+        self.assertEqual((self.repo / "CONTEXT.md").read_text(), "# ctx\nmain side\n")
+        row = self.row()
+        self.assertNotIn("landing", row)
+        self.assertNotIn("partial_landing", row)
+
+    def test_unparseable_script_keeps_everything_on_the_branch(self) -> None:
+        # Wrong impl: land a stopped worker's half-written script into the main every worker runs.
+        (self.path / "CONTEXT.md").write_text("# ctx\nnote\n")
+        (self.path / "tool.py").write_text("def broken(:\n")
+        code, result = self._cli("blocked")
+        self.assertFalse(result["landed"])
+        self.assertIn("tool.py", result["reason"])
+        self.assertIn("does not parse", result["note"])
+        self.assertEqual((self.repo / "CONTEXT.md").read_text(), "# ctx\n")
+        self.assertFalse((self.repo / "tool.py").exists())
+
+    def test_parseable_script_lands(self) -> None:
+        (self.path / "tool.py").write_text("def ok():\n    return 1\n")
+        self.assertTrue(self._cli("blocked")[1]["landed"])
+
+    def test_private_identifier_refusal_holds(self) -> None:
+        # Same check as finish, no override.
+        (self.path / "CONTEXT.md").write_text("# ctx\nsecret\n")
+        with patch.object(dispatch, "private_identifier_refusal", return_value="adds a private identifier: CONTEXT.md (street)"):
+            code, result = self._cli("blocked")
+        self.assertFalse(result["landed"])
+        self.assertTrue(result.get("private_identifier"))
+        self.assertEqual((self.repo / "CONTEXT.md").read_text(), "# ctx\n")
+
+    def test_live_needs_ruling_worker_keeps_its_code_until_done(self) -> None:
+        # Review finding 2. Wrong impl: land a running worker's half-made script into main
+        # because it ended a turn with a question (turn_wait.py sends --needs-ruling).
+        (self.path / "CONTEXT.md").write_text("# ctx\nnote\n")
+        (self.path / "tool.py").write_text("def half():\n    return 1\n")
+        code, result = self._cli("active", needs_ruling=True)
+        self.assertEqual((code, result["skipped"], result["landed"]), (0, True, False), result)
+        self.assertEqual(result["code_paths"], ["tool.py"])
+        self.assertNotIn("note", result, "a running worker's skip adds nothing to its report")
+        self.assertFalse((self.repo / "tool.py").exists())
+        self.assertEqual(self._cli("blocked")[1]["landed"], True, "a stopped worker's parsing code lands")
+
+    def test_rebase_in_progress_is_left_alone(self) -> None:
+        # Review finding 1. Wrong impl: commit onto the detached rebase HEAD, then
+        # `rebase --abort` resets the worker's hand resolution away.
+        (self.path / "CONTEXT.md").write_text("# ctx\nbranch side\n")
+        self._git("commit", "-q", "-am", "branch", cwd=self.path)
+        (self.repo / "CONTEXT.md").write_text("# ctx\nmain side\n")
+        self._git("commit", "-q", "-am", "main moved")
+        self._git("rebase", "main", cwd=self.path)   # stops on the conflict
+        self.assertEqual(dispatch.git_operation_in_progress(self.path), "rebase")
+        (self.path / "CONTEXT.md").write_text("# ctx\nresolved by hand\n")
+        (self.path / "other.md").write_text("new during the rebase\n")
+        code, result = self._cli("active", needs_ruling=True)
+        self.assertFalse(result["landed"], result)
+        self.assertEqual(result["in_progress"], "rebase")
+        self.assertEqual(dispatch.git_operation_in_progress(self.path), "rebase", "the rebase is still the worker's")
+        self.assertEqual((self.path / "CONTEXT.md").read_text(), "# ctx\nresolved by hand\n")
+        self.assertTrue((self.path / "other.md").exists())
+        self.assertEqual((self.repo / "CONTEXT.md").read_text(), "# ctx\nmain side\n")
+
+    def test_finish_also_refuses_mid_rebase_as_a_conflict(self) -> None:
+        (self.path / "CONTEXT.md").write_text("# ctx\nbranch side\n")
+        self._git("commit", "-q", "-am", "branch", cwd=self.path)
+        (self.repo / "CONTEXT.md").write_text("# ctx\nmain side\n")
+        self._git("commit", "-q", "-am", "main moved")
+        self._git("rebase", "main", cwd=self.path)
+        outcome = dispatch.finish_branch(self.task)
+        self.assertEqual((outcome["landed"], outcome.get("rebase_conflict")), (False, True), outcome)
+        self.assertEqual(dispatch.git_operation_in_progress(self.path), "rebase")
+
+    def test_conflict_window_row_is_skipped(self) -> None:
+        # Wrong impl: land it, and expire_conflict_windows then delivers the stored done report.
+        write_ledger({**self.task, "landing": {"state": "conflict", "since": "2026-12-09T20:00:00+00:00"}})
+        (self.path / "CONTEXT.md").write_text("# ctx\nedit\n")
+        result = self._cli("active", needs_ruling=True)[1]
+        self.assertTrue(result["skipped"])
+        self.assertEqual((self.repo / "CONTEXT.md").read_text(), "# ctx\n")
+
+    def test_held_landing_lock_never_waits(self) -> None:
+        # Review finding 5: turn_wait.py gives the whole report 120 s.
+        (self.path / "CONTEXT.md").write_text("# ctx\nedit\n")
+        with dispatch.landing_lock() as held:
+            self.assertTrue(held)
+            result = self._cli("blocked")[1]
+        self.assertEqual((result["skipped"], result["reason"]), (True, "another landing is in progress"))
+
+    def test_note_never_sends_the_reader_to_finish(self) -> None:
+        # Review finding 4: finish on a row that is not done sets landed_commit.
+        note = dispatch.partial_landing_note({"landed": False, "reason": "rebase conflict on branch task/rt-x (a.md); "
+                                              "resolve in C:/wt then run dispatch.py finish --task-id rt-x"})
+        self.assertNotIn("dispatch.py finish", note)
+        self.assertEqual(note, "⚠️ Edits not on main: rebase conflict on branch task/rt-x (a.md); resolve in C:/wt. "
+                               "The next report from this task lands them.")
+
+    def test_is_code_path(self) -> None:
+        for rel, want in (("workstreams/x/CONTEXT.md", False), ("workstreams/x/note.md", False),
+                          ("workstreams/x/config.yaml", False), ("workstreams/x/scripts/a.ps1", True),
+                          ("system/scripts/dispatch.py", True), ("system/prompts/dispatch-core.md", True),
+                          (".agents/skills/todo/SKILL.md", True), ("outputs/reviews/a.md", False)):
+            self.assertIs(dispatch.is_code_path(rel), want, rel)
+
+    def test_steer_resume_plan_reads_a_fully_landed_parent_as_on_main(self) -> None:
+        (self.path / "CONTEXT.md").write_text("# ctx\nedit\n")
+        self._cli("blocked")
+        parent = {**self.row(), "status": "blocked", "agent": "claude", "session_id": "0896d4a0-8ddd-4caf-8052-71d0f5128b39"}
+        with patch.object(dispatch, "agent_kind", return_value="claude"), \
+                patch.object(dispatch, "claude_transcript_path", return_value=Path(self.tmp.name)), \
+                patch.object(dispatch, "session_context_tokens", return_value=1000):
+            plan = dispatch.steer_resume_plan(parent, {})
+            self.assertEqual(plan.get("work"), "main", plan)
+            (self.path / "CONTEXT.md").write_text("# ctx\nedit\nmore, unlanded\n")
+            self.assertEqual(dispatch.steer_resume_plan(parent, {}).get("work"), "worktree")
+
+
+class ReportToCosLandsPartialTests(unittest.TestCase):
+    """report-to-cos.sh wiring for land-partial (rt-f053b161f78a)."""
+
+    def test_report_calls_land_partial_before_the_ledger_write(self) -> None:
+        text = (SCRIPTS / "report-to-cos.sh").read_text(encoding="utf-8")
+        call = text.index('partial_args=(land-partial --task-id "$TASK_ID" --status "$STATUS")')
+        self.assertLess(call, text.index('task_json="$(python3 "$LEDGER" "${state_args[@]}")"'))
+        self.assertIn('"$STATUS" == "blocked" || "$STATUS" == "deferred" || ( "$NEEDS_RULING" == "true"', text)
+        self.assertIn('[[ -n "$partial_note" ]] && SUMMARY="$SUMMARY ⏎ $partial_note"', text)
+        self.assertIn('"$replay" != "true"', text[text.index("partial_landed=\"false\""):call])
+        # Review finding 3: kept scratch stays in the worktree, so links keep resolve mode.
+        self.assertNotIn('[[ "$partial_landed" == "true" ]] && link_mode="landing"', text)
+
+    def test_partial_landing_applies(self) -> None:
+        cases = {("blocked", False): True, ("deferred", False): True, ("active", True): True, ("routing", True): True,
+                 ("done", True): False, ("failed", True): False, ("cancelled", True): False, ("active", False): False,
+                 ("done", False): False}
+        for (status, ruling), want in cases.items():
+            self.assertIs(dispatch.partial_landing_applies(status, ruling), want, (status, ruling))
+
+
+class FinishIndexLockTests(unittest.TestCase):
+    """A landing survives a held or stale .git/index.lock on main. A killed scheduled job left main's index.lock
+    behind and every landing after it failed until someone removed the file by hand, each row reading as failed.
+
+    Wrong impls: one fast-forward attempt and a failure on any lock; retry on any ".lock" text (a tracked
+    poetry.lock, an unwritable .git); waits that pass the budget across rebase retries; a rebase round started
+    against a lock; a held lock reported as failed; a blocked lock row never landed by the sweep."""
+
+    WAITS = (0.2, 0.4, 0.8)
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = Path(self.tmp.name) / "repo"
+        self.repo.mkdir()
+        self._git("init", "-q", "-b", "main")
+        (self.repo / "a.md").write_text("base\n")
+        (self.repo / ".gitignore").write_text(".amp/\n")
+        self._git("add", "-A")
+        self._git("commit", "-q", "-m", "base")
+        self.patches = [patch.object(dispatch, "REPO_ROOT", self.repo),
+                        patch.object(dispatch, "WORKTREES", self.repo / ".amp" / "worktrees"),
+                        patch.object(ledger, "REPO_ROOT", self.repo),
+                        patch.object(dispatch, "FF_LOCK_WAITS", self.WAITS),
+                        patch.object(dispatch, "FF_LOCK_RETRIES", len(self.WAITS)),
+                        patch.object(dispatch, "FF_LOCK_BUDGET_SECONDS", sum(self.WAITS))]
+        for p in self.patches:
+            p.start()
+        self.path, self.branch = dispatch.create_worktree("rt-lock")
+        self.task = {"id": "rt-lock", "branch": self.branch, "worktree": str(self.path), "prompt": "edit a.md"}
+        (self.path / "a.md").write_text("edited on the branch\n")
+        self.lock = self.repo / ".git" / "index.lock"
+
+    def tearDown(self) -> None:
+        self.lock.unlink(missing_ok=True)
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    def _git(self, *args: str, cwd: Path | None = None) -> str:
+        return dispatch.run(["git", "-C", str(cwd or self.repo), "-c", "user.name=t", "-c", "user.email=t@t", *args]).stdout
+
+    def test_a_lock_released_inside_the_budget_lands(self) -> None:
+        self.lock.write_text("")
+        threading.Timer(0.3, lambda: self.lock.unlink(missing_ok=True)).start()
+        outcome = dispatch.finish_branch(self.task)
+        self.assertTrue(outcome["landed"], outcome)
+        self.assertEqual((self.repo / "a.md").read_text(), "edited on the branch\n")
+
+    def test_a_lock_held_past_the_budget_is_a_tagged_lock_failure_with_no_rebase(self) -> None:
+        self.lock.write_text("")
+        real_git = dispatch.git
+        rebases, merged = [], []
+
+        def spy(*args, **kwargs):
+            if args[:1] == ("merge",):
+                merged.append(args)
+            elif args[:1] == ("rebase",) and merged:   # a rebase round after the fast-forward failed
+                rebases.append(args)
+            return real_git(*args, **kwargs)
+
+        began = time.monotonic()
+        with patch.object(dispatch, "git", side_effect=spy):
+            outcome = dispatch.finish_branch(self.task)
+        elapsed = time.monotonic() - began
+        self.assertFalse(outcome["landed"])
+        self.assertTrue(outcome.get("index_lock"), outcome)
+        self.assertTrue(outcome["reason"].startswith(dispatch.INDEX_LOCK_PREFIX), outcome["reason"])
+        self.assertNotIn(". ", outcome["reason"])   # LANDING_FAILURE splits on ". Worker result"
+        self.assertEqual(rebases, [])
+        self.assertGreaterEqual(elapsed, sum(self.WAITS) * 0.9)
+        self.assertEqual(self._git("show", "main:a.md"), "base\n")
+
+    def _fake_merges(self, stderr: str):
+        calls = []
+
+        def fake_git(*args, **kwargs):
+            calls.append(args)
+            return subprocess.CompletedProcess(["git", *args], 128, "", stderr)
+        return calls, fake_git
+
+    def test_other_errors_fail_at_once_with_no_waits(self) -> None:
+        for stderr in ("error: Your local changes to the following files would be overwritten by merge:\n\tpoetry.lock\n",
+                       f"fatal: Unable to create '{self.lock}': Permission denied\n"):
+            with self.subTest(stderr=stderr[:40]):
+                calls, fake_git = self._fake_merges(stderr)
+                with patch.object(dispatch, "git", side_effect=fake_git), patch.object(dispatch.time, "sleep") as sleep:
+                    ff = dispatch.ff_merge(self.branch)
+                self.assertEqual(len(calls), 1)
+                sleep.assert_not_called()
+                self.assertFalse(dispatch.index_lock_failure(ff))
+
+    def test_waits_share_one_budget(self) -> None:
+        calls, fake_git = self._fake_merges(f"fatal: Unable to create '{self.lock}': File exists.\n")
+        slept, clock = [], [100.0]
+
+        def fake_sleep(seconds: float) -> None:
+            slept.append(seconds)
+            clock[0] += seconds
+
+        with patch.object(dispatch, "git", side_effect=fake_git), \
+                patch.object(dispatch.time, "sleep", side_effect=fake_sleep), \
+                patch.object(dispatch.time, "monotonic", side_effect=lambda: clock[0]):
+            ff = dispatch.ff_merge(self.branch, 100.5)
+        self.assertTrue(dispatch.index_lock_failure(ff))
+        self.assertLessEqual(sum(slept), 0.5 + 1e-6)
+        self.assertLessEqual(len(calls), len(self.WAITS) + 1)
+
+    def test_a_bad_setting_falls_back_to_the_default(self) -> None:
+        default = (1.0, 2.0, 3.0, 5.0, 8.0, 11.0)
+        for raw, want in (("1,", default), ("-1", default), ("soon", default), ("nan", default), ("0", ()),
+                          ("0.5,1", (0.5, 1.0)), ("", default)):
+            with self.subTest(raw=raw), patch.dict(os.environ, {"SWITCHBOARD_FF_LOCK_WAITS": raw}), \
+                    redirect_stderr(io.StringIO()):
+                self.assertEqual(dispatch._ff_lock_waits(), want)
+
+    def test_the_sweep_lands_a_blocked_lock_row_once_the_lock_is_gone(self) -> None:
+        self.lock.write_text("")
+        outcome = dispatch.finish_branch(self.task)
+        self.assertTrue(outcome.get("index_lock"), outcome)
+        summary = f"blocked: could not land on main ({outcome['reason']}). Worker result stands: a.md rewritten."
+        write_ledger({**self.task, "status": "blocked", "origin": "cos", "report_delivered": True, "summary": summary})
+        held = dispatch.retry_stale_lock_landings()
+        self.assertIn("still there", held.get("skipped", ""))
+        self.assertEqual(ledger.find_task(ledger.load_payload(), "rt-lock")["status"], "blocked")
+        self.lock.unlink()
+        with patch.object(dispatch, "spawn_skill_sync", return_value=None):
+            result = dispatch.retry_stale_lock_landings()
+        self.assertEqual(result["landed"], ["rt-lock"], result)
+        row = ledger.find_task(ledger.load_payload(), "rt-lock")
+        self.assertEqual((row["status"], row["summary"]), ("done", "a.md rewritten."))
+        self.assertIs(row["report_delivered"], False)
+        self.assertEqual((self.repo / "a.md").read_text(), "edited on the branch\n")
+
+    def test_the_sweep_kill_switch(self) -> None:
+        with patch.dict(os.environ, {"SWITCHBOARD_STALE_LOCK_RELAND_DISABLED": "1"}):
+            self.assertEqual(dispatch.retry_stale_lock_landings(), {"skipped": "disabled"})
+
+
 class FinishOnDirtyMainTests(unittest.TestCase):
     """Landing on a main whose working tree still carries direct-to-main edits
     (an uncommitted CONTEXT.md on main must not stop a land). Hermetic git repo per test; nothing may be discarded."""
@@ -1238,6 +1621,135 @@ class SymlinkLoopGuardTests(unittest.TestCase):
         self._git("reset", "-q", "--", "people", cwd=self.path)
         with patch.dict(os.environ, {"SWITCHBOARD_CHECKOUT": str(self.path)}), redirect_stderr(io.StringIO()):
             self.assertEqual(dispatch.command_check_symlinks(argparse.Namespace()), 0)
+
+
+class WorktreeAddRetryTests(unittest.TestCase):
+    """rt-cce40652591d: `git worktree add -b task/<id>` failed with "couldn't set
+    'refs/heads/task/<id>'", git's message when the new ref's .lock file cannot be renamed into place because
+    another program (a file-sync client that syncs main's .git, or a virus scan) held it. One busy file failed the task.
+    A busy ref or file is retried after clearing what the failed try left; any other failure still fails at once."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = Path(self.tmp.name) / "repo"
+        self.repo.mkdir()
+        self._git("init", "-q", "-b", "main")
+        (self.repo / "AGENTS.md").write_text("guidance\n")
+        (self.repo / ".gitignore").write_text(".amp\n")
+        self._git("add", "AGENTS.md", ".gitignore")
+        self._git("commit", "-q", "-m", "base")
+        self.patches = [patch.object(dispatch, "REPO_ROOT", self.repo),
+                        patch.object(dispatch, "WORKTREES", self.repo / ".amp" / "worktrees"),
+                        patch.object(ledger, "REPO_ROOT", self.repo),
+                        # Only the retry waits: on macOS and Linux, subprocess polls a timed wait with its own
+                        # sleeps of 50 ms or less, and those go through the same time module.
+                        patch.object(dispatch.time, "sleep", lambda s: self.slept.append(s) if s > 0.05 else REAL_SLEEP(s))]
+        self.slept: list[float] = []
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self) -> None:
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    def _git(self, *args: str) -> str:
+        return dispatch.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t", *args]).stdout
+
+    def _failing_add(self, failures: list[str]):
+        real_git = dispatch.git
+
+        def git(*args: str, **kw: Any):
+            if "worktree" in args and "add" in args and failures:
+                message = failures.pop(0)
+                # What a refused rename leaves: the folder git started, so the retry must clear it first.
+                Path(args[-2]).mkdir(parents=True, exist_ok=True)
+                raise RuntimeError(f"git {' '.join(args)} failed: Preparing worktree (new branch 'task/rt-x')\n{message}")
+            return real_git(*args, **kw)
+        return git
+
+    def test_a_busy_ref_is_retried_and_the_worktree_is_made(self) -> None:
+        # Wrong impl: one try, so the sync-held lock file fails the task (the incident).
+        failures = ["fatal: couldn't set 'refs/heads/task/rt-x'"]
+        with patch.object(dispatch, "git", self._failing_add(failures)):
+            path, branch = dispatch.create_worktree("rt-x", waits=(0.5, 1.0))
+        self.assertEqual(branch, "task/rt-x")
+        self.assertTrue((path / ".git").is_file())
+        self.assertEqual(dispatch.verify_worktree(path, branch), "")
+        self.assertEqual(self.slept, [0.5])
+
+    def test_a_lock_file_that_exists_is_retried_too(self) -> None:
+        failures = ["fatal: cannot lock ref 'refs/heads/task/rt-x': Unable to create "
+                    "'C:/repo/.git/refs/heads/task/rt-x.lock': File exists."] * 2
+        with patch.object(dispatch, "git", self._failing_add(failures)):
+            path, branch = dispatch.create_worktree("rt-x", waits=(0.5, 1.0))
+        self.assertEqual(dispatch.verify_worktree(path, branch), "")
+        self.assertEqual(self.slept, [0.5, 1.0])
+
+    def test_retries_stop_after_the_last_wait(self) -> None:
+        failures = ["fatal: couldn't set 'refs/heads/task/rt-x'"] * 5
+        with patch.object(dispatch, "git", self._failing_add(failures)), self.assertRaises(RuntimeError):
+            dispatch.create_worktree("rt-x", waits=(0.5,))
+        self.assertEqual(self.slept, [0.5])
+
+    def test_a_real_failure_is_not_retried(self) -> None:
+        # Wrong impl: retry everything, so a bad branch name or a missing main waits 17 s for nothing.
+        failures = ["fatal: invalid reference: main"]
+        with patch.object(dispatch, "git", self._failing_add(failures)), self.assertRaises(RuntimeError):
+            dispatch.create_worktree("rt-x", waits=(0.5, 1.0))
+        self.assertEqual(self.slept, [])
+
+
+class ForcePushGrantOnSteerTests(unittest.TestCase):
+    """rt-a798f62b6aa6: the owner's force-push grant. dispatch.py writes it from a CoS or Launchpad
+    text with a flush-left `Force-push grant: <repo> <refs>: <the owner's words>` line, and nothing else does."""
+
+    LINE = "{{OWNER_FIRST}} said yes.\nForce-push grant: example-owner/item-lister +main: yes, force push main\n"
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.file = Path(self.tmp.name) / "fp-grants.json"
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("SWITCHBOARD_WORKER") and k != "SWITCHBOARD_WORKTREE"
+                 and k != "SWITCHBOARD_SCHEDULED_JOB"}
+        clean.update({"SWITCHBOARD_FORCE_PUSH_GRANT_FILE": str(self.file), "SWITCHBOARD_TEST_SANDBOX": "1"})
+        self.env = patch.dict(os.environ, clean, clear=True)
+        self.env.start()
+        self.cwd = os.getcwd()
+        os.chdir(self.tmp.name)   # CoS runs at main; this test file sits in a task worktree, which refuses
+        import force_push_grant
+        self.fpg = force_push_grant
+
+    def tearDown(self) -> None:
+        os.chdir(self.cwd)
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def test_a_cos_steer_with_the_line_writes_one_grant(self) -> None:
+        self.assertTrue(dispatch.force_push_grant_on_cos_text("rt-a", self.LINE, "cos", by="dispatch.py steer (cos)"))
+        rows = self.fpg.load(self.file)
+        self.assertEqual([(r["task"], r["repo_key"], r["changes"], r["words"]) for r in rows],
+                         [("rt-a", "example-owner/item-lister", [["update", "main"]], "yes, force push main")])
+
+    def test_no_line_a_worker_origin_or_a_worker_process_writes_nothing(self) -> None:
+        self.assertFalse(dispatch.force_push_grant_on_cos_text("rt-a", "add a force-push grant: path", "cos", by="x"))
+        self.assertFalse(dispatch.force_push_grant_on_cos_text("rt-a", self.LINE, "worker", by="x"))
+        with patch.dict(os.environ, {"SWITCHBOARD_WORKER_TASK_ID": "rt-a"}):
+            self.assertFalse(dispatch.force_push_grant_on_cos_text("rt-a", self.LINE, "cos", by="x"))
+        self.assertEqual(self.fpg.load(self.file), [])
+
+    def test_dispatch_records_the_line_and_launch_writes_it(self) -> None:
+        row = {"id": "rt-b", "origin": "cos", "prompt": "Rewrite history.\n" + self.LINE, "attempt": 1}
+        payload = {"tasks": [row]}
+        with patch.object(ledger, "locked_mutation", lambda fn: fn(payload)), \
+                patch.object(ledger, "find_task", lambda pl, tid: next((t for t in pl["tasks"] if t["id"] == tid), None)):
+            self.assertTrue(dispatch.note_force_push_grant("rt-b", row["prompt"], "cos"))
+            self.assertEqual(row["force_push_grant"]["refs"], [["update", "main"]])
+            self.assertEqual(self.fpg.load(self.file), [])   # nothing written until the launch
+            with patch.dict(os.environ, {"SWITCHBOARD_WORKTREE": "C:/somewhere"}):
+                self.assertTrue(dispatch.force_push_grant_at_launch(row))
+            self.assertEqual([(r["task"], r["changes"]) for r in self.fpg.load(self.file)], [("rt-b", [["update", "main"]])])
+            with patch.dict(os.environ, {"SWITCHBOARD_WORKER_TASK_ID": "rt-x"}):
+                self.assertFalse(dispatch.note_force_push_grant("rt-c", row["prompt"], "cos"))
 
 
 class IdleResumeTests(unittest.TestCase):
@@ -1569,6 +2081,23 @@ class LaunchPromptClauseTests(unittest.TestCase):
         self.assertIn(f"Include the result and claude --resume {session} in your final response", prompt)
         self.assertNotIn("https://ampcode.com/threads/T-", prompt)
         self.assertNotIn("your Amp thread id", prompt)
+
+    def test_every_worker_prompt_says_to_edit_a_skills_source_never_its_installed_copy(self) -> None:
+        # rt-a16bfe0c2e4e: a worker edited an installed copy under ~/.claude/skills, the sync restored the source, the fix was lost.
+        task = {"id": "rt-sk", "attempt_id": "rt-sk.a1.abc", "workstream": "w", "origin": "cos", "prompt": "x", "agent": "claude"}
+        prompt = dispatch.launch_prompt(task, Path("/tmp/wt-rt-sk"), "worker-sk")
+        self.assertIn("Edit a skill's source, never its installed copy", prompt)
+        self.assertIn(".switchboard-source", prompt)
+        self.assertIn("system/scripts/install-claude-skills.py --only <name>", prompt)
+
+    def test_every_worker_prompt_carries_the_low_risk_password_rule(self) -> None:
+        # rt-b4c4b86b4728: workers check the store, ask once with the add command, and never read ~/.switchboard/secrets.
+        task = {"id": "rt-lr", "attempt_id": "rt-lr.a1.abc", "workstream": "w", "origin": "cos", "prompt": "x", "agent": "claude"}
+        prompt = dispatch.launch_prompt(task, Path("/tmp/wt-rt-lr"), "worker-lr")
+        self.assertIn("Never read, copy, search, or print anything in ~/.switchboard/secrets", prompt)
+        self.assertIn("low_risk_secrets.py check <name>", prompt)
+        self.assertIn("low_risk_secrets.py add-command <name>", prompt)
+        self.assertIn("still need the owner each time", prompt)
 
     def test_an_amp_worker_prompt_keeps_its_link(self) -> None:
         task = {"id": "rt-am", "attempt_id": "rt-am.a1.abc", "workstream": "w", "origin": "cos", "prompt": "x", "agent": "amp"}
@@ -1957,6 +2486,228 @@ class ReapStopsLeftoverProcessesTests(HermeticRepo):
             result = dispatch.reap_all(dispatch.config())
         self.assertEqual(self.killed, [])
         self.assertNotIn("leftover_sweep", result)
+
+
+class ReapClosesAnsweredBlockedTabsTests(HermeticRepo):
+    """rt-c5e515d479ce: three blocked rows whose continuations had
+    started or finished, yet reap skipped them for hours as "blocked result stays open for
+    the owner". A blocked tab now closes once a continuation owns its work or its question
+    is answered, and every other reap guard still holds. Wrong impls: close a blocked tab
+    whose report is still the open ask; count a failed, cancelled or supplemental
+    continuation; count an answer from before the row stopped; skip the delivered-report,
+    protected-tab or running-agent guards for a released row; delete its dirty worktree."""
+
+    HEIR = "rt-heir00000001"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.workspaces = [{"ref": "workspace:40", "id": "w-40", "title": "switchboard-maintenance · worker-aaaaaaaaaaaa"}]
+        self.finished = datetime.now(timezone.utc) - timedelta(hours=3)
+
+    def blocked(self, **extra) -> dict:
+        return self.worker_row(**{"status": "blocked", "report_delivered": True, "finished_at": iso(self.finished),
+                                  "summary": "blocked: needs a password from the owner", **extra})
+
+    def heir(self, status: str = "active", **extra) -> dict:
+        # Already reaped with no tab, so reap passes over it and the assertions see only rt-wt.
+        return {"id": self.HEIR, "status": status, "continuation_of": "rt-wt", "origin": "cos",
+                "workstream": "switchboard-maintenance", "created_at": iso(self.finished + timedelta(hours=1)),
+                "reaped_at": iso(self.finished + timedelta(hours=2)), **extra}
+
+    def question(self, answered_at: datetime | None) -> dict:
+        q = {"id": "q1", "asked_at": iso(self.finished - timedelta(minutes=5)), "question": "Which key?"}
+        if answered_at is not None:
+            q.update(answered=True, answered_at=iso(answered_at), answer="Continued as rt-x: new key")
+        return q
+
+    def reap(self) -> dict:
+        return dispatch.reap_all(dispatch.config())
+
+    def assert_kept(self, result: dict, reason: str = "blocked result stays open for the owner") -> None:
+        self.assertIn({"task_id": "rt-wt", "reason": reason}, result["skipped"])
+        self.assertEqual(self.closed, [])
+        self.assertNotIn("reaped_at", self.row())
+
+    def assert_closed(self, result: dict, released: str) -> None:
+        closed = [c for c in result["closed"] if c["task_id"] == "rt-wt"]
+        self.assertEqual(len(closed), 1, result)
+        self.assertEqual(closed[0]["released"], released)
+        self.assertEqual(self.closed, ["workspace:40"])
+        self.assertTrue(self.row()["reaped_at"])
+
+    def test_blocked_row_with_no_answer_and_no_continuation_stays_open(self) -> None:
+        write_ledger(self.blocked())
+        self.assert_kept(self.reap())
+
+    def test_live_continuation_closes_the_parent_tab_and_keeps_its_dirty_worktree(self) -> None:
+        (self.path / "a.md").write_text("CONTEXT edit the parent never landed\n")
+        write_ledger(self.blocked(), self.heir("active"))
+        result = self.reap()
+        self.assert_closed(result, f"continued as {self.HEIR} (active)")
+        self.assertTrue(self.path.is_dir(), "a dirty worktree must survive the reap")
+        self.assertEqual(self.row()["worktree_holds"], "uncommitted edits")
+
+    def test_done_or_blocked_continuation_closes_the_parent_tab(self) -> None:
+        for status in ("done", "blocked"):
+            with self.subTest(status=status):
+                self.closed.clear()
+                write_ledger(self.blocked(), self.heir(status, report_delivered=True))
+                self.assert_closed(self.reap(), f"continued as {self.HEIR} ({status})")
+
+    def test_deferred_row_is_released_the_same_way(self) -> None:
+        write_ledger(self.blocked(status="deferred"), self.heir("active"))
+        self.assert_closed(self.reap(), f"continued as {self.HEIR} (active)")
+
+    def test_failed_cancelled_or_supplemental_continuation_owns_nothing(self) -> None:
+        for heir in (self.heir("failed"), self.heir("cancelled"), self.heir("active", supplemental=True)):
+            with self.subTest(heir=heir):
+                write_ledger(self.blocked(), heir)
+                self.assert_kept(self.reap())
+
+    def test_continuation_from_before_the_current_attempt_owns_nothing(self) -> None:
+        began = iso(self.finished + timedelta(hours=1, minutes=30))
+        write_ledger(self.blocked(attempt_began_at=began), self.heir("done"))
+        self.assert_kept(self.reap())
+
+    def test_question_answered_after_the_row_stopped_closes_the_tab(self) -> None:
+        write_ledger(self.blocked(worker_questions=[self.question(self.finished + timedelta(hours=2))]))
+        self.assert_closed(self.reap(), "its question was answered")
+
+    def test_unanswered_or_earlier_answered_question_keeps_the_tab(self) -> None:
+        later = self.question(None)
+        later["id"] = "q2"
+        cases = {"open question": [self.question(None)],
+                 "answered before it stopped": [self.question(self.finished - timedelta(minutes=1))],
+                 "one of two still open": [self.question(self.finished + timedelta(hours=1)), later]}
+        for name, questions in cases.items():
+            with self.subTest(case=name):
+                write_ledger(self.blocked(worker_questions=questions))
+                self.assert_kept(self.reap())
+
+    def test_a_question_closed_without_the_owner_keeps_the_tab(self) -> None:
+        # Code review: the inbox sweep, the relay (prompt left the screen) and automatic answers close a question
+        # with no owner answer; an unrelated finished task in the same workstream must not close this tab.
+        when = self.finished + timedelta(hours=2)
+        for name, extra in {"inbox sweep": {"closed_by": "inbox-sweep"},
+                            "relay": {"closed_by": "permission-relay"},
+                            "auto answer": {"auto_answer": True},
+                            "sweep text": {"answer": "Closed by the inbox sweep: a later task superseded it"}}.items():
+            with self.subTest(case=name):
+                write_ledger(self.blocked(worker_questions=[{**self.question(when), **extra}]))
+                self.assert_kept(self.reap())
+
+    def test_kill_switch_keeps_every_blocked_tab(self) -> None:
+        write_ledger(self.blocked(), self.heir("done"))
+        with patch.dict(os.environ, {"SWITCHBOARD_REAP_ANSWERED_BLOCKED": "off"}):
+            self.assert_kept(self.reap())
+
+    def test_released_row_still_waits_for_its_report(self) -> None:
+        write_ledger(self.blocked(report_delivered=False), self.heir("active"))
+        self.assert_kept(self.reap(), "report not delivered yet")
+
+    def test_released_row_never_closes_a_tab_that_is_not_its_worker_tab(self) -> None:
+        self.workspaces = [{"ref": "workspace:40", "id": "w-40", "title": "🧭 CoS"}]
+        write_ledger(self.blocked(), self.heir("active"))
+        self.assert_kept(self.reap(), "title is not a worker tab of rt-wt (🧭 CoS)")
+
+    def test_released_row_never_closes_an_owner_tab(self) -> None:
+        write_ledger(self.blocked(owner_tab=True), self.heir("active"))
+        self.assert_kept(self.reap(), "owner tab ran this task; never reaped")
+
+    def test_released_row_keeps_a_tab_whose_agent_is_still_running(self) -> None:
+        self.agents["T-dead"] = {"state": "shell_command: pytest", "state_ts": datetime.now(timezone.utc).timestamp(),
+                                 "workspace_id": "w-40", "title": "worker"}
+        with patch.object(dispatch, "worker_idle_since", lambda *a, **k: None):
+            write_ledger(self.blocked(), self.heir("active"))
+            self.assert_kept(self.reap(), "agent still running")
+
+    def test_released_row_honours_keep_open(self) -> None:
+        keep = dispatch.STATE_DIR / "worker-dispatch" / "keep-open.json"
+        keep.parent.mkdir(parents=True, exist_ok=True)
+        keep.write_text(json.dumps({"task_ids": ["rt-wt"]}))
+        self.addCleanup(lambda: keep.unlink(missing_ok=True))
+        write_ledger(self.blocked(), self.heir("active"))
+        self.assert_kept(self.reap(), "keep-open")
+
+
+class DropSupersededCheckoutTests(HermeticRepo):
+    """rt-c5e515d479ce: reap keeps a blocked or cancelled row's dirty checkout
+    for good, so 32 sat in the worktrees folder after their continuations had landed the
+    work. `dispatch.py drop-superseded` removes one after that check, saving every edit to
+    main's .amp/in first. Wrong impls: delete without a saved copy; lose untracked files or
+    staged edits; run on a live row, an open tab, or a branch with unlanded commits."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        finished = iso(datetime.now(timezone.utc) - timedelta(hours=2))
+        write_ledger(self.worker_row(status="blocked", report_delivered=True, finished_at=finished, reaped_at=finished,
+                                     worktree_preserved=str(self.path), worktree_holds="uncommitted edits"))
+        (self.path / "a.md").write_text("base\nstaged line\n")
+        self._git("add", "a.md", cwd=self.path)
+        (self.path / "a.md").write_text("base\nstaged line\nunstaged line\n")
+        (self.path / "notes").mkdir()
+        (self.path / "notes" / "review.md").write_text("a review note main never got\n")
+
+    def test_drops_the_checkout_and_keeps_every_edit_in_main_scratch(self) -> None:
+        out = dispatch.drop_superseded_checkout("rt-wt", "the continuation landed the same facts")
+        self.assertTrue(out["dropped"], out)
+        self.assertFalse(self.path.exists())
+        self.assertEqual(self._git("branch", "--list", self.branch).strip(), "")
+        saved = self.repo / ".amp" / "in" / "rt-wt"
+        patch_text = (saved / "superseded-edits.patch").read_text()
+        self.assertIn("+staged line", patch_text)
+        self.assertIn("+unstaged line", patch_text)
+        self.assertEqual((saved / "superseded-untracked" / "notes" / "review.md").read_text(), "a review note main never got\n")
+        self.assertIn("the continuation landed the same facts", (saved / "superseded-README.md").read_text())
+        row = self.row()
+        self.assertNotIn("worktree_preserved", row)
+        self.assertNotIn("worktree_holds", row)
+        self.assertEqual(row["superseded_edits_saved"], saved.as_posix())
+        self.assertEqual((self.repo / "a.md").read_text(), "base\n", "main is never touched")
+
+    def test_the_saved_patch_applies_back_onto_main(self) -> None:
+        dispatch.drop_superseded_checkout("rt-wt", "superseded")
+        self._git("apply", str(self.repo / ".amp" / "in" / "rt-wt" / "superseded-edits.patch"))
+        self.assertEqual((self.repo / "a.md").read_text(), "base\nstaged line\nunstaged line\n")
+
+    def test_refusals_leave_the_checkout_alone(self) -> None:
+        finished = iso(datetime.now(timezone.utc) - timedelta(hours=2))
+        cases = {
+            "not finished": (self.worker_row(status="active"), [], ""),
+            "tab open": (self.worker_row(status="blocked", finished_at=finished),
+                         [{"ref": "workspace:40", "id": "w-40", "title": "switchboard-maintenance · worker-aaaaaaaaaaaa"}], ""),
+            "no reason": (self.worker_row(status="blocked", finished_at=finished), [], "   "),
+        }
+        for name, (row, tabs, reason) in cases.items():
+            with self.subTest(case=name):
+                write_ledger(row)
+                self.workspaces = tabs
+                out = dispatch.drop_superseded_checkout("rt-wt", reason or "superseded")
+                self.assertFalse(out["dropped"], out)
+                self.assertTrue((self.path / "notes" / "review.md").exists())
+                self.assertIn("unstaged line", (self.path / "a.md").read_text())
+
+    def test_the_patch_keeps_the_files_own_line_endings(self) -> None:
+        # Code review: a text round trip wrote an LF file's patch as CRLF on Windows, which then failed to apply.
+        dispatch.drop_superseded_checkout("rt-wt", "superseded")
+        self.assertNotIn(b"\r\n", (self.repo / ".amp" / "in" / "rt-wt" / "superseded-edits.patch").read_bytes())
+
+    def test_a_running_continuation_keeps_the_checkout(self) -> None:
+        heir = {**self.worker_row(status="active"), "id": "rt-heir00000001", "continuation_of": "rt-wt",
+                "attempt_id": "rt-heir00000001.a1.aaa", "thread_id": "T-heir"}
+        payload = ledger.load_payload()
+        write_ledger(*payload["tasks"], heir)
+        out = dispatch.drop_superseded_checkout("rt-wt", "superseded")
+        self.assertFalse(out["dropped"], out)
+        self.assertIn("continuation rt-heir00000001 is still running", out["reason"])
+        self.assertIn("unstaged line", (self.path / "a.md").read_text())
+
+    def test_unlanded_commits_are_refused(self) -> None:
+        self._git("commit", "-q", "-m", "work main lacks", cwd=self.path)
+        out = dispatch.drop_superseded_checkout("rt-wt", "superseded")
+        self.assertFalse(out["dropped"])
+        self.assertIn("holds commits main lacks", out["reason"])
+        self.assertTrue(self.path.is_dir())
 
 
 class ReapSettlesCancelledAndUnlandedTests(HermeticRepo):
@@ -2478,6 +3229,37 @@ class CloseoutRecordTests(HermeticRepo):
         text = self.ctx.read_text()
         self.assertEqual(text.count("## Worker close-outs"), 1)
         self.assertLess(text.index("`rt-wt`"), text.index("`rt-two`"))
+
+    def test_a_result_naming_a_private_identifier_keeps_the_task_id_and_records_once(self) -> None:
+        """rt-82a6692013e4: the commit's redaction replaced the whole close-out line,
+        task id included, so every sweep appended another "(line withheld ...)" line (16 for one
+        task in one CONTEXT.md). Wrong impl: the line loses its task id, or a second
+        call appends again. The identifier is invented."""
+        private_identifiers = dispatch.private_identifiers
+        private_identifiers.add_values(self.repo, "account", ["ZQ48213377561"])
+        result = "failed: account ZQ48213377561 shows in the note"
+        first = dispatch.record_closeout(self.task, "failed", result, "T-abc", self.repo)
+        self.assertTrue(first["recorded"], first)
+        self.assertIn("`rt-wt`", first["line"])
+        self.assertIn(dispatch.CLOSEOUT_RESULT_WITHHELD, first["line"])
+        self.assertNotIn("ZQ48213377561", first["line"])
+        # What the commit's redaction does to the file now leaves the line (and its task id) alone.
+        listed = private_identifiers.load_list(self.repo)
+        _, kinds = private_identifiers.redact_text(self.ctx.read_text(encoding="utf-8"), listed)
+        self.assertEqual(kinds, [])
+        for _ in range(3):  # the sweep calls it again every tick
+            again = dispatch.record_closeout(self.task, "failed", result, "T-abc", self.repo)
+            self.assertEqual(again["reason"], "already recorded")
+        text = self.ctx.read_text(encoding="utf-8")
+        self.assertEqual(text.count("`rt-wt`"), 1)
+        self.assertNotIn(private_identifiers.WITHHELD_LINE, text)
+        # A list that exists and cannot be read withholds the result too (fail closed).
+        other = {**self.task, "id": "rt-two"}
+        pids = dispatch.private_identifiers  # the module object dispatch itself calls
+        with patch.object(pids, "load_list", side_effect=pids.ListUnreadable("x")):
+            out = dispatch.record_closeout(other, "done", "plain result", "T-def", self.repo)
+        self.assertIn(dispatch.CLOSEOUT_RESULT_WITHHELD, out["line"])
+        self.assertIn("`rt-two`", out["line"])
 
     def test_missing_workstream_directory_is_reported_not_raised(self) -> None:
         outcome = dispatch.record_closeout({**self.task, "workstream": "nope"}, "done", "x", "", self.repo)
@@ -3541,15 +4323,15 @@ class WedgedWorkerTests(HermeticRepo):
         self.flag()
         self.assertIn('the tab shows "⎿  Running…"', self.notified[1][2], "the last output line above the footer")
 
-    def test_a_row_the_network_step_owns_is_not_flagged_until_its_resumes_run_out(self) -> None:
+    def test_a_row_the_network_step_owns_is_not_flagged_even_past_the_cap(self) -> None:
         stop = {"error_at": "2026-11-10T00:51:34+00:00", "text": "API Error", "code": "ENOTFOUND"}
         write_ledger(self.silent_row(network_stop=stop))
         self.assertEqual(self.flag()["wedged"], [])
         spent = {"attempt_id": "rt-wt.a1.aaa", "count": dispatch.MAX_NETWORK_RESUMES}
         write_ledger(self.silent_row(network_stop=stop, network_resumes=spent))
-        self.assertEqual(self.flag()["wedged"], [], "still owned until CoS hears the cap")
-        write_ledger(self.silent_row(network_stop=stop, network_resumes={**spent, "capped_told": stop["error_at"]}))
-        self.assertEqual([w["task_id"] for w in self.flag()["wedged"]], ["rt-wt"])
+        self.assertEqual(self.flag()["wedged"], [], "past the cap CoS decides and the sweep resumes it by default")
+        with patch.dict(os.environ, {"SWITCHBOARD_NETWORK_RESUME": "off"}):
+            self.assertEqual([w["task_id"] for w in self.flag()["wedged"]], ["rt-wt"], "with the switch off, the flag speaks")
 
     def hours_ago(self, hours: float) -> str:
         return iso(self.now - timedelta(hours=hours))
@@ -3911,6 +4693,8 @@ class LaunchVerificationTests(LaunchFixture):
         self.assertIn(f"--thread-id {session} ", prompt)
         self.assertIn(f"claude --resume {session}", prompt)
         self.assertNotIn("ampcode.com/threads", prompt)
+        self.assertRegex(prompt, r"Clock: this prompt was written \w{3} \d{4}-\d{2}-\d{2} \d{1,2}:\d{2} [AP]M PT \(\d{2}:\d{2} UTC\)")
+        self.assertIn("owner_time.py now", prompt)
 
     # --- the tab is verified to run Amp; a bare shell gets the command once -------
 
@@ -4585,7 +5369,8 @@ class FsmonitorTests(unittest.TestCase):
         self.assertIsNone(dispatch.fsmonitor_daemon_pid(path))
         self.assertIsNone(dispatch.fsmonitor_daemon_pid(self.repo))
 
-    @unittest.skipIf(os.name == "nt", "fsmonitor daemon discovery needs pgrep and lsof, which Windows lacks")
+    @unittest.skipIf(os.name == "nt" or sys.platform.startswith("linux"),
+                     "fsmonitor daemon discovery needs pgrep and lsof (Windows lacks them), and git on Linux has no fsmonitor daemon")
     def test_drop_worktree_kills_a_wedged_daemon_of_that_checkout_only(self) -> None:
         path, branch = dispatch.create_worktree("rt-fs")
         for checkout in (path, self.repo):
@@ -4607,7 +5392,8 @@ class FsmonitorTests(unittest.TestCase):
         self.assertIsNone(dispatch.fsmonitor_daemon_pid(path))
         self.assertEqual(dispatch.fsmonitor_daemon_pid(self.repo), repo_pid)
 
-    @unittest.skipIf(os.name == "nt", "fsmonitor daemon discovery needs pgrep and lsof, which Windows lacks")
+    @unittest.skipIf(os.name == "nt" or sys.platform.startswith("linux"),
+                     "fsmonitor daemon discovery needs pgrep and lsof (Windows lacks them), and git on Linux has no fsmonitor daemon")
     def test_daemon_table_is_read_from_lsof_shapes_seen_on_this_mac(self) -> None:
         # Verbatim shapes from `lsof -Ftpn`: a worktree daemon holds its
         # checkout root and its gitdir (each with ancestors, the repo root among them);
@@ -4671,7 +5457,8 @@ class FsmonitorTests(unittest.TestCase):
         self.assertIn("160000 ", self._git("ls-files", "--stage", "--", rel))
         return nested
 
-    @unittest.skipIf(os.name == "nt", "fsmonitor daemon discovery needs pgrep and lsof, which Windows lacks")
+    @unittest.skipIf(os.name == "nt" or sys.platform.startswith("linux"),
+                     "fsmonitor daemon discovery needs pgrep and lsof (Windows lacks them), and git on Linux has no fsmonitor daemon")
     def test_nested_repo_is_pinned_off_and_status_never_recurses_into_it(self) -> None:
         # `git status` in main runs `git status --porcelain=2` inside a nested repo, and
         # that child can hang on the nested repo's wedged daemon while holding main's
@@ -5077,14 +5864,14 @@ class WorkerCapTests(unittest.TestCase):
         self.assertEqual(self.launched, ["rt-q"])
 
 
-class QueueOrderTests(unittest.TestCase):
-    """Queue fairness: a brand-new dispatch must not take a freed slot while rows
-    queued on capacity for hours keep waiting. A free slot goes to the eligible queued row that ranks first; owner asks rank before switchboard-maintenance rows until a maintenance row has waited
-    queue_maintenance_aging_minutes."""
+class QueueHarness(unittest.TestCase):
+    """Two live workers under a cap of 3 and faked launches, shared by the queue tests."""
 
     CAP = {**dispatch.DEFAULTS, "max_workers": 3}
 
     def setUp(self) -> None:
+        dispatch._SLOT_DEFER_CACHE.clear()   # slot_deferred's 30 s cache never leaks between tests
+        self.addCleanup(dispatch._SLOT_DEFER_CACHE.clear)
         self.at = datetime.now(timezone.utc)
         # Two live workers under a cap of 3: one slot is free.
         self.live = [{"id": f"rt-live{i}", "status": "active", "origin": "cos", "workstream": "switchboard-maintenance",
@@ -5131,6 +5918,12 @@ class QueueOrderTests(unittest.TestCase):
 
     def status(self, task_id: str) -> str:
         return ledger.find_task(ledger.load_payload(), task_id)["status"]
+
+
+class QueueOrderTests(QueueHarness):
+    """Queue fairness: a brand-new dispatch must not take a freed slot while rows
+    queued on capacity for hours keep waiting. A free slot goes to the eligible queued row that ranks first; owner asks rank before switchboard-maintenance rows until a maintenance row has waited
+    queue_maintenance_aging_minutes."""
 
     def test_fresh_dispatch_does_not_jump_an_older_eligible_queued_row(self) -> None:
         # Wrong impl: launches rt-fresh into the free slot.
@@ -5224,6 +6017,357 @@ class QueueOrderTests(unittest.TestCase):
         never_ages = {**cfg, "queue_maintenance_aging_minutes": 0}
         self.assertEqual(dispatch.queue_rank(aged_fix, never_ages, self.at)[0], 1)
         self.assertEqual(dispatch.queue_rank({"workstream": "switchboard-maintenance"}, cfg, self.at), (1, float("inf")))
+
+
+class QueueUnstickTests(unittest.TestCase):
+    """The stuck queue of rt-14078b3b29aa. One release pass spent over 600 s on
+    slow launches, the sweep's TimeoutExpired then ended that sweep before reap, every
+    post-report release queued behind the release lock, and the fix itself waited behind 8
+    owner tasks with no way to move up. Wrong impls: let one failed step end the sweep, keep
+    launching past the budget, wait forever on the release lock, or let any workstream jump."""
+
+    CAP = QueueOrderTests.CAP
+    setUp, fake_launch, queued = QueueOrderTests.setUp, QueueOrderTests.fake_launch, QueueOrderTests.queued
+    dispatch_fresh, release, status = QueueOrderTests.dispatch_fresh, QueueOrderTests.release, QueueOrderTests.status
+
+    def full(self) -> list[dict]:
+        third = {**self.live[0], "id": "rt-live2", "attempt_id": "rt-live2.a1.aaa", "thread_id": "T-live2"}
+        return [*self.live, third]
+
+    def test_a_jump_queue_fix_takes_the_free_slot_before_older_owner_asks(self) -> None:
+        write_ledger(*self.live, self.queued("rt-sheet", 60, workstream="reading-list"),
+                     self.queued("rt-fix", 1, jump_queue={"at": iso(self.at), "origin": "cos"}))
+        result = self.release()
+        self.assertEqual(result["started"], ["rt-fix"])
+        self.assertEqual(self.status("rt-sheet"), "queued")
+
+    def test_a_marked_row_of_any_workstream_ranks_ahead_of_class_0(self) -> None:
+        # rt-b2ae5dc60d26: owner asks the owner called urgent jump too.
+        plain = {"workstream": "reading-list", "created_at": iso(self.at)}
+        self.assertFalse(dispatch.jumps_queue(plain))
+        self.assertEqual(dispatch.queue_rank(plain, self.CAP, self.at)[0], 0)
+        for slug in ("reading-list", "switchboard-maintenance"):
+            marked = {**plain, "workstream": slug, "jump_queue": {"at": iso(self.at), "reason": "owner said urgent"}}
+            self.assertTrue(dispatch.jumps_queue(marked))
+            self.assertEqual(dispatch.queue_rank(marked, self.CAP, self.at)[0], -1)
+
+    def test_a_jump_queue_dispatch_at_capacity_queues_first_in_line(self) -> None:
+        write_ledger(*self.full(), self.queued("rt-sheet", 90, workstream="reading-list"))
+        with patch.object(ledger, "live_agents", return_value={t["thread_id"]: {"state": "Idle"} for t in self.full()}):
+            code, result = self.dispatch_fresh(jump_queue=True)
+        self.assertEqual((code, result["status"]), (0, "queued"), result)
+        self.assertIn("first in line for the next free slot", result["reason"])
+        self.assertTrue(result["owner"]["jump_queue"])
+        row = ledger.find_task(ledger.load_payload(), "rt-fresh")
+        self.assertEqual(row["jump_queue"]["origin"], "cos")
+        sheet = ledger.find_task(ledger.load_payload(), "rt-sheet")
+        self.assertEqual([t["id"] for t in dispatch.queued_ahead(sheet, ledger.load_payload(), self.CAP)], ["rt-fresh"])
+        self.assertEqual(self.launched, [])
+
+    def test_jump_queue_on_an_owner_topic_without_a_reason_is_refused(self) -> None:
+        write_ledger(*self.full())
+        err = io.StringIO()
+        with patch.object(ledger, "live_agents", return_value={t["thread_id"]: {"state": "Idle"} for t in self.full()}), \
+                redirect_stderr(err):
+            code, result = self.dispatch_fresh(workstream="reading-list", jump_queue=True)
+        self.assertEqual((code, result["status"]), (0, "queued"), result)
+        self.assertIn("needs a reason", result["owner"]["jump_queue_refused"])
+        self.assertNotIn("jump_queue", ledger.find_task(ledger.load_payload(), "rt-fresh"))
+
+    def test_an_urgent_owner_ask_jumps_and_records_who_and_why(self) -> None:
+        write_ledger(*self.full(), self.queued("rt-sheet", 90, workstream="reading-list"),
+                     self.queued("rt-fix", 60))
+        with patch.object(ledger, "live_agents", return_value={t["thread_id"]: {"state": "Idle"} for t in self.full()}):
+            code, result = self.dispatch_fresh(workstream="reading-list", jump_queue=True,
+                                               jump_reason="owner is waiting at the laptop")
+        self.assertEqual((code, result["status"]), (0, "queued"), result)
+        self.assertTrue(result["owner"]["jump_queue"])
+        self.assertIn("jumped the queue (cos: owner is waiting at the laptop)", result["message"])
+        mark = ledger.find_task(ledger.load_payload(), "rt-fresh")["jump_queue"]
+        self.assertEqual((mark["by"], mark["kind"], mark["reason"]), ("cos", "owner-urgent", "owner is waiting at the laptop"))
+        sheet = ledger.find_task(ledger.load_payload(), "rt-sheet")
+        self.assertEqual([t["id"] for t in dispatch.queued_ahead(sheet, ledger.load_payload(), self.CAP)][0], "rt-fresh")
+        self.assertEqual(self.launched, [])
+
+    def test_a_jumped_owner_ask_still_waits_for_the_worker_cap(self) -> None:
+        write_ledger(*self.full(), self.queued("rt-ask", 5, workstream="reading-list",
+                                               jump_queue={"at": iso(self.at), "reason": "owner said urgent"}))
+        with patch.object(ledger, "live_agents", return_value={t["thread_id"]: {"state": "Idle"} for t in self.full()}):
+            result = self.release()
+        self.assertEqual(result["started"], [])
+        self.assertEqual(self.status("rt-ask"), "queued")
+        self.assertEqual(self.launched, [])
+
+    def test_the_jump_queue_command_moves_a_queued_owner_ask_or_steer_continuation(self) -> None:
+        cont = self.queued("rt-cont", 3, workstream="example-topic")
+        cont["continuation_of"] = "rt-parent"
+        write_ledger(*self.full(), self.queued("rt-sheet", 90, workstream="reading-list"), cont)
+        out = io.StringIO()
+        with patch.object(dispatch, "config", return_value=self.CAP), \
+                patch.object(dispatch, "release_now", return_value="spawned"), redirect_stdout(out):
+            code = dispatch.command_jump_queue(argparse.Namespace(task_id="rt-cont", origin="cos",
+                                                                  reason="owner is waiting at the laptop", by="cos"))
+        result = json.loads(out.getvalue().strip().splitlines()[-1])
+        self.assertEqual((code, result["status"]), (0, "jumped"), result)
+        self.assertIn("owner is waiting at the laptop", result["message"])
+        self.assertEqual(result["jump_queue"]["kind"], "owner-urgent")
+        sheet = ledger.find_task(ledger.load_payload(), "rt-sheet")
+        self.assertEqual([t["id"] for t in dispatch.queued_ahead(sheet, ledger.load_payload(), self.CAP)][0], "rt-cont")
+
+    def test_the_jump_queue_command_moves_an_already_queued_fix(self) -> None:
+        write_ledger(*self.full(), self.queued("rt-sheet", 90, workstream="reading-list"), self.queued("rt-fix", 2))
+        out = io.StringIO()
+        with patch.object(dispatch, "config", return_value=self.CAP), \
+                patch.object(dispatch, "release_now", return_value="spawned") as released, redirect_stdout(out):
+            code = dispatch.command_jump_queue(argparse.Namespace(task_id="rt-fix", origin="launchpad"))
+        result = json.loads(out.getvalue().strip().splitlines()[-1])
+        # 3 of 3 workers: it says it waits and why, and starts no release that would only read as a launch.
+        self.assertEqual((code, result["status"], result["launch"], result["release"]), (0, "jumped", "waiting", None))
+        self.assertIn("first in line but waits: waiting on", result["message"])
+        self.assertIn("3 workers are already running", result["waiting_on"])
+        released.assert_not_called()
+        self.assertEqual(ledger.find_task(ledger.load_payload(), "rt-fix")["jump_queue"]["origin"], "launchpad")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = dispatch.command_jump_queue(argparse.Namespace(task_id="rt-sheet", origin="cos"))
+        self.assertEqual(code, 2)   # an owner ask with no reason
+        self.assertIn("needs a reason", json.loads(out.getvalue())["reason"])
+        for live in ("rt-live0", "rt-missing"):
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(dispatch.command_jump_queue(argparse.Namespace(task_id=live, origin="cos")), 2)
+
+    # rt-c5e515d479ce: jump-queue printed "jumped, release: spawned" twice while the
+    # owner-urgent row stayed queued behind 3 of 3 workers with about 0.5 GB of RAM free. Wrong impls: say spawned or
+    # starting while the release will hold it; start an owner-urgent row above the cap on low RAM or under a memory hold;
+    # let more than one row run above the cap; let a switchboard fix or an unmarked row go above the cap.
+
+    URGENT = {"kind": "owner-urgent", "by": "cos", "origin": "cos", "reason": "owner waiting live: a device is offline"}
+
+    def jump(self, task_id: str, memory: dict | None, cfg: dict | None = None) -> tuple[int, dict, Any]:
+        out = io.StringIO()
+        with patch.object(dispatch, "config", return_value=cfg or self.CAP), \
+                patch.object(dispatch, "live_memory", return_value=memory), \
+                patch.object(dispatch, "release_now", return_value="spawned") as released, redirect_stdout(out):
+            code = dispatch.command_jump_queue(argparse.Namespace(task_id=task_id, origin="cos",
+                                                                  reason=self.URGENT["reason"], by="cos"))
+        return code, json.loads(out.getvalue().strip().splitlines()[-1]), released
+
+    def test_jump_queue_with_a_free_slot_says_it_is_starting(self) -> None:
+        write_ledger(*self.live, self.queued("rt-urgent", 3, workstream="example-topic"))
+        code, result, released = self.jump("rt-urgent", {"free_ram_gb": 0.5})
+        self.assertEqual((code, result["launch"], result["release"]), (0, "release started", "spawned"))
+        self.assertIn("a worker slot is free, so a release is launching it now", result["message"])
+        released.assert_called_once()
+
+    def test_jump_queue_names_a_hold_or_a_row_ahead_and_starts_nothing(self) -> None:
+        # Code review: a free slot alone is not a launch; the holds release applies come first.
+        write_ledger(*self.live, self.queued("rt-urgent", 3, workstream="example-topic", depends_on=["rt-live0"]))
+        _, held, released = self.jump("rt-urgent", {"free_ram_gb": 8.0})
+        self.assertEqual((held["launch"], held["waiting_on"]), ("waiting", "held: rt-live0"))
+        released.assert_not_called()
+        ahead = self.queued("rt-first", 9, workstream="reading-list",
+                            jump_queue={"at": iso(self.at - timedelta(minutes=5)), "kind": "owner-urgent", "reason": "x"})
+        write_ledger(*self.live, ahead, self.queued("rt-urgent", 3, workstream="example-topic"))
+        _, behind, released = self.jump("rt-urgent", {"free_ram_gb": 8.0})
+        self.assertEqual(behind["launch"], "waiting")
+        self.assertIn("rt-first", behind["waiting_on"])
+        self.assertIn("ahead of it in line", behind["waiting_on"])
+        released.assert_not_called()
+
+    def test_owner_urgent_at_the_cap_on_low_ram_says_plainly_that_it_waits(self) -> None:
+        write_ledger(*self.full(), self.queued("rt-urgent", 3, workstream="example-topic"))
+        code, result, released = self.jump("rt-urgent", {"free_ram_gb": 0.48})
+        self.assertEqual((code, result["launch"], result["release"]), (0, "waiting", None))
+        self.assertIn("owner-urgent but cannot start above the cap: only 0.5 GB of RAM is free", result["message"])
+        released.assert_not_called()
+        summary = ledger.find_task(ledger.load_payload(), "rt-urgent")["summary"]
+        self.assertIn("only 0.5 GB of RAM is free", summary)
+        self.assertIn("first in line for the next free slot", summary)
+        with patch.object(dispatch, "live_memory", return_value={"free_ram_gb": 0.48}):
+            self.assertEqual(self.release()["started"], [])
+
+    def test_owner_urgent_at_the_cap_with_ram_to_spare_starts_one_above_the_cap(self) -> None:
+        write_ledger(*self.full(), self.queued("rt-urgent", 3, workstream="example-topic"),
+                     self.queued("rt-sheet", 90, workstream="reading-list"))
+        code, result, released = self.jump("rt-urgent", {"free_ram_gb": 4.0})
+        self.assertEqual((code, result["launch"], result.get("overflow")), (0, "release started", True))
+        self.assertIn("above the cap because it is owner-urgent and RAM allows", result["message"])
+        with patch.object(dispatch, "live_memory", return_value={"free_ram_gb": 4.0}):
+            started = self.release()["started"]
+        self.assertEqual(started, ["rt-urgent"])
+        self.assertEqual(self.status("rt-sheet"), "queued", "only the owner-urgent row goes above the cap")
+
+    def test_only_one_row_runs_above_the_cap(self) -> None:
+        above = {**self.live[0], "id": "rt-above", "attempt_id": "rt-above.a1.aaa", "thread_id": "T-above"}
+        write_ledger(*self.full(), above, self.queued("rt-urgent", 3, workstream="example-topic", jump_queue=self.URGENT))
+        code, result, _ = self.jump("rt-urgent", {"free_ram_gb": 8.0})
+        self.assertEqual(result["launch"], "waiting")
+        self.assertIn("one worker already runs above the cap of 3", result["waiting_on"])
+
+    def test_no_overflow_under_a_memory_hold_when_off_or_for_a_fix(self) -> None:
+        write_ledger(*self.full(), self.queued("rt-urgent", 3, workstream="example-topic"))
+        with patch.object(dispatch, "commit_hold_reason", return_value="memory commit is at 95%"):
+            _, held, _ = self.jump("rt-urgent", {"free_ram_gb": 8.0})
+        self.assertIn("cannot start above the cap: memory commit is at 95%", held["waiting_on"])
+        _, off, _ = self.jump("rt-urgent", {"free_ram_gb": 8.0}, cfg={**self.CAP, "owner_urgent_overflow_free_gb": 0})
+        self.assertIn("never starts above the cap", off["waiting_on"])
+        write_ledger(*self.full(), self.queued("rt-fix", 2))
+        out = io.StringIO()
+        with patch.object(dispatch, "config", return_value=self.CAP), \
+                patch.object(dispatch, "live_memory", return_value={"free_ram_gb": 8.0}), redirect_stdout(out):
+            dispatch.command_jump_queue(argparse.Namespace(task_id="rt-fix", origin="cos"))
+        fix = json.loads(out.getvalue().strip().splitlines()[-1])
+        self.assertEqual(fix["launch"], "waiting")
+        self.assertNotIn("above the cap", fix["waiting_on"])
+
+    def test_a_held_jump_queue_row_says_it_is_first_in_line(self) -> None:
+        write_ledger(*self.full(), self.queued("rt-fix", 2, jump_queue={"at": iso(self.at)}))
+        with patch.object(ledger, "live_agents", return_value={t["thread_id"]: {"state": "Idle"} for t in self.full()}):
+            self.release()
+        self.assertIn("first in line for the next free slot", ledger.find_task(ledger.load_payload(), "rt-fix")["summary"])
+
+    def test_release_stops_launching_once_its_budget_is_spent(self) -> None:
+        cfg = {**dispatch.DEFAULTS, "max_workers": 6}
+        write_ledger(*self.live, *(self.queued(f"rt-ask{i}", 30 - i, workstream="reading-list") for i in range(3)))
+        with patch.object(dispatch, "RELEASE_LAUNCH_BUDGET_SECONDS", 0):
+            result = self.release(cfg)
+        self.assertEqual(result["started"], ["rt-ask0"])
+        self.assertEqual([(h["task_id"], h["waiting_on"]) for h in result["held"]],
+                         [("rt-ask1", "next release pass"), ("rt-ask2", "next release pass")])
+        self.assertEqual((self.status("rt-ask1"), self.status("rt-ask2")), ("queued", "queued"))
+
+    def test_a_release_leaves_the_queue_to_the_one_holding_the_lock(self) -> None:
+        write_ledger(*self.live, self.queued("rt-sheet", 5, workstream="reading-list"))
+        dispatch.LOCKS.mkdir(parents=True, exist_ok=True)
+        holder = (dispatch.LOCKS / "release.lock").open("w")
+        self.addCleanup(holder.close)
+        dispatch.fcntl.flock(holder, dispatch.fcntl.LOCK_EX)
+        self.addCleanup(lambda: dispatch.fcntl.flock(holder, dispatch.fcntl.LOCK_UN))
+        out = io.StringIO()
+        with patch.object(dispatch, "RELEASE_LOCK_WAIT_SECONDS", 0.3), patch.object(dispatch, "config", return_value=self.CAP), \
+                redirect_stdout(out), redirect_stderr(io.StringIO()):
+            self.assertEqual(dispatch.command_release(argparse.Namespace()), 0)
+        self.assertEqual(json.loads(out.getvalue())["skipped"], "another release is running")
+        self.assertEqual(self.launched, [])
+        # The holder sorted its queue before this release's row arrived: it is told to run once more.
+        self.assertTrue((dispatch.LOCKS / "release.rerun").exists())
+        (dispatch.LOCKS / "release.rerun").unlink()
+
+    def test_the_lock_holder_runs_once_more_for_a_release_that_left(self) -> None:
+        # Wrong impl (code review): the skipped release's row waits for the next tick.
+        passes: list[int] = []
+
+        def one_pass(cfg, began=None):
+            passes.append(1)
+            if len(passes) == 1:
+                (dispatch.LOCKS / "release.rerun").touch()   # a release gave up on the lock meanwhile
+            return 0
+        with patch.object(dispatch, "release_queued", side_effect=one_pass), patch.object(dispatch, "config", return_value=self.CAP):
+            self.assertEqual(dispatch.command_release(argparse.Namespace()), 0)
+        self.assertEqual(len(passes), 2)
+        self.assertFalse((dispatch.LOCKS / "release.rerun").exists())
+
+    def test_the_budget_trips_when_every_launch_fails_slowly(self) -> None:
+        # Wrong impl (code review): count the budget only after a successful start, so a pass
+        # whose launches all fail against a stalled wmux runs until the sweep kills it.
+        cfg = {**dispatch.DEFAULTS, "max_workers": 6}
+        write_ledger(*self.live, *(self.queued(f"rt-ask{i}", 30 - i, workstream="reading-list") for i in range(3)))
+        tried: list[str] = []
+
+        def failing_launch(task, cfg):
+            tried.append(task["id"])
+            raise dispatch.LaunchHold("wmux did not answer", unreachable=False)
+        with patch.object(dispatch, "launch", side_effect=failing_launch), patch.object(dispatch, "hold_launch", return_value={"held": True}), \
+                patch.object(dispatch, "RELEASE_LAUNCH_BUDGET_SECONDS", 0):
+            result = self.release(cfg)
+        self.assertEqual(tried, ["rt-ask0"])
+        self.assertEqual([h["waiting_on"] for h in result["held"]], ["multiplexer", "next release pass", "next release pass"])
+
+
+class SweepStepIsolationTests(unittest.TestCase):
+    """One failed sweep step never ends the sweep (rt-14078b3b29aa): release's
+    TimeoutExpired once skipped reap, so two finished worker tabs stayed open."""
+
+    STEPS = ["requeue_orphaned_routes", "retype_stalled_launches", "heal_live_refs", "handle_limits", "handle_network_stops",
+             "fail_abandoned_rows", "settle_superseded_reports", "follow_replaced_prerequisites", "flag_stuck_routes",
+             "report_launch_holds", "settle_unknown_reports", "expire_conflict_windows", "reap_all", "prune_orphan_worktrees",
+             "reconcile_receipts", "relay_permission_prompts", "nudge_idle", "flag_wedged_workers", "flag_stray_writes",
+             "close_idle_owners", "deliver_queued_steers", "capacity_tick", "limit_reset_wake"]
+
+    def setUp(self) -> None:
+        write_ledger()
+        self.mocks: dict[str, Mock] = {}
+        for name in self.STEPS:
+            value = {"removed": [], "parked": []} if name == "prune_orphan_worktrees" else []
+            p = patch.object(dispatch, name, return_value=value)
+            self.mocks[name] = p.start()
+            self.addCleanup(p.stop)
+        for target, attr in ((dispatch, "cmux_workspaces"), (dispatch, "run")):
+            p = patch.object(target, attr, return_value=subprocess.CompletedProcess([], 0, "", "") if attr == "run" else [])
+            p.start()
+            self.addCleanup(p.stop)
+        for target, attr in ((dispatch.winlink, "heal_shared_links"), (dispatch.keep_awake, "sync_rows")):
+            p = patch.object(target, attr, return_value=[])
+            p.start()
+            self.addCleanup(p.stop)
+
+    def sweep(self) -> tuple[dict, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(dispatch, "config", return_value=dict(dispatch.DEFAULTS)), redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(dispatch.command_sweep(argparse.Namespace()), 0)
+        return json.loads(out.getvalue().strip().splitlines()[-1]), err.getvalue()
+
+    def test_a_release_timeout_still_reaps_and_calls_no_row_stuck(self) -> None:
+        timeout = subprocess.TimeoutExpired(["dispatch.py", "release"], 600)
+        with patch.object(dispatch, "run_release_step", side_effect=timeout):
+            result, err = self.sweep()
+        self.mocks["reap_all"].assert_called_once()
+        self.mocks["nudge_idle"].assert_called_once()
+        self.mocks["flag_stuck_routes"].assert_not_called()
+        self.assertIn("release did not finish", result["stuck"]["skipped"])
+        self.assertIn("error", result["release"])
+        self.assertIn("sweep step release failed: TimeoutExpired", err)
+
+    def test_a_release_that_left_the_queue_to_another_calls_no_row_stuck(self) -> None:
+        # Wrong impl (code review): parse the "skipped" line as a real pass that held nothing,
+        # so every row the lock holder is still working through is flagged stuck.
+        with patch.object(dispatch, "run_release_step",
+                          return_value='{"started": [], "held": [], "skipped": "another release is running"}'):
+            result, _err = self.sweep()
+        self.mocks["flag_stuck_routes"].assert_not_called()
+        self.assertEqual(result["stuck"], {"skipped": "release did not finish"})
+        self.mocks["reap_all"].assert_called_once()
+
+    def test_the_sweeps_release_waits_briefly_and_its_timeout_sits_above_the_budget(self) -> None:
+        seen: dict = {}
+
+        def fake_run(cmd, **kw):
+            seen.update(kw)
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+        with patch.object(dispatch, "run", side_effect=fake_run), patch.dict(os.environ, {"CMUX_WORKSPACE_ID": "ws-x"}):
+            dispatch.run_release_step()
+        self.assertEqual(seen["env"]["SWITCHBOARD_RELEASE_LOCK_WAIT_SECONDS"], str(dispatch.SWEEP_RELEASE_LOCK_WAIT_SECONDS))
+        self.assertNotIn("CMUX_WORKSPACE_ID", seen["env"])
+        self.assertGreater(seen["timeout"], dispatch.SWEEP_RELEASE_LOCK_WAIT_SECONDS + dispatch.RELEASE_LAUNCH_BUDGET_SECONDS + 380)
+        self.assertLess(seen["timeout"], 1500, "the sweep must end well inside the tick watchdog")
+
+    def test_a_failing_step_is_logged_and_the_rest_run(self) -> None:
+        self.mocks["reap_all"].side_effect = RuntimeError("tab list exploded")
+        with patch.object(dispatch, "run_release_step", return_value='{"started": [], "held": []}'):
+            result, err = self.sweep()
+        self.assertEqual(result["reap"], {"error": "RuntimeError: tab list exploded"})
+        self.assertEqual(result["release"], {"started": [], "held": []})
+        self.mocks["flag_stuck_routes"].assert_called_once()
+        for later in ("prune_orphan_worktrees", "nudge_idle", "capacity_tick"):
+            self.mocks[later].assert_called_once()
+        self.assertIn("sweep step reap failed", err)
+
+    def test_a_slow_step_names_itself(self) -> None:
+        with patch.object(dispatch, "run_release_step", return_value='{"started": [], "held": []}'), \
+                patch.object(dispatch, "SWEEP_SLOW_STEP_SECONDS", 0):
+            _result, err = self.sweep()
+        self.assertIn("sweep step release took", err)
+        self.assertIn("sweep step reap took", err)
 
 
 def run_dispatch_with(cfg: dict, **kwargs) -> tuple[int, dict]:
@@ -5358,6 +6502,197 @@ class DatedLaunchHoldTests(unittest.TestCase):
             until = hold["until"] if isinstance(hold["until"], datetime) else datetime.fromisoformat(str(hold["until"]))
             self.assertIsNotNone(until.tzinfo, hold)
             self.assertTrue(hold.get("workstreams") or hold.get("tasks"), hold)
+
+
+class SwitchboardHoldTests(unittest.TestCase):
+    """The switchboard hold, `dispatch.py hold on|off` (rt-5173ebc3e043). Once a hold made
+    of TEMP lines in router.yaml was reverted by CoS and put back
+    by a worker, and nothing ran for nine hours. The hold is state now: every launch path
+    honours it, it says who set it, when and why, and lifting it starts the queue and
+    steers the workers told about it."""
+
+    CAP = QueueOrderTests.CAP
+    fake_launch, queued = QueueOrderTests.fake_launch, QueueOrderTests.queued
+    dispatch_fresh, release, status = QueueOrderTests.dispatch_fresh, QueueOrderTests.release, QueueOrderTests.status
+
+    def setUp(self) -> None:
+        QueueOrderTests.setUp(self)
+        self.steers: list[tuple[str, str]] = []
+        for p in [patch.object(dispatch, "hold_notice", side_effect=lambda tid, text: self.steers.append((tid, text))
+                               or {"task_id": tid, "status": "delivered", "delivered": True}),
+                  # These tests may run inside a switchboard worker, which hold on|off refuses.
+                  patch.dict(os.environ, {k: "" for k in ("SWITCHBOARD_WORKER_TASK_ID", "SWITCHBOARD_WORKER_ID")})]:
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(lambda: dispatch_hold_file().unlink(missing_ok=True))
+        dispatch_hold_file().unlink(missing_ok=True)
+
+    def hold(self, *argv: str) -> tuple[int, dict]:
+        parser_args = {"on": dict(by="{{OWNER_FIRST}}", reason="disk cleanup", tell_running=False),
+                       "off": dict(by="{{OWNER_FIRST}}", no_release=False), "status": {}, "tell": dict(task_id=[])}
+        args = argparse.Namespace(hold_action=argv[0], **parser_args[argv[0]])
+        for pair in argv[1:]:
+            key, value = pair.split("=", 1)
+            setattr(args, key, [value] if key == "task_id" else (value == "1" if value in ("0", "1") else value))
+        out = io.StringIO()
+        with redirect_stdout(out), patch.object(dispatch, "config", return_value=self.CAP):
+            code = dispatch.command_hold(args)
+        return code, json.loads(out.getvalue().strip().splitlines()[-1])
+
+    def test_fresh_dispatch_queues_with_who_when_and_why(self) -> None:
+        write_ledger(*self.live)
+        self.hold("on")
+        code, result = self.dispatch_fresh()
+        self.assertEqual((code, result["status"]), (0, "queued"), result)
+        self.assertIn("waiting on the switchboard hold (held by {{OWNER_FIRST}} since ", result["reason"])
+        self.assertIn(": disk cleanup); it starts when the hold lifts", result["reason"])
+        self.assertEqual(self.launched, [])
+
+    def test_release_keeps_every_queued_row_queued_and_never_calls_it_stuck(self) -> None:
+        write_ledger(*self.live, self.queued("rt-old", 173), self.queued("rt-relaunch", 30, attempt=2))
+        self.hold("on")
+        result = self.release()
+        self.assertEqual(result["started"], [])
+        self.assertEqual({h["task_id"] for h in result["held"]}, {"rt-old", "rt-relaunch"})
+        self.assertTrue(all(h["waiting_on"].startswith("switchboard hold (held by {{OWNER_FIRST}}") for h in result["held"]))
+        row = ledger.find_task(ledger.load_payload(), "rt-old")
+        self.assertIn("it starts when the hold lifts", row["summary"])
+        self.assertIsNotNone(dispatch.queue_pause_hold(row))   # flag_stuck_routes skips it
+        self.assertEqual(dispatch.queue_hold(row, ledger.load_payload(), self.CAP), "hold")
+
+    def test_through_hold_dispatch_launches_during_the_hold(self) -> None:
+        write_ledger(*self.live)
+        self.hold("on")
+        code, result = self.dispatch_fresh(through_hold=True)
+        self.assertEqual((code, result["status"]), (0, "routed"), result)
+        self.assertEqual(self.launched, ["rt-fresh"])
+        self.assertTrue(ledger.find_task(ledger.load_payload(), "rt-fresh")["through_hold"])
+
+    def test_no_ask_goes_to_an_open_owner_tab_while_held(self) -> None:
+        write_ledger(*self.live)
+        self.hold("on")
+        with patch.object(dispatch, "owner_tab_eligible", return_value=True), \
+                patch.object(dispatch, "deliver_to_owner_tab") as deliver:
+            code, result = self.dispatch_fresh()
+        deliver.assert_not_called()
+        self.assertEqual(result["status"], "queued", result)
+
+    def test_background_launcher_requeues_a_row_the_hold_caught(self) -> None:
+        routing = {**self.queued("rt-acked", 1), "status": "routing", "summary": "accepted"}
+        write_ledger(*self.live, routing)
+        self.hold("on")
+        out = io.StringIO()
+        with redirect_stdout(out), patch.object(dispatch, "config", return_value=self.CAP):
+            dispatch.command_launch(argparse.Namespace(task_id="rt-acked"))
+        self.assertEqual(json.loads(out.getvalue().strip().splitlines()[-1])["status"], "held")
+        self.assertEqual(self.status("rt-acked"), "queued")
+        self.assertEqual(self.launched, [])
+
+    def test_status_names_who_when_why_and_what_waits(self) -> None:
+        write_ledger(*self.live, self.queued("rt-old", 10))
+        self.assertEqual(self.hold("status")[1]["held"], False)
+        self.hold("on")
+        _, out = self.hold("status")
+        self.assertTrue(out["held"])
+        self.assertRegex(out["text"], r"^held by {{OWNER_FIRST}} since \w{3} \w{3} \d+ \d+:\d\d [AP]M \w+: disk cleanup$")
+        self.assertEqual(out["queued_waiting"], ["rt-old"])
+        self.assertEqual(sorted(out["live_workers"]), ["rt-live0", "rt-live1"])
+
+    def test_tell_running_steers_live_workers_and_off_steers_them_again(self) -> None:
+        write_ledger(*self.live, self.queued("rt-old", 173))
+        code, out = self.hold("on", "tell_running=1")
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(t for t, _ in self.steers), ["rt-live0", "rt-live1"])
+        self.assertIn("Never edit system/config/router.yaml", self.steers[0][1])
+        self.steers.clear()
+        # rt-live1 finishes before the hold lifts: no steer (it would start a continuation).
+        def finish(payload):
+            ledger.find_task(payload, "rt-live1").update(status="done")
+        ledger.locked_mutation(finish)
+        code, out = self.hold("off")
+        self.assertEqual(code, 0)
+        self.assertEqual([t for t, _ in self.steers], ["rt-live0"])
+        self.assertIn("switchboard hold lifted by {{OWNER_FIRST}}", self.steers[0][1])
+        self.assertEqual(out["release"], "inline")
+        self.assertEqual(self.launched, ["rt-old"])   # the queue starts at once
+        self.assertIsNone(dispatch.owner_hold())
+
+    def test_tell_records_a_worker_told_another_way(self) -> None:
+        write_ledger(*self.live)
+        self.assertEqual(self.hold("tell", "task_id=rt-live0")[0], 2)   # no hold: refused
+        self.hold("on")
+        code, out = self.hold("tell", "task_id=rt-live0")
+        self.assertEqual((code, out["told"]), (0, ["rt-live0"]))
+        self.hold("off", "no_release=1")
+        self.assertEqual([t for t, _ in self.steers], ["rt-live0"])
+
+    def test_a_worker_can_neither_set_nor_lift_the_hold(self) -> None:
+        # The incident: a worker put a hold back. Workers ask CoS instead.
+        with patch.dict(os.environ, {"SWITCHBOARD_WORKER_TASK_ID": "rt-aaaaaaaaaaaa"}):
+            code, out = self.hold("on")
+            self.assertEqual((code, out["status"]), (2, "rejected"))
+            self.assertIsNone(dispatch.owner_hold())
+            self.assertEqual(self.hold("status")[0], 0)   # reading it is fine
+        self.hold("on")
+        with patch.dict(os.environ, {"SWITCHBOARD_WORKER_TASK_ID": "rt-aaaaaaaaaaaa"}):
+            self.assertEqual(self.hold("off")[0], 2)
+        self.assertIsNotNone(dispatch.owner_hold())
+
+    def test_the_launch_claim_requeues_a_row_the_hold_caught_late(self) -> None:
+        # The hold went on after release_queued's check but before launch(): the claim,
+        # which every launch path shares, puts the row back.
+        write_ledger(*self.live, self.queued("rt-late", 5))
+        self.hold("on")
+        self.assertIsNone(dispatch.claim_launch("rt-late"))
+        row = ledger.find_task(ledger.load_payload(), "rt-late")
+        self.assertEqual(row["status"], "queued")
+        self.assertTrue(row["summary"].startswith("waiting on the switchboard hold"))
+        through = {**self.queued("rt-repair", 5), "through_hold": True}
+        write_ledger(*self.live, through)
+        self.assertEqual(dispatch.claim_launch("rt-repair")["status"], "routing")
+
+    def test_the_notice_is_never_an_owner_answer(self) -> None:
+        # Code review: a same-task steer marks the worker's open question answered, ends its
+        # owner wait and closes its ruling to-do. The hold notice must do none of that.
+        live = {**self.live[0], "workspace_ref": "workspace:42", "agent": "claude"}
+        write_ledger(live)
+        sent = []
+        with patch.object(dispatch, "cmux_agent_message", side_effect=lambda ref, text, sender: sent.append((ref, text, sender))
+                          or {"ok": True}), \
+                patch.object(dispatch, "mark_worker_question_answered") as answered, \
+                patch.object(dispatch, "end_owner_wait_on_steer") as ended, \
+                patch.object(dispatch, "note_owner_action_steer") as noted:
+            result = SwitchboardHoldTests.real_notice("rt-live0", "hold text")
+        self.assertEqual(result["status"], "delivered")
+        self.assertEqual(sent[0][0], "workspace:42")
+        self.assertIn("not the owner's words", sent[0][1])
+        self.assertNotIn("the owner's words follow", sent[0][1])
+        answered.assert_not_called(); ended.assert_not_called(); noted.assert_not_called()
+        done = {**live, "status": "done"}
+        write_ledger(done)
+        self.assertEqual(SwitchboardHoldTests.real_notice("rt-live0", "x")["status"], "skipped")
+
+    def test_on_refuses_a_blank_reason(self) -> None:
+        code, out = self.hold("on", "reason= ")
+        self.assertEqual((code, out["status"]), (2, "rejected"))
+        self.assertIsNone(dispatch.owner_hold())
+
+    def test_cli_wiring(self) -> None:
+        parser_help = io.StringIO()
+        with redirect_stdout(parser_help), self.assertRaises(SystemExit):
+            with patch.object(sys, "argv", ["dispatch.py", "hold", "on", "--help"]):
+                dispatch.main()
+        self.assertIn("--reason", parser_help.getvalue())
+        self.assertIn("--tell-running", parser_help.getvalue())
+        router = (SCRIPTS / "router-dispatch.sh").read_text(encoding="utf-8")
+        self.assertIn('dispatch_args+=(--through-hold)', router)
+
+
+SwitchboardHoldTests.real_notice = staticmethod(dispatch.hold_notice)
+
+
+def dispatch_hold_file() -> Path:
+    return dispatch.dispatch_hold.hold_path(dispatch.STATE_DIR)
 
 
 class CapacityReportTests(unittest.TestCase):
@@ -5512,6 +6847,16 @@ class CapacityReportTests(unittest.TestCase):
         self.memory["swap_used_gb"] = 30.0
         self.assertFalse(dispatch.capacity_tick({**dispatch.DEFAULTS, "swap_alert_gb": 0})["reported"])
         self.assertEqual(self.alerts, [])
+
+    def test_a_timeout_in_the_same_clock_step_as_a_quiet_tick_is_still_counted(self) -> None:
+        # Python 3.12 on Windows reads the clock in ~15 ms steps, so the quiet tick and the note can
+        # read one value. Wrong impl: the note carries the tick's own stamp and the window drops it.
+        fixed = dispatch.now()
+        with patch.object(dispatch, "now", lambda: fixed):
+            dispatch.capacity_tick(dispatch.DEFAULTS)
+            dispatch.note_cmux_timeout("rt-slow", "new-workspace", 60)
+            outcome = dispatch.capacity_tick(dispatch.DEFAULTS)
+        self.assertEqual(outcome["cmux_timeouts"], 1)
 
     def test_launch_cmux_timeout_is_reported_once_as_settled_and_carried_through_a_quiet_window(self) -> None:
         dispatch.capacity_tick(dispatch.DEFAULTS)   # a quiet tick first, so "since" is set
@@ -5906,6 +7251,13 @@ class QueuedSteerDeliveryTests(unittest.TestCase):
         self.assertTrue(all(e.get("delivered_at") for e in self.queue()))
         dispatch.deliver_queued_steers(self.TID)
         self.assertEqual(len(self.messages), 2, "a delivered steer is never sent twice")
+
+    def test_a_queued_steer_names_when_the_owner_wrote_it(self) -> None:
+        # A steer queued at 10 AM and delivered at 3 PM must not read "Sent 3 PM".
+        write_ledger(self.row("active", 300))
+        queued = dispatch.owner_time.label_iso(self.queue()[0]["queued_at"])
+        dispatch.deliver_queued_steers(self.TID)
+        self.assertIn(f"Sent {queued}.", self.messages[0][1])
 
     def test_not_started_worker_keeps_the_queue(self) -> None:
         # Wrong impl: sends to a session that has not registered (lost) or to a routing row's tab.
@@ -6511,14 +7863,15 @@ class ConflictGraceTests(HermeticRepo):
         self.clock = started + timedelta(seconds=601)
         self.assertEqual(dispatch.expire_conflict_windows(dispatch.config())["failed"], ["rt-wt"])
 
-    def test_a_row_capped_on_the_limit_or_with_the_kill_switch_on_lapses_as_usual(self) -> None:
+    def test_a_capped_row_holds_its_window_and_with_the_kill_switch_on_it_lapses_as_usual(self) -> None:
         self.finish()
         self.hold_report()
         start = datetime.now(timezone.utc)
         ledger.locked_mutation(lambda p: ledger.find_task(p, "rt-wt").update(
             usage_limit={"error_at": iso(start), "resets_at": iso(start), "capped": True}))
         self.clock = start + timedelta(seconds=601)
-        self.assertEqual(dispatch.conflict_window_paused(self.row()), "", "a capped row is the owner's")
+        self.assertEqual(dispatch.conflict_window_paused(self.row()), "usage limit",
+                         "past the cap CoS decides and the sweep resumes it by default")
         ledger.locked_mutation(lambda p: ledger.find_task(p, "rt-wt")["usage_limit"].update(capped=False))
         self.assertEqual(dispatch.conflict_window_paused(self.row()), "usage limit")
         with patch.dict(os.environ, {"SWITCHBOARD_LIMIT_RESUME": "off"}):
@@ -8436,13 +9789,14 @@ class LimitResumeTests(HermeticRepo):
         self.assertEqual(dispatch.limit_reset_wake(payload, cfg), [], "no limit, no hold")
         dispatch.write_usage_limit_stamp({"resets_at": iso(self.now + timedelta(minutes=40))})
         self.assertEqual(dispatch.limit_reset_wake(payload, cfg),
-                         ["usage-limit-reset:rt-wt", "usage-limit-reset:rt-next"], "a capped row is the owner's")
+                         ["usage-limit-reset:rt-wt", "usage-limit-reset:rt-capped", "usage-limit-reset:rt-next"],
+                         "a capped row holds too: the sweep resumes it by default")
         self.assertEqual(dispatch.limit_reset_wake(payload, {**cfg, "keep_awake_limit_window_minutes": 0}), [])
         dispatch.write_usage_limit_stamp({"resets_at": iso(self.now + timedelta(hours=3))})
         self.assertEqual(dispatch.limit_reset_wake(payload, cfg), [], "a far reset lets the machine sleep")
         # Just past the reset: the paused row still waits on its resume; the queued row is free to launch.
         dispatch.write_usage_limit_stamp({"resets_at": iso(self.now - timedelta(minutes=10))})
-        self.assertEqual(dispatch.limit_reset_wake(payload, cfg), ["usage-limit-reset:rt-wt"])
+        self.assertEqual(dispatch.limit_reset_wake(payload, cfg), ["usage-limit-reset:rt-wt", "usage-limit-reset:rt-capped"])
         dispatch.write_usage_limit_stamp({"resets_at": iso(self.now - timedelta(minutes=90))})
         self.assertEqual(dispatch.limit_reset_wake(payload, cfg), [], "bounded after the reset")
         with patch.dict(os.environ, {"SWITCHBOARD_LIMIT_RESUME": "off"}):
@@ -8513,17 +9867,25 @@ class LimitResumeTests(HermeticRepo):
         self.assertIn("stopped at the context limit", dispatch.resume_note(row, self.path, self.branch))
         self.assertEqual((self.path / "a.md").read_text(), "half-done\n")
         self.assertEqual(len(self.told), 1)
-        # The second attempt stops at the context limit too: CoS hears, nothing relaunches.
+        # The second attempt stops at the context limit too: CoS gets the cap decision, nothing relaunches yet.
         self.transcript(self.S2, self.context_error(self.now - timedelta(minutes=4)), folder="C--b")
         self.agents[self.S2] = {"state": "Idle", "state_ts": 1.0, "workspace_id": "w-43", "title": "worker"}
         second = {**row, "status": "active", "session_id": self.S2, "thread_id": self.S2, "worktree": str(self.path),
                   "branch": self.branch, "workspace_ref": "workspace:43"}
         write_ledger(second)
         result = dispatch.handle_limits(dispatch.DEFAULTS)
-        self.assertEqual([r["task_id"] for r in result["context_told"]], ["rt-wt"])
+        self.assertEqual([r["task_id"] for r in result["capped"]], ["rt-wt"])
         self.assertEqual(self.row()["status"], "active")
-        dispatch.handle_limits(dispatch.DEFAULTS)
-        self.assertEqual(len(self.told), 2, "told once per stop")
+        self.assertIn("⚖️ Cap decision for CoS", self.told[1])
+        self.assertIn("cap-decide --task-id rt-wt resume", self.told[1])
+        with patch.object(dispatch, "CAP_DEFAULT_MIN_GAP", timedelta(hours=1)):
+            dispatch.handle_limits(dispatch.DEFAULTS)
+        self.assertEqual(len(self.told), 2, "asked once per stop")
+        self.assertEqual(self.row()["status"], "active", "CoS gets one sweep to decide")
+        with patch.object(dispatch, "CAP_DEFAULT_MIN_GAP", timedelta(0)):
+            result = dispatch.handle_limits(dispatch.DEFAULTS)
+        self.assertEqual([r["by"] for r in result["context_restarted"]], ["default"])
+        self.assertEqual(self.row()["status"], "queued", "no decision within a sweep: restarted on its checkout by default")
 
     def test_other_api_errors_and_a_session_that_moved_on_are_not_limits(self) -> None:
         dns = {"type": "assistant", "timestamp": iso(self.now), "isApiErrorMessage": True, "apiError": "server_error",
@@ -8569,14 +9931,22 @@ class LimitResumeTests(HermeticRepo):
         self.assertEqual(len(self.told), 1, "one resume line for the window")
         self.assertEqual(json.loads(dispatch.USAGE_LIMIT_STAMP.read_text())["resumed"], ["rt-a", "rt-b"])
 
-    def test_resumes_stop_after_two_in_a_row_and_cos_hears(self) -> None:
+    def test_past_two_resumes_in_a_row_cos_decides_then_the_sweep_resumes_by_default(self) -> None:
         self.transcript(self.S1, self.usage_error(self.now - timedelta(minutes=10), self.now - timedelta(minutes=5)))
         write_ledger(self.limited_row("rt-wt", self.S1, self.now - timedelta(hours=3), "workspace:40", usage_streak=2))
-        result = dispatch.handle_limits(dispatch.DEFAULTS)
+        with patch.object(dispatch, "CAP_DEFAULT_MIN_GAP", timedelta(hours=1)):
+            result = dispatch.handle_limits(dispatch.DEFAULTS)
         self.assertEqual([c["task_id"] for c in result["capped"]], ["rt-wt"])
-        self.assertIn("left for the owner", self.row()["paused"])
-        self.assertEqual(self.sent, [])
+        self.assertIn("CoS decides", self.row()["paused"])
+        self.assertNotIn("owner", self.row()["paused"])
+        self.assertEqual(self.sent, [], "the first tick past the reset gives CoS one sweep")
         self.assertIn("again right after 2 automatic resumes", self.told[0])
+        self.assertIn("Decide now without asking the owner", self.told[0])
+        with patch.object(dispatch, "CAP_DEFAULT_MIN_GAP", timedelta(0)):
+            result = dispatch.handle_limits(dispatch.DEFAULTS)
+        self.assertEqual(result["resumed"], ["rt-wt"])
+        self.assertEqual(result["cap_default"], [{"task_id": "rt-wt", "did": "resumed in place"}])
+        self.assertEqual(self.row()["limit_cap"]["decided_by"], "sweep default")
 
     def test_two_quiet_rows_never_resume_together_and_launches_wait_for_them(self) -> None:
         resets = self.now - timedelta(minutes=5)
@@ -8602,6 +9972,198 @@ class LimitResumeTests(HermeticRepo):
         write_ledger(self.limited_row("rt-wt", self.S1, self.now - timedelta(hours=3), "workspace:40"), heir)
         dispatch.handle_limits(dispatch.DEFAULTS)
         self.assertEqual(self.sent, [])
+
+    # --- cap decisions ---
+
+    def cap_decide(self, *argv: str) -> tuple[int, dict]:
+        ns = argparse.Namespace(task_id="rt-wt", origin="cos", brief="", choice=argv[0])
+        if len(argv) > 1:
+            ns.brief = argv[1]
+        return dispatch.run_captured(dispatch.command_cap_decide, ns)
+
+    def capped_usage_row(self, resets: datetime) -> None:
+        self.transcript(self.S1, self.usage_error(self.now - timedelta(hours=2), resets))
+        write_ledger(self.limited_row("rt-wt", self.S1, self.now - timedelta(hours=3), "workspace:40", usage_streak=2,
+                                      prompt="Workstream: switchboard-maintenance\nRebuild the backup index and test it."))
+        with patch.object(dispatch, "CAP_DEFAULT_MIN_GAP", timedelta(hours=1)):
+            dispatch.handle_limits(dispatch.DEFAULTS)
+
+    def test_the_cap_ask_names_the_work_and_both_commands_and_asks_once(self) -> None:
+        self.capped_usage_row(self.now + timedelta(hours=1))
+        self.assertEqual(len(self.told), 1)
+        ask = self.told[0]
+        self.assertTrue(ask.startswith("[ROUTER REPORT] ⚖️ Cap decision for CoS"))
+        self.assertIn("It was working on: Rebuild the backup index and test it.", ask)
+        self.assertIn("dispatch.py cap-decide --task-id rt-wt resume", ask)
+        self.assertIn("dispatch.py cap-decide --task-id rt-wt narrow --brief", ask)
+        self.assertNotIn("Workstream:", ask, "the directive line is not what it was doing")
+        dispatch.handle_limits(dispatch.DEFAULTS)
+        self.assertEqual(len(self.told), 1, "one ask per stop")
+        self.assertEqual(self.row()["limit_cap"]["kind"], "usage")
+
+    def test_an_ask_that_did_not_reach_cos_is_sent_again(self) -> None:
+        with patch.object(dispatch, "tell_cos_direct", lambda text: self.told.append(text) or {"ok": False}):
+            self.capped_usage_row(self.now + timedelta(hours=1))
+        self.assertFalse(self.row()["limit_cap"]["told"])
+        dispatch.handle_limits(dispatch.DEFAULTS)
+        self.assertEqual(len(self.told), 2)
+        self.assertTrue(self.row()["limit_cap"]["told"])
+
+    def test_a_row_capped_before_caps_went_to_cos_is_asked_now(self) -> None:
+        self.transcript(self.S1, self.usage_error(self.now - timedelta(hours=2), self.now + timedelta(hours=1)))
+        error_at = (self.now - timedelta(hours=2)).isoformat(timespec="seconds")
+        write_ledger(self.limited_row("rt-wt", self.S1, self.now - timedelta(hours=3), "workspace:40", usage_streak=2,
+                                      usage_limit={"error_at": error_at, "resets_at": iso(self.now + timedelta(hours=1)),
+                                                   "capped": True}))
+        dispatch.handle_limits(dispatch.DEFAULTS)
+        self.assertEqual(len(self.told), 1)
+        self.assertIn("Cap decision for CoS", self.told[0])
+
+    def test_cos_resume_before_the_reset_waits_for_it_then_resumes_at_once(self) -> None:
+        self.capped_usage_row(self.now + timedelta(hours=1))
+        code, out = self.cap_decide("resume")
+        self.assertEqual((code, out["ok"], out["acted_now"]), (0, True, False))
+        self.assertIn("after the limit resets", out["message"])
+        self.assertEqual(self.row()["limit_cap"]["decided_by"], "cos:cos")
+        self.assertEqual(self.sent, [])
+        code, again = self.cap_decide("narrow", "only the index, skip the tests")
+        self.assertEqual(code, 1)
+        self.assertIn("already decided", again["reason"])
+
+    def test_cos_resume_after_the_reset_resumes_in_place_now(self) -> None:
+        self.capped_usage_row(self.now - timedelta(minutes=5))
+        self.assertEqual(self.sent, [], "the first due tick only waits")
+        code, out = self.cap_decide("resume")
+        self.assertEqual((code, out["acted_now"]), (0, True))
+        self.assertEqual([ref for ref, _ in self.sent], ["workspace:40"])
+        self.assertNotIn("usage_limit", self.row())
+        self.assertEqual(self.row()["usage_streak"], 3, "the next stop asks CoS again")
+
+    def test_cos_resume_on_a_context_cap_restarts_on_the_checkout(self) -> None:
+        self.transcript(self.S1, self.context_error(self.now - timedelta(minutes=5)))
+        write_ledger(self.limited_row("rt-wt", self.S1, self.now - timedelta(hours=3), "workspace:40", context_restarts=1))
+        with patch.object(dispatch, "CAP_DEFAULT_MIN_GAP", timedelta(hours=1)):
+            dispatch.handle_limits(dispatch.DEFAULTS)
+            self.assertEqual(self.row()["status"], "active")
+            code, out = self.cap_decide("resume")
+        self.assertEqual((code, out["acted_now"]), (0, True))
+        self.assertEqual((self.row()["status"], self.row()["context_restarts"]), ("queued", 2))
+
+    def test_cos_narrow_lands_the_edits_starts_a_continuation_and_retires_the_row(self) -> None:
+        self.capped_usage_row(self.now + timedelta(hours=1))
+        dispatched: list[argparse.Namespace] = []
+
+        def fake_dispatch(ns):
+            dispatched.append(ns)
+            print(json.dumps({"task_id": "rt-cont", "status": "queued", "message": "queued rt-cont"}))
+            return 0
+        with patch.object(dispatch, "land_partial", lambda task, status: {"landed": True, "commit": "abc1234", "changes": 3}), \
+                patch.object(dispatch, "command_dispatch", fake_dispatch):
+            code, out = self.cap_decide("narrow", "Rebuild only the backup index; leave the tests to a later task.")
+        self.assertEqual((code, out["ok"], out["continuation"]), (0, True, "rt-cont"))
+        self.assertEqual(self.closed, ["workspace:40"], "the stopped tab closes before anything lands")
+        ns = dispatched[0]
+        self.assertEqual(ns.continuation_of, "rt-wt")
+        self.assertIsNone(ns.steer_resume, "a cold start: the old session is the one that kept stopping")
+        self.assertIn("Rebuild only the backup index", ns.prompt[0])
+        self.assertIn("landed on main as abc1234", ns.prompt[0])
+        row = self.row()
+        self.assertEqual((row["status"], row["superseded_by"], row["limit_cap"]["choice"]), ("cancelled", "rt-cont", "narrow"))
+        self.assertTrue(row["report_delivered"], "no duplicate report for a retired row")
+        self.assertNotIn("usage_limit", row)
+
+    def test_narrow_with_unlanded_edits_points_the_continuation_at_the_checkout(self) -> None:
+        self.capped_usage_row(self.now + timedelta(hours=1))
+        prompts: list[str] = []
+
+        def fake_dispatch(ns):
+            prompts.append(ns.prompt[0])
+            print(json.dumps({"task_id": "rt-cont", "status": "queued"}))
+            return 0
+        with patch.object(dispatch, "land_partial", lambda task, status: {"landed": False, "reason": "a.py does not parse"}), \
+                patch.object(dispatch, "command_dispatch", fake_dispatch):
+            self.assertEqual(self.cap_decide("narrow", "Rebuild only the backup index; leave the tests.")[0], 0)
+        self.assertIn("did not land on main (a.py does not parse)", prompts[0])
+        self.assertIn(str(self.path), prompts[0])
+
+    def test_narrow_refuses_a_placeholder_brief_and_a_failed_dispatch_keeps_the_row(self) -> None:
+        self.capped_usage_row(self.now + timedelta(hours=1))
+        self.assertEqual(self.cap_decide("narrow", "<the narrower brief>")[0], 2)
+        with patch.object(dispatch, "land_partial", lambda task, status: {"landed": True, "commit": "abc", "changes": 0}), \
+                patch.object(dispatch, "command_dispatch", lambda ns: print(json.dumps({"status": "failed", "reason": "x"})) or 1):
+            code, out = self.cap_decide("narrow", "Rebuild only the backup index; leave the tests.")
+        self.assertEqual((code, out["ok"]), (1, False))
+        self.assertEqual(self.row()["status"], "active")
+
+    def test_cap_decide_refuses_a_row_without_an_open_cap_and_a_resume_under_the_kill_switch(self) -> None:
+        write_ledger(self.limited_row("rt-wt", self.S1, self.now - timedelta(hours=3), "workspace:40"))
+        code, out = self.cap_decide("resume")
+        self.assertEqual(code, 1)
+        self.assertIn("no open cap decision", out["reason"])
+        self.capped_usage_row(self.now + timedelta(hours=1))
+        with patch.dict(os.environ, {"SWITCHBOARD_LIMIT_RESUME": "off"}):
+            code, out = self.cap_decide("resume")
+        self.assertEqual(code, 1)
+        self.assertIn("SWITCHBOARD_LIMIT_RESUME is off", out["reason"])
+        self.assertFalse(self.row()["limit_cap"].get("choice"))
+
+    def test_a_capped_row_gets_no_idle_nudge_unless_its_kill_switch_is_on(self) -> None:
+        cap = {"kind": "context", "attempt_id": "rt-wt.a1.aaa", "error_at": "e", "told": True}
+        row = self.limited_row("rt-wt", self.S1, self.now - timedelta(hours=3), "workspace:40", limit_cap=cap)
+        self.assertTrue(dispatch.cap_pending(row))
+        self.assertFalse(dispatch.cap_pending({**row, "attempt_id": "rt-wt.a2.bbb"}), "a cap belongs to one attempt")
+        write_ledger(row)
+        with patch.object(dispatch, "tab_idle", lambda ref: True), patch.object(ledger, "git_state", lambda t: "open"):
+            self.assertEqual(dispatch.nudge_idle(dispatch.DEFAULTS)["resumed"], [], "the cap step owns it")
+        # Review finding: with only the network switch off, nothing would resume a network cap.
+        network = {**row, "limit_cap": {**cap, "kind": "network"}}
+        self.assertTrue(dispatch.cap_handled(network))
+        with patch.dict(os.environ, {"SWITCHBOARD_NETWORK_RESUME": "off"}):
+            self.assertFalse(dispatch.cap_handled(network), "back to the idle nudge")
+            self.assertTrue(dispatch.cap_handled(row), "a context cap still belongs to handle_limits")
+        with patch.dict(os.environ, {"SWITCHBOARD_LIMIT_RESUME": "off"}):
+            self.assertFalse(dispatch.cap_handled(row))
+
+    def test_the_first_due_tick_never_takes_the_default_even_with_no_gap(self) -> None:
+        self.capped_usage_row(self.now - timedelta(minutes=5))   # the cap's first tick is already past the reset
+        self.assertTrue(self.row()["limit_cap"].get("due_seen_at"))
+        self.assertEqual(self.sent, [], "due_seen_at alone holds the default back")
+        self.assertEqual(len(self.told), 1, "asked and due in one tick: one ask")
+
+    def test_an_ask_sent_before_the_reset_goes_again_when_the_cap_falls_due(self) -> None:
+        # CoS is usually stopped on the same account-wide limit when the first ask arrives.
+        self.capped_usage_row(self.now - timedelta(minutes=5))
+        ledger.locked_mutation(lambda p: ledger.find_task(p, "rt-wt")["limit_cap"].update(
+            due_seen_at=None, told_at=iso(self.now - timedelta(hours=2))))
+        with patch.object(dispatch, "CAP_DEFAULT_MIN_GAP", timedelta(hours=1)):
+            dispatch.handle_limits(dispatch.DEFAULTS)
+        self.assertEqual(len(self.told), 2)
+        self.assertIn("cap-decide --task-id rt-wt resume", self.told[1])
+        self.assertIn("the limit reset at", self.told[1])
+        self.assertEqual(self.sent, [])
+
+    def test_narrow_refuses_when_the_row_changed_under_it(self) -> None:
+        self.capped_usage_row(self.now + timedelta(hours=1))
+
+        def racing_dispatch(ns):
+            # A sweep tick restarted the row on its checkout while CoS was narrowing it.
+            ledger.locked_mutation(lambda p: ledger.find_task(p, "rt-wt").update(attempt_id="rt-wt.a2.bbb"))
+            print(json.dumps({"task_id": "rt-cont", "status": "queued"}))
+            return 0
+        with patch.object(dispatch, "land_partial", lambda task, status: {"landed": True, "commit": "abc", "changes": 0}), \
+                patch.object(dispatch, "command_dispatch", racing_dispatch):
+            code, out = self.cap_decide("narrow", "Rebuild only the backup index; leave the tests.")
+        self.assertEqual((code, out["ok"]), (1, False))
+        self.assertIn("was not retired", out["reason"])
+
+    def test_cap_decide_holds_the_limits_lock_and_handlers_inside_it_do_not_deadlock(self) -> None:
+        self.capped_usage_row(self.now - timedelta(minutes=5))
+        depth: list[int] = []
+        real = dispatch._handle_limits
+        with patch.object(dispatch, "_handle_limits", lambda cfg: depth.append(dispatch._LIMITS_LOCK_DEPTH[0]) or real(cfg)):
+            self.assertEqual(self.cap_decide("resume")[1]["acted_now"], True)
+        self.assertEqual(depth, [2], "the handler ran inside cap-decide's lock")
+        self.assertEqual(dispatch._LIMITS_LOCK_DEPTH[0], 0)
 
     def test_the_kill_switch_turns_it_off(self) -> None:
         self.transcript(self.S1, self.usage_error(self.now, self.now + timedelta(hours=1)))
@@ -8780,12 +10342,41 @@ class NetworkStopTests(HermeticRepo):
         self.told.clear()
         capped = {"attempt_id": "rt-wt.a1.aaa", "count": dispatch.MAX_NETWORK_RESUMES, "last_at": iso(self.now - timedelta(hours=2))}
         write_ledger(self.stopped_row(network_resumes=capped))
-        self.assertEqual([c["task_id"] for c in self.run_once()["capped"]], ["rt-wt"])
-        self.run_once()
+        with patch.object(dispatch, "CAP_DEFAULT_MIN_GAP", timedelta(hours=1)):
+            self.assertEqual([c["task_id"] for c in self.run_once()["capped"]], ["rt-wt"])
+            self.run_once()
         self.assertEqual(self.messages, [])
-        self.assertEqual(len(self.told), 1, "told once per stop")
+        self.assertEqual(len(self.told), 1, "asked once per stop")
         self.assertIn(f"after {dispatch.MAX_NETWORK_RESUMES} automatic resumes", self.told[0])
-        self.assertFalse(dispatch.network_owned(self.row()), "past the cap the wedge flag may speak again")
+        self.assertIn("⚖️ Cap decision for CoS", self.told[0])
+        self.assertTrue(dispatch.network_owned(self.row()), "past the cap the sweep still owns it")
+        with patch.object(dispatch, "CAP_DEFAULT_MIN_GAP", timedelta(0)):
+            self.assertEqual(self.run_once()["cap_default"], ["rt-wt"])
+        self.assertEqual(len(self.messages), 1, "one continue line by default")
+
+    def test_a_stop_that_outlasts_its_decided_resume_is_asked_again_not_resent(self) -> None:
+        # Review finding: the decision stayed true while error_at was unchanged, so an ambiguous
+        # send that started no turn was resent every backoff window with no end.
+        self.api["up"] = True
+        self.transcript(self.S1, self.error_record(self.now - timedelta(minutes=10)))
+        capped = {"attempt_id": "rt-wt.a1.aaa", "count": dispatch.MAX_NETWORK_RESUMES, "last_at": iso(self.now - timedelta(hours=2))}
+        write_ledger(self.stopped_row(network_resumes=capped))
+        with patch.object(dispatch, "CAP_DEFAULT_MIN_GAP", timedelta(hours=1)):
+            self.run_once()
+        error_at = self.row()["limit_cap"]["error_at"]
+        ledger.locked_mutation(lambda p: ledger.find_task(p, "rt-wt")["limit_cap"].update(choice="resume", decided_by="cos:cos"))
+        self.assertEqual(self.run_once()["resumed"], ["rt-wt"])
+        self.assertEqual(len(self.messages), 1)
+        self.assertEqual(self.row()["network_resumes"]["last_error_at"], error_at)
+        self.assertEqual(self.run_once().get("backoff"), ["rt-wt"], "the same stop inside the backoff: nothing resent")
+        told = len(self.told)
+        spent = {**self.row()["network_resumes"], "last_at": iso(self.now - timedelta(hours=1))}
+        ledger.locked_mutation(lambda p: ledger.find_task(p, "rt-wt").update(network_resumes=spent))
+        with patch.object(dispatch, "CAP_DEFAULT_MIN_GAP", timedelta(hours=1)):
+            self.run_once()
+        self.assertEqual(len(self.messages), 1, "never resent on the old decision")
+        self.assertFalse(self.row()["limit_cap"].get("choice"), "the cap is open again")
+        self.assertIn("⚖️ Cap decision for CoS", self.told[told])
 
     def test_a_new_attempt_starts_its_own_count(self) -> None:
         self.api["up"] = True
@@ -8902,13 +10493,11 @@ class NetworkStopTests(HermeticRepo):
             self.assertFalse(dispatch.network_owned(row))
         self.assertIn("network_stop", ledger.ATTEMPT_SCOPED, "a new attempt never inherits the mark")
 
-    def test_the_fourth_resume_keeps_the_row_until_cos_hears_the_cap(self) -> None:
+    def test_past_the_fourth_resume_the_sweep_keeps_the_row(self) -> None:
         stop = {"error_at": "e1", "text": "API Error", "code": "ENOTFOUND"}
         spent = {"attempt_id": "rt-wt.a1.aaa", "count": dispatch.MAX_NETWORK_RESUMES}
         self.assertTrue(dispatch.network_owned(self.stopped_row(network_stop=stop, network_resumes=spent)),
-                        "no idle nudge right behind the last resume")
-        self.assertFalse(dispatch.network_owned(self.stopped_row(network_stop=stop,
-                                                                 network_resumes={**spent, "capped_told": "e1"})))
+                        "no idle nudge: CoS decides, and the sweep resumes it by default")
 
     def test_a_live_retry_or_a_spinner_on_screen_is_not_a_stop(self) -> None:
         import usage_limits
@@ -8990,6 +10579,38 @@ class UsageLimitParseTests(unittest.TestCase):
         import usage_limits
         found = usage_limits.classify_record(self.record("Claude AI usage limit reached|1794200000"))
         self.assertEqual(found["resets_at"], datetime(2026, 11, 9, 9, 48, 3, tzinfo=timezone.utc))
+
+    def grace_transcript(self, *notices: str) -> Path:
+        """The rt-7ba64c748b09 shape: a normal assistant turn, then system notices only."""
+        folder = Path(tempfile.mkdtemp())
+        path = folder / "s.jsonl"
+        lines = [{"type": "user", "timestamp": "2026-12-09T05:39:46Z", "message": {"role": "user", "content": "go"}},
+                 {"type": "assistant", "timestamp": "2026-12-09T05:40:05Z",
+                  "message": {"role": "assistant", "content": [{"type": "text", "text": "working"}]}}]
+        for n, text in enumerate(notices):
+            lines.append({"type": "system", "subtype": "informational", "level": "notice", "content": text,
+                          "timestamp": f"2026-12-09T0{5 + 2 * n}:40:07Z", "isSidechain": False})
+        path.write_text("\n".join(json.dumps(line) for line in lines) + "\n", encoding="utf-8")
+        return path
+
+    def test_a_grace_allowance_notice_is_a_usage_limit_with_its_reset(self) -> None:
+        import usage_limits
+        found = usage_limits.classify_transcript(
+            self.grace_transcript("Usage limit reached · set to continue automatically at 11pm"))
+        self.assertEqual(found["kind"], "usage")
+        self.assertEqual(found["limit_type"], "grace")
+        self.assertEqual(found["resets_at"], datetime(2026, 12, 9, 7, 0, tzinfo=timezone.utc))
+
+    def test_a_reset_notice_or_a_later_turn_clears_the_grace_limit(self) -> None:
+        import usage_limits
+        self.assertIsNone(usage_limits.classify_transcript(self.grace_transcript(
+            "Usage limit reached · set to continue automatically at 11pm", "Usage limit reset · Continuing automatically")))
+        self.assertIsNone(usage_limits.classify_transcript(self.grace_transcript("Conversation compacted")))
+        path = self.grace_transcript("Usage limit reached · set to continue automatically at 11pm")
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"type": "user", "timestamp": "2026-12-09T07:01:37Z",
+                                     "message": {"role": "user", "content": "continue"}}) + "\n")
+        self.assertIsNone(usage_limits.classify_transcript(path))
 
 
 
@@ -9079,6 +10700,20 @@ class FinishedRowSteerTests(SteerFixture):
         self.assertEqual(sorted(t["id"] for t in tasks), sorted([self.PARENT, child_id]))
         queued = ledger.find_task(ledger.load_payload(), child_id)["pending_steers"]
         self.assertEqual([e["text"] for e in queued], ["Stop, record and finish."])
+
+    def test_continuation_answers_the_parents_open_questions(self) -> None:
+        # rt-0e76a278cda6: a steer on a finished or blocked row starts a continuation that
+        # carries the answer, yet the parent's ask-cos questions stayed live on the phone inbox for days.
+        write_ledger(self.finished(worker_questions=[
+            {"id": "q1", "asked_at": iso(datetime.now(timezone.utc) - timedelta(hours=3)), "answered": False},
+            {"id": "q2", "asked_at": iso(datetime.now(timezone.utc) - timedelta(hours=2)), "answered": False}]))
+        with patch("owner_action_capture.spawn_sync", lambda *a, **k: None):
+            code, first = self.run_steer("q2 answer: (b), and q1 is moot.")
+        self.assertEqual((code, first["status"]), (0, "routed"), first)
+        questions = ledger.find_task(ledger.load_payload(), self.PARENT)["worker_questions"]
+        self.assertTrue(all(q["answered"] for q in questions), questions)
+        self.assertTrue(questions[1]["answer"].startswith(f"Continued as {first['task_id']}: q2 answer: (b)"))
+        self.assertTrue(questions[0]["answer"].startswith("Answered by the steer that answered q2"))
 
     def test_live_continuation_with_a_thread_gets_the_message(self) -> None:
         write_ledger(self.finished(), self.child("rt-c0ffee000001", "active", thread_id="T-child",
@@ -9287,6 +10922,19 @@ class ForkLaunchTests(unittest.TestCase):
             not_planned = {**task, "steer_resume": {"resume": False, "session_id": self.PARENT_SID}}
             self.assertEqual(dispatch.launch_fork_source(not_planned, "claude", False), "")
 
+    def test_worker_times_carry_their_zone_with_pt_alongside(self) -> None:
+        # A worker that reads 17:56 UTC as 5:56 PM PT is eight hours off; it is 9:56 AM PT.
+        launched = datetime(2026, 11, 30, 17, 56, 20, tzinfo=timezone.utc)
+        with patch.dict(os.environ, {"SWITCHBOARD_TZ": ""}):
+            clause = dispatch.clock_clause("/repo", launched)
+            steer = dispatch.steer_message("rt-x", "cos", "Do fix 2.", now=launched)
+        self.assertIn("this prompt was written Mon 2026-11-30 9:56 AM PT (17:56 UTC)", clause)
+        self.assertIn("python3 /repo/system/scripts/owner_time.py now", clause)
+        self.assertIn("`TZ=America/Los_Angeles date` prints UTC", clause)
+        self.assertNotIn("5:56 PM", clause)
+        self.assertTrue(steer.startswith("Same-task steer for rt-x from cos (the owner's words follow)."))
+        self.assertIn("Sent Mon 2026-11-30 9:56 AM PT (17:56 UTC).\n\nDo fix 2.", steer)
+
     def test_resumed_seed_names_the_new_ids_and_fences_the_old_ones(self) -> None:
         task = {**self.ROW, "origin": "cos", "continuation_of": "rt-000000000101",
                 "prompt": "Steer on rt-000000000101 (example-notes), continued because that row is done:\n\nApply option a.",
@@ -9304,6 +10952,7 @@ class ForkLaunchTests(unittest.TestCase):
         self.assertIn("ask-cos.sh --task-id rt-c0ffee000001", seed)
         self.assertIn(full.as_posix(), seed)
         self.assertIn("Apply option a.", seed)
+        self.assertIn("- Clock: this prompt was written ", seed)
         self.assertNotIn(self.PARENT_SID, seed, "the seed never points the worker back at the parent session")
         unlanded_plan = {**task["steer_resume"], "work": "worktree", "parent_branch": "task/rt-000000000101"}
         unlanded = dispatch.resumed_launch_prompt({**task, "steer_resume": unlanded_plan},
@@ -9438,6 +11087,224 @@ class RecordOnlySteerTests(HermeticRepo):
         self.assertIn("steer not recorded: ledger lock timeout", result["message"])
         self.assertFalse(self.row()["worker_questions"][0]["answered"])
         self.assertEqual((self.noted, self.retired, self.dispatched), ([], [], []))
+
+    # CoS records a ruling on a finished row with --record-only. The line is written into
+    # main's CONTEXT.md and committed seconds later. A live worker of the same workstream,
+    # whose branch also changed that CONTEXT.md, runs finish in that gap: the fresh uncommitted line read as the worker's own stray
+    # write, and the landing is refused. Wrong impls: write the line outside the
+    # landing lock; register it as switchboard's own write only after a failed commit; report
+    # a failed commit when a landing already committed the same bytes.
+
+    REL = "workstreams/switchboard-maintenance/CONTEXT.md"
+
+    def _live_worker_on_the_same_context(self) -> dict:
+        body = "# Switchboard Maintenance\n\nStatus: active\n\n## Notes\n" + "".join(f"- note {n}\n" for n in range(1, 9))
+        self.ctx.write_text(body)
+        self._git("add", "--", "workstreams")
+        self._git("commit", "-q", "-m", "ctx notes")
+        self._git("reset", "-q", "--hard", "main", cwd=self.path)
+        wt_ctx = self.path / self.REL
+        wt_ctx.write_text(wt_ctx.read_text().replace("Status: active\n", "Status: active\nWorker line from the branch.\n"))
+        live = self.worker_row(status="active")
+        write_ledger(live, self.worker_row(id="rt-old", status="done", finished_at=iso(datetime.now(timezone.utc)),
+                                           worktree="", branch="", thread_id="T-old"))
+        return live
+
+    def _assert_both_lines_landed_clean(self) -> None:
+        committed = self._git("show", f"main:{self.REL}")
+        self.assertIn("Worker line from the branch.", committed)
+        self.assertIn("`rt-old` · ", committed)
+        self.assertEqual(self._git("status", "--porcelain", "--", "workstreams").strip(), "")
+        self.assertFalse(dispatch.owner_tabs.is_own_write(self.repo, self.REL))
+
+    def test_a_record_only_ruling_is_written_and_committed_under_the_landing_lock(self) -> None:
+        live = self._live_worker_on_the_same_context()
+        held_during_write: list[bool] = []
+        real_record = dispatch.record_decision
+
+        def probe(*args, **kwargs):
+            outcome = real_record(*args, **kwargs)
+            with dispatch.landing_lock(blocking=False) as free:   # what a finish would get right now
+                held_during_write.append(not free)
+            return outcome
+        with patch.object(dispatch, "record_decision", probe), \
+                patch("owner_action_capture.spawn_sync", lambda *a, **k: None):
+            code, result = self.steer("Example ruling: option (a).", tid="rt-old")
+        self.assertEqual((code, result["status"]), (0, "recorded"), result)
+        self.assertTrue(result["context"]["committed"], result)
+        self.assertEqual(held_during_write, [True], "a finish could have run between the write and the commit")
+        with dispatch.landing_lock(blocking=False) as free:
+            self.assertTrue(free, "the lock is released once the ruling is committed")
+        landed = dispatch.finish_branch(live)
+        self.assertTrue(landed["landed"], landed)
+        self.assertNotIn("stray_writes", landed)
+        self._assert_both_lines_landed_clean()
+
+    def test_a_landing_inside_the_commit_gap_takes_the_ruling_instead_of_refusing_it(self) -> None:
+        # The fallback when the lock wait ran out: a finish that runs after the write and
+        # before the commit treats the line as switchboard's own write and commits it.
+        import private_identifiers
+        live = self._live_worker_on_the_same_context()
+        old = self.row("rt-old")
+        self.assertTrue(dispatch.record_decision(old, "Example ruling: option (a).", self.repo, "the owner")["recorded"])
+        landed: dict = {}
+        real_redact = private_identifiers.redact_files
+
+        def finish_in_the_gap(root, rels):
+            landed.update(dispatch.finish_branch(live))
+            return real_redact(root, rels)
+        with patch.object(private_identifiers, "redact_files", finish_in_the_gap):
+            commit = dispatch.owner_tabs.commit_written_paths(self.repo, [self.REL], "rt-old: the owner's decision recorded")
+        self.assertTrue(landed.get("landed"), landed)
+        self.assertNotIn("stray_writes", landed)
+        self.assertEqual(landed.get("preserved_paths"), [self.REL])
+        self.assertEqual((commit["committed"], commit.get("already_committed")), (True, True), commit)
+        self._assert_both_lines_landed_clean()
+
+class BraveSteerAndAllowGrantTests(QueuedSteerDeliveryTests):
+    """rt-35e2b67933be. A CoS steer once told a worker started without
+    --chrome to open a link in Brave; it fell back to DevTools and raised an Allow dialog the owner never agreed to.
+    Wrong impls: deliver a Brave steer to a worker with no signed-in line; refuse it for a signed-in worker or for a
+    negated mention; write an Allow grant for any yes, for a no, or for a question that is not an Allow ask; send a
+    bare "allow" answer to the permission dialog path."""
+
+    ALLOW_Q = {"id": "q1", "question": "The admin dashboard needs your Brave. Brave will show its remote debugging "
+                                       "Allow dialog: will you click Allow?",
+               "options": ["Click Allow in Brave's remote debugging dialog now", "Skip the dashboard check"],
+               "allow_ask": True, "answered": False}
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.state = tempfile.TemporaryDirectory()
+        self.addCleanup(self.state.cleanup)
+        env = patch.dict(os.environ, {"SWITCHBOARD_OWNER_BROWSER_STATE": self.state.name, "SWITCHBOARD_MACHINE": "INVENTED"})
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("SWITCHBOARD_WORKER_TASK_ID", None)  # CoS runs the steer; a worker never grants itself
+        for p in [patch.object(dispatch, "note_owner_action_steer", lambda *a, **k: None),
+                  patch("owner_action_capture.spawn_sync", lambda *a, **k: None),
+                  patch.object(dispatch, "command_permission_steer",
+                               side_effect=AssertionError("an Allow answer never presses a permission dialog"))]:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def steer(self, text: str) -> tuple[int, dict]:
+        args = argparse.Namespace(prompt=[text], origin="cos", task_id=self.TID, no_fallback_dispatch=False)
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            code = dispatch.command_steer(args)
+        return code, json.loads(out.getvalue().strip().splitlines()[-1])
+
+    def grant(self) -> dict | None:
+        import owner_browser
+        return owner_browser.take_grant(self.TID)
+
+    def test_a_steer_sending_a_worker_with_no_signed_in_line_to_brave_is_refused(self) -> None:
+        write_ledger({**self.row("active", 30), "pending_steers": []})
+        for text in ("{{OWNER_FIRST}} is signed in now. Open https://dash.cloudflare.com/x in Brave and check the DNS row.",
+                     "Use Claude in Chrome for the MDBList page.", "Read it with chrome-devtools-owner."):
+            code, result = self.steer(text)
+            self.assertEqual((code, result["status"]), (2, "rejected"), text)
+            self.assertIn("Browser: signed-in", result["reason"])
+        self.assertEqual(self.messages, [], "nothing reached the worker")
+        code, result = self.steer("Do not open anything in Brave; use the Cloudflare API instead.")
+        self.assertEqual((code, result["status"]), (0, "delivered"), result)
+
+    def test_a_signed_in_worker_takes_the_brave_steer(self) -> None:
+        write_ledger({**self.row("active", 30), "pending_steers": [],
+                      "prompt": "Workstream: launch-notes\nBrowser: signed-in the owner's Cloudflare dashboard\n\nFix DNS."})
+        code, result = self.steer("Open https://dash.cloudflare.com in Brave and check the DNS row.")
+        self.assertEqual((code, result["status"]), (0, "delivered"), result)
+
+    def test_a_yes_to_the_allow_question_writes_one_grant(self) -> None:
+        write_ledger({**self.row("active", 30), "pending_steers": [], "worker_questions": [dict(self.ALLOW_Q)]})
+        code, result = self.steer("{{OWNER_FIRST}} says yes, he will click Allow now.")
+        self.assertEqual((code, result["status"], result["allow_grant"]), (0, "delivered", True), result)
+        self.assertIn("Allow grant", result["message"])
+        grant = self.grant()
+        self.assertIn("he will click Allow", grant["words"])
+        self.assertIsNone(self.grant(), "one grant, one attach")
+
+    def test_an_option_letter_answers_by_its_option(self) -> None:
+        write_ledger({**self.row("active", 30), "pending_steers": [], "worker_questions": [dict(self.ALLOW_Q)]})
+        self.assertFalse(self.steer("b")[1]["allow_grant"])
+        self.assertIsNone(self.grant())
+        write_ledger({**self.row("active", 30), "pending_steers": [], "worker_questions": [dict(self.ALLOW_Q)]})
+        self.assertTrue(self.steer("a")[1]["allow_grant"])
+
+    def test_a_no_or_another_question_writes_no_grant(self) -> None:
+        write_ledger({**self.row("active", 30), "pending_steers": [], "worker_questions": [dict(self.ALLOW_Q)]})
+        self.assertFalse(self.steer("No, not now: skip the dashboard check.")[1]["allow_grant"])
+        other = {"id": "q2", "question": "Ship the DNS fix tonight?", "options": ["Yes", "Wait"], "answered": False}
+        write_ledger({**self.row("active", 30), "pending_steers": [], "worker_questions": [other]})
+        self.assertFalse(self.steer("yes")[1]["allow_grant"])
+        self.assertIsNone(self.grant())
+
+    def test_brave_detection_reads_the_clause_not_just_the_words(self) -> None:
+        # code review, rt-35e2b67933be: false positives block real steers, false negatives let Brave steers through.
+        sent_to_brave = ["Don't use the API, open it in Brave", "Never mind the API; open it in Brave",
+                         "no, open it in Brave please", "Do not use the agent profile, use Brave",
+                         "Open the dashboard in my Brave", "Switch to Claude in Chrome for the MDBList page",
+                         "{{OWNER_FIRST}} is signed in now. Open https://dash.cloudflare.com/x?y=1 in Brave."]
+        not_to_brave = ["fix the chrome-devtools-owner proxy bug in owner_browser.py",
+                        "Skip claude-in-chrome; it is not needed", "Use Claude in Chrome? No, the API is fine",
+                        "Open it in the agent profile, never in Brave", "Check the docs on Brave Search API pricing",
+                        "Check the page on brave.com", "open the preview in Chrome", "Check it in headless Chrome",
+                        "Brave uses too much memory, skip the screenshot"]
+        for text in sent_to_brave:
+            self.assertTrue(dispatch.steer_opens_brave(text), text)
+        for text in not_to_brave:
+            self.assertFalse(dispatch.steer_opens_brave(text), text)
+
+    def test_only_a_real_yes_reads_as_one(self) -> None:
+        allow_a = {"options": ["Click Allow in Brave's remote debugging dialog now", "Skip the dashboard check"]}
+        allow_b = {"options": ["Skip the dashboard check", "Click Allow in Brave's remote debugging dialog now"]}
+        no_allow_b = {"options": ["Click Allow now", "Don't click Allow; use the API"]}
+        yes = [(allow_a, "yes"), (allow_a, "a"), (allow_a, "(a)"), (allow_a, "a)"), (allow_b, "b."),
+               (allow_a, "{{OWNER_FIRST}} says yes, he will click Allow now."), (allow_a, "{{OWNER_FIRST}}: yes"), (allow_a, "approved"),
+               (allow_a, "allow"), (allow_a, "OK, go ahead")]
+        no = [(allow_b, "b) do not allow"), (allow_b, "b no"), (allow_a, "A firm no from {{OWNER_FIRST}}: use the API"),
+              (no_allow_b, "ok go with b"), (allow_a, "Go with the API instead"),
+              (allow_a, "I'd rather you go another way"), (allow_a, "Fine, use the API"), (allow_a, "OK use option b"),
+              (allow_a, "b"), (allow_a, "no"), (allow_a, "yes but wait until 5"), (allow_a, "not now")]
+        for question, text in yes:
+            self.assertTrue(dispatch.allow_yes(question, text), text)
+        for question, text in no:
+            self.assertFalse(dispatch.allow_yes(question, text), text)
+
+    def test_a_refused_steer_writes_no_grant(self) -> None:
+        write_ledger({**self.row("active", 30), "pending_steers": [], "worker_questions": [dict(self.ALLOW_Q)]})
+        self.replies.append({"ok": False, "reason": "workspace not found"})
+        code, result = self.steer("yes")
+        self.assertFalse(result.get("delivered"), result)
+        self.assertIsNone(self.grant(), "no grant while the yes never reached the worker")
+
+    def test_a_queued_yes_writes_the_grant_and_says_so(self) -> None:
+        write_ledger({**self.row("routing", 1), "pending_steers": [], "worker_questions": [dict(self.ALLOW_Q)],
+                      "thread_id": None, "workspace_ref": None})
+        with patch.object(dispatch, "spawn_steer_delivery", lambda *a, **k: None):
+            code, result = self.steer("yes")
+        self.assertEqual((result["status"], result["allow_grant"]), ("steer-queued", True), result)
+        self.assertIsNotNone(self.grant())
+
+    def test_a_bare_allow_after_a_newer_permission_prompt_goes_to_the_permission_path(self) -> None:
+        question = {**self.ALLOW_Q, "asked_at": "2026-12-06T20:00:00Z"}
+        write_ledger({**self.row("active", 30), "pending_steers": [], "worker_questions": [question]})
+        with patch.object(dispatch, "permission_relayed_since", lambda row, since: True), \
+                patch.object(dispatch, "command_permission_steer", return_value=0) as pressed:
+            dispatch.command_steer(argparse.Namespace(prompt=["allow"], origin="cos", task_id=self.TID,
+                                                      no_fallback_dispatch=False))
+        pressed.assert_called_once()
+        self.assertIsNone(self.grant())
+
+    def test_a_bare_allow_answers_the_allow_question_not_a_permission_dialog(self) -> None:
+        question = {**self.ALLOW_Q, "asked_at": "2026-12-06T20:00:00Z"}
+        write_ledger({**self.row("active", 30), "pending_steers": [], "worker_questions": [question]})
+        with patch.object(dispatch, "permission_relayed_since", lambda row, since: False):
+            code, result = self.steer("allow")
+        self.assertEqual((code, result["status"], result["allow_grant"]), (0, "delivered", True), result)
+        self.assertIsNotNone(self.grant())
+
 
 class OwnerWaitEndsWhenTheWorkerRunsAgainTests(QueuedSteerDeliveryTests):
     """the switchboard port worker parked
@@ -9635,6 +11502,563 @@ class OwnerWaitEndsWhenTheWorkerRunsAgainTests(QueuedSteerDeliveryTests):
         row = self.ledger_cli("heartbeat", "--task-id", self.TID, "--thread-id", self.SID)
         self.assertNotIn("needs_ruling", row)
         self.assertEqual(row["owner_wait_ended_by"], "heartbeat")
+
+
+
+class OwnerWaitFreesSlotTests(QueueHarness):
+    """Only 2 of 3 workers were running: one worker had sat idle for an hour waiting on
+    the owner to restart an app, held one of three Windows slots, and four tasks queued
+    behind it. A worker parked on the owner and idle for owner_wait_free_slot_minutes stops
+    counting toward the cap; one that is still doing something keeps its slot. Wrong impls:
+    count every live row; free a row the moment it parks; free a row whose turn is still in
+    flight, whose transcript just moved, or whose background command is still running; end
+    the row or drop its wait (the owner's answer must still resume it as a steer)."""
+
+    PARKED = "11111111-2222-3333-4444-555555555555"
+
+    def setUp(self) -> None:
+        super().setUp()
+        dispatch._SLOT_DEFER_CACHE.clear()
+        self.addCleanup(dispatch._SLOT_DEFER_CACHE.clear)
+        now = datetime.now(timezone.utc)
+        self.parked = {"id": "rt-parked", "status": "active", "origin": "cos", "workstream": "example-topic",
+                       "prompt": "sync", "attempt": 1, "attempt_id": "rt-parked.a1.aaa", "worker_id": "worker-cccccccccccc",
+                       "worktree": str(TMP / "wt-parked"), "thread_id": self.PARKED, "agent": "claude",
+                       "created_at": iso(now - timedelta(hours=1)), "updated_at": iso(now - timedelta(minutes=15)),
+                       "heartbeat_at": iso(now - timedelta(minutes=16)), "needs_ruling": True,
+                       "needs_ruling_at": iso(now - timedelta(minutes=15)),
+                       "summary": "waiting on the owner: please start the sync app"}
+        self.liveness = {"idle_since": now - timedelta(minutes=15), "activity_at": now - timedelta(minutes=15)}
+        self.background: list[str] = []
+        agents = {t["thread_id"]: {"state": "Idle"} for t in self.live}
+        agents[self.PARKED] = {"state": "Idle"}
+        for p in [patch.object(ledger, "live_agents", return_value=agents),
+                  patch.object(dispatch, "claude_liveness", lambda sid: self.liveness),
+                  patch.object(dispatch, "claude_background_pending", lambda sid, since: list(self.background))]:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def full(self, **parked) -> None:
+        """Two busy workers plus the parked one fill a cap of 3; one task waits in the queue."""
+        write_ledger(*self.live, {**self.parked, **parked}, self.queued("rt-next", 40))
+
+    def test_parked_idle_worker_frees_its_slot_and_the_queued_task_starts(self) -> None:
+        self.full()
+        result = self.release()
+        self.assertEqual(self.launched, ["rt-next"], result)
+        self.assertEqual(result["slots_freed"][0]["task_id"], "rt-parked")
+        self.assertIn("waiting on the owner and idle 15m", result["slots_freed"][0]["why"])
+        row = ledger.find_task(ledger.load_payload(), "rt-parked")
+        self.assertEqual((row["status"], row["needs_ruling"]), ("active", True), "the parked worker is left as it was")
+        self.assertEqual(row["summary"], self.parked["summary"])
+
+    def test_a_fresh_park_still_holds_its_slot(self) -> None:
+        self.full(needs_ruling_at=iso(datetime.now(timezone.utc) - timedelta(minutes=4)))
+        result = self.release()
+        self.assertEqual(self.launched, [])
+        self.assertEqual(result["held"][0]["waiting_on"], "capacity")
+        self.assertIn("3 workers are already running", self.row_summary("rt-next"))
+
+    def test_a_turn_in_flight_holds_its_slot(self) -> None:
+        self.liveness = {"idle_since": None, "activity_at": datetime.now(timezone.utc) - timedelta(minutes=30)}
+        self.full()
+        self.release()
+        self.assertEqual(self.launched, [], "a long foreground command keeps the worker counted")
+
+    def test_a_running_background_command_holds_its_slot(self) -> None:
+        self.background = ["bx0q76ax8"]
+        self.full()
+        self.release()
+        self.assertEqual(self.launched, [])
+
+    def test_recent_transcript_activity_holds_its_slot(self) -> None:
+        self.liveness = {"idle_since": datetime.now(timezone.utc) - timedelta(minutes=15),
+                         "activity_at": datetime.now(timezone.utc) - timedelta(minutes=2)}
+        self.full()
+        self.release()
+        self.assertEqual(self.launched, [], "a sub-agent or background output write is work")
+
+    def test_an_undelivered_steer_holds_its_slot(self) -> None:
+        self.full(pending_steers=[{"id": "st-1", "text": "the sync app is running again", "queued_at": ledger.now_iso()}])
+        self.release()
+        self.assertEqual(self.launched, [], "the answer is on its way in")
+
+    def test_unreadable_transcript_holds_its_slot(self) -> None:
+        self.liveness = None
+        self.full()
+        self.release()
+        self.assertEqual(self.launched, [])
+
+    def test_zero_minutes_turns_the_rule_off(self) -> None:
+        self.full()
+        self.release({**self.CAP, "owner_wait_free_slot_minutes": 0})
+        self.assertEqual(self.launched, [])
+
+    def test_queued_line_says_the_parked_worker_holds_no_slot(self) -> None:
+        busy = {**self.live[0], "id": "rt-live9", "thread_id": "T-live9", "attempt_id": "rt-live9.a1.aaa"}
+        agents = {t["thread_id"]: {"state": "Idle"} for t in [*self.live, busy]} | {self.PARKED: {"state": "Idle"}}
+        with patch.object(ledger, "live_agents", return_value=agents):
+            write_ledger(*self.live, busy, self.parked, self.queued("rt-next", 40))
+            self.release()
+        self.assertEqual(self.launched, [])
+        self.assertIn("3 workers are already running", self.row_summary("rt-next"))
+        self.assertIn("1 more waits on the owner and holds no slot", self.row_summary("rt-next"))
+
+    def test_a_fresh_dispatch_launches_past_the_parked_worker(self) -> None:
+        write_ledger(*self.live, self.parked)
+        code, result = self.dispatch_fresh()
+        self.assertEqual((code, result["status"]), (0, "routed"), result)
+        self.assertEqual(self.launched, ["rt-fresh"])
+
+    def test_the_owners_answer_makes_it_count_again(self) -> None:
+        write_ledger(*self.live, self.parked)
+        counted, parked = dispatch.slot_workers(ledger.load_payload(), self.CAP)
+        self.assertEqual(([t["id"] for t in counted], [t["id"] for t in parked]), (["rt-live0", "rt-live1"], ["rt-parked"]))
+
+        def answer(payload):
+            ledger.end_owner_wait(ledger.find_task(payload, "rt-parked"), by="steer", stamp=ledger.now_iso())
+        ledger.locked_mutation(answer)
+        counted, parked = dispatch.slot_workers(ledger.load_payload(), self.CAP)
+        self.assertEqual((len(counted), parked), (3, []), "a resumed worker is counted again at once")
+
+    def test_another_agent_frees_on_an_old_idle_stamp_only(self) -> None:
+        old = (datetime.now(timezone.utc) - timedelta(minutes=20)).timestamp()
+        row = {**self.parked, "thread_id": "T-amp", "agent": "amp"}
+        self.assertTrue(dispatch.slot_deferred(row, self.CAP, {"T-amp": {"state": "Idle", "state_ts": old}}))
+        dispatch._SLOT_DEFER_CACHE.clear()
+        self.assertIsNone(dispatch.slot_deferred(row, self.CAP, {"T-amp": {"state": "Running", "state_ts": old}}))
+        dispatch._SLOT_DEFER_CACHE.clear()
+        fresh = (datetime.now(timezone.utc) - timedelta(minutes=2)).timestamp()
+        self.assertIsNone(dispatch.slot_deferred(row, self.CAP, {"T-amp": {"state": "Idle", "state_ts": fresh}}))
+        dispatch._SLOT_DEFER_CACHE.clear()
+        beat = iso(datetime.now(timezone.utc) - timedelta(minutes=2))
+        self.assertIsNone(dispatch.slot_deferred({**row, "heartbeat_at": beat}, self.CAP, {"T-amp": {"state": "Idle", "state_ts": old}}))
+
+    def test_a_landing_conflict_or_usage_limit_holds_its_slot(self) -> None:
+        self.full(landing={"state": "conflict"})
+        self.release()
+        self.assertEqual(self.launched, [])
+        dispatch._SLOT_DEFER_CACHE.clear()
+        self.full(usage_limit={"at": ledger.now_iso()})
+        self.release()
+        self.assertEqual(self.launched, [])
+
+    def test_a_summary_only_wait_is_timed_from_updated_at(self) -> None:
+        row = {k: v for k, v in self.parked.items() if k not in {"needs_ruling", "needs_ruling_at"}}
+        self.assertTrue(dispatch.slot_deferred(row, self.CAP), "updated 15 minutes ago")
+        dispatch._SLOT_DEFER_CACHE.clear()
+        self.assertIsNone(dispatch.slot_deferred({**row, "updated_at": ledger.now_iso()}, self.CAP))
+
+    def test_a_failing_slot_check_keeps_the_row_counted_and_the_sweep_going(self) -> None:
+        self.full()
+        with patch.object(dispatch, "claude_liveness", side_effect=OSError("folder vanished mid-walk")):
+            result = self.release()
+        self.assertEqual(self.launched, [], "unreadable evidence keeps the slot")
+        self.assertEqual(result["held"][0]["waiting_on"], "capacity")
+
+    def test_the_memory_floor_still_counts_the_parked_process(self) -> None:
+        # Only the parked worker is live: it holds no slot, but its process still holds memory,
+        # so the floor of 1 does not wave the launch through a memory hold.
+        write_ledger({**self.parked}, self.queued("rt-next", 40))
+        seen: list[int | None] = []
+
+        def hold(cfg, memory=None, live=None):
+            seen.append(live)
+            return "memory commit is at 95%" if live is not None and live >= 1 else ""
+        with patch.object(dispatch, "commit_hold_reason", side_effect=hold):
+            result = self.release({**self.CAP, "memory_hold_floor_workers": 1})
+        self.assertEqual(self.launched, [])
+        self.assertEqual(result["held"][0]["waiting_on"], "memory")
+        self.assertIn(1, seen)
+
+    def test_capacity_snapshot_counts_every_process_and_names_the_parked(self) -> None:
+        write_ledger(*self.live, self.parked)
+        with patch.object(dispatch, "_on_windows", return_value=False):
+            snap = dispatch.capacity_snapshot(self.CAP)
+        self.assertEqual((snap["workers"], snap["parked"]), (3, 1))
+
+    def row_summary(self, task_id: str) -> str:
+        return str(ledger.find_task(ledger.load_payload(), task_id).get("summary") or "")
+
+
+class ClaudeBackgroundPendingTests(unittest.TestCase):
+    """The transcript scan behind "a worker running a long command keeps its slot": a
+    background command counts until its <task-notification> arrives."""
+
+    SID = "11111111-2222-3333-4444-555555555555"
+
+    def transcript(self, *records: dict) -> Path:
+        path = TMP / f"bg-{self._testMethodName}.jsonl"
+        path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+        return path
+
+    @staticmethod
+    def started(task_id: str, at: datetime, **extra) -> dict:
+        return {"type": "user", "timestamp": iso(at), **extra, "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_1",
+             "content": f"Command running in background with ID: {task_id}. Output is being written to: C:\\x\\{task_id}.output"}]}}
+
+    @staticmethod
+    def ended(task_id: str, at: datetime) -> dict:
+        return {"type": "queue-operation", "operation": "enqueue", "timestamp": iso(at),
+                "content": f"<task-notification>\n<task-id>{task_id}</task-id>\n<status>completed</status>"}
+
+    def pending(self, path: Path, since: datetime) -> list[str]:
+        with patch.object(dispatch, "claude_transcript_path", return_value=path):
+            return dispatch.claude_background_pending(self.SID, since)
+
+    def test_started_without_a_notice_is_pending_and_a_finished_one_is_not(self) -> None:
+        at = datetime.now(timezone.utc) - timedelta(minutes=30)
+        path = self.transcript(self.started("bdone", at), self.started("brun", at + timedelta(minutes=1)),
+                               self.ended("bdone", at + timedelta(minutes=5)))
+        self.assertEqual(self.pending(path, at - timedelta(hours=2)), ["brun"])
+
+    def test_old_starts_sidechains_and_assistant_prose_do_not_count(self) -> None:
+        at = datetime.now(timezone.utc)
+        prose = {"type": "assistant", "timestamp": iso(at), "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "Command running in background with ID: bprose."}]}}
+        echoed = {"type": "user", "timestamp": iso(at), "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_2",
+             "content": "other.jsonl\nrunning in background with ID: becho. Output is being written to: C:\\y"}]}}
+        path = self.transcript(self.started("bold", at - timedelta(hours=3)), self.started("bside", at, isSidechain=True),
+                               prose, echoed)
+        self.assertEqual(self.pending(path, at - timedelta(hours=2)), [], "a grep that prints another start line starts nothing")
+
+    def test_no_transcript_is_nothing_pending(self) -> None:
+        self.assertEqual(self.pending(None, datetime.now(timezone.utc)), [])
+
+    def test_a_background_sub_agent_is_pending_until_its_notice(self) -> None:
+        at = datetime.now(timezone.utc) - timedelta(minutes=30)
+        agent = {"type": "user", "timestamp": iso(at), "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_3", "content": [
+                {"type": "text", "text": "Async agent launched successfully. (internal metadata)\nagentId: a6e6e2fbdb7b7 (internal ID)"}]}]}}
+        path = self.transcript(agent)
+        self.assertEqual(self.pending(path, at - timedelta(hours=2)), ["a6e6e2fbdb7b7"])
+        path = self.transcript(agent, self.ended("a6e6e2fbdb7b7", at + timedelta(minutes=20)))
+        self.assertEqual(self.pending(path, at - timedelta(hours=2)), [])
+
+    def test_only_a_completion_notice_ends_a_task(self) -> None:
+        at = datetime.now(timezone.utc) - timedelta(minutes=30)
+        catted = {"type": "user", "timestamp": iso(at), "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_4", "content": "log line <task-id>brun</task-id> from another file"}]}}
+        path = self.transcript(self.started("brun", at), catted)
+        self.assertEqual(self.pending(path, at - timedelta(hours=2)), ["brun"])
+
+
+class ParkedRowFreesSlotTests(OwnerWaitFreesSlotTests):
+    """rt-a760813b3498: a worker asked the owner to save a key (ask-cos.sh q1) and ended its
+    turn on "reply saved in CoS". turn_wait.py did not read that as an ask, so the row never got
+    needs_ruling; slot_deferred read only needs_ruling, and the row held one of three Windows
+    slots for four hours (stale for most of them) while four owner asks queued. Wrong impls:
+    free only needs_ruling rows; free a row with an open question while
+    it still works; free a row whose question was just asked; drop or end the row; tell CoS on
+    every sweep; treat the Browser signed-in line or secondary_to as a reason to keep the slot."""
+
+    def incident(self, **extra) -> dict:
+        now = datetime.now(timezone.utc)
+        row = {k: v for k, v in self.parked.items() if k not in {"needs_ruling", "needs_ruling_at"}}
+        row.update(summary="started", heartbeat_at=iso(now - timedelta(hours=4)), updated_at=iso(now - timedelta(hours=4)),
+                   stale_since=iso(now - timedelta(hours=3, minutes=30)),
+                   prompt="Workstream: example-topic\nBrowser: signed-in Cloudflare dashboard\n\nDo the setup.",
+                   secondary_to={"id": "rt-first", "proven_live": True},
+                   worker_questions=[{"id": "q1", "asked_at": iso(now - timedelta(hours=4, minutes=27)),
+                                      "question": "Save the key, then reply saved.", "delivered": True,
+                                      "answered": False}])
+        self.liveness = {"idle_since": now - timedelta(hours=4), "activity_at": now - timedelta(hours=4)}
+        row.update(extra)
+        return row
+
+    def test_the_incident_row_frees_its_slot_and_the_queue_starts(self) -> None:
+        write_ledger(*self.live, self.incident(), self.queued("rt-next", 40))
+        result = self.release()
+        self.assertEqual(self.launched, ["rt-next"], result)
+        self.assertIn("waiting on the owner (q1 unanswered) and idle", result["slots_freed"][0]["why"])
+        row = ledger.find_task(ledger.load_payload(), "rt-parked")
+        self.assertEqual((row["status"], row["summary"]), ("active", "started"), "the parked row is left as it was")
+
+    def test_an_open_question_alone_frees_the_slot(self) -> None:
+        write_ledger(*self.live, self.incident(stale_since=None), self.queued("rt-next", 40))
+        self.release()
+        self.assertEqual(self.launched, ["rt-next"])
+
+    def test_a_stale_row_with_no_question_frees_the_slot(self) -> None:
+        write_ledger(*self.live, self.incident(worker_questions=[]), self.queued("rt-next", 40))
+        result = self.release()
+        self.assertEqual(self.launched, ["rt-next"])
+        self.assertIn("stopped (no heartbeat, not Running) and idle", result["slots_freed"][0]["why"])
+
+    def test_a_worker_still_working_after_its_question_keeps_its_slot(self) -> None:
+        # ask-cos.sh tells the worker to carry on with its default: that worker is busy.
+        row = self.incident(stale_since=None)
+        self.liveness = {"idle_since": None, "activity_at": datetime.now(timezone.utc) - timedelta(minutes=1)}
+        write_ledger(*self.live, row, self.queued("rt-next", 40))
+        self.release()
+        self.assertEqual(self.launched, [])
+
+    def test_a_question_asked_minutes_ago_keeps_its_slot(self) -> None:
+        now = datetime.now(timezone.utc)
+        row = self.incident(stale_since=None)
+        row["worker_questions"][0]["asked_at"] = iso(now - timedelta(minutes=3))
+        self.liveness = {"idle_since": now - timedelta(minutes=2), "activity_at": now - timedelta(minutes=2)}
+        write_ledger(*self.live, row, self.queued("rt-next", 40))
+        self.release()
+        self.assertEqual(self.launched, [])
+
+    def test_an_answered_question_counts_again(self) -> None:
+        row = self.incident(stale_since=None)
+        row["worker_questions"][0].update(answered=True, answered_at=ledger.now_iso())
+        write_ledger(*self.live, row)
+        counted, parked = dispatch.slot_workers(ledger.load_payload(), self.CAP)
+        self.assertEqual((len(counted), parked), (3, []))
+
+    def test_an_amp_row_marked_stale_with_no_stamp_frees_only_on_an_ended_turn(self) -> None:
+        # wmux keeps no lifecycle stamp: the agent reads state "" with no timestamp. A missing
+        # stamp proves nothing, so the thread's own ended turn is the evidence.
+        row = self.incident(worker_questions=[], thread_id="T-amp", agent="amp")
+        agents = {**{t["thread_id"]: {"state": "Idle"} for t in self.live}, "T-amp": {"state": "", "state_ts": 0}}
+        for ended, launched in ((None, []), (datetime.now(timezone.utc) - timedelta(hours=3), ["rt-next"])):
+            with self.subTest(ended=ended):
+                self.launched.clear()
+                dispatch._SLOT_DEFER_CACHE.clear()
+                with patch.object(ledger, "live_agents", return_value=agents), \
+                        patch.object(dispatch, "thread_idle_since", return_value=ended):
+                    write_ledger(*self.live, row, self.queued("rt-next", 40))
+                    self.release()
+                self.assertEqual(self.launched, launched)
+
+    def test_the_stale_wait_never_restarts_from_updated_at(self) -> None:
+        row = self.incident(worker_questions=[], heartbeat_at=None, started_at=None, updated_at=ledger.now_iso())
+        kind, since, _ = dispatch.slot_park_signal(row)
+        self.assertEqual(kind, "stale")
+        self.assertLess(since, datetime.now(timezone.utc) - timedelta(hours=3))
+
+    def test_the_origin_hears_once_when_a_row_gives_up_its_slot(self) -> None:
+        told: list[tuple[str, str]] = []
+        write_ledger(*self.live, self.incident())
+        with patch.object(dispatch, "notify", lambda tid, text, **k: told.append((tid, text)) or {"delivered": True}):
+            first = dispatch.announce_slot_parks(self.CAP)
+            dispatch._SLOT_DEFER_CACHE.clear()
+            second = dispatch.announce_slot_parks(self.CAP)
+        self.assertEqual(([t["task_id"] for t in first], second), (["rt-parked"], []))
+        self.assertEqual(len(told), 1, told)
+        self.assertIn("holds no worker slot now: waiting on the owner (q1 unanswered)", told[0][1])
+        self.assertIn("answer to q1 still resumes it", told[0][1])
+        row = ledger.find_task(ledger.load_payload(), "rt-parked")
+        self.assertEqual(row["status"], "active")
+        self.assertTrue(row["slot_parked_key"].startswith("question:"))
+
+    # rt-c5e515d479ce: two rows still read "holds no
+    # worker slot now: waiting on the owner (q1 unanswered)" after steers answered both, while capacity counted them and
+    # queued rows waited on them. Wrong impls: keep the line after the answer; clear it while the same question is open;
+    # overwrite a summary the worker wrote since.
+
+    def announced(self) -> None:
+        write_ledger(*self.live, self.incident())
+        with patch.object(dispatch, "notify", lambda tid, text, **k:
+                          ledger.locked_mutation(lambda p: ledger.find_task(p, tid).update(summary=text)) or {}):
+            dispatch.announce_slot_parks(self.CAP)
+        self.assertTrue(ledger.find_task(ledger.load_payload(), "rt-parked")["summary"].startswith("holds no worker slot"))
+
+    def test_a_steer_answer_ends_the_park_line_at_once(self) -> None:
+        self.announced()
+        ledger.locked_mutation(lambda p: ledger.find_task(p, "rt-parked").pop("stale_since"))   # it is working again
+        dispatch.mark_worker_question_answered("rt-parked", "Continued: the key is saved")
+        row = ledger.find_task(ledger.load_payload(), "rt-parked")
+        self.assertEqual(row["summary"], dispatch.SLOT_PARK_RESUMED["steer"])
+        self.assertNotIn("slot_parked_key", row)
+        self.assertEqual(row["slot_park_ended_by"], "steer")
+        dispatch._SLOT_DEFER_CACHE.clear()
+        counted, parked = dispatch.slot_workers(ledger.load_payload(), self.CAP)
+        self.assertIn("rt-parked", [t["id"] for t in counted], "summary and capacity agree: it holds a slot")
+
+    def test_the_sweep_ends_a_park_whose_question_was_answered_another_way(self) -> None:
+        self.announced()
+        def answer(p):
+            row = ledger.find_task(p, "rt-parked")
+            row.pop("stale_since")
+            row["worker_questions"][0].update(answered=True, answered_at=ledger.now_iso(), closed_by="inbox-sweep")
+        ledger.locked_mutation(answer)
+        self.assertEqual(dispatch.end_answered_slot_parks(), ["rt-parked"])
+        row = ledger.find_task(ledger.load_payload(), "rt-parked")
+        self.assertEqual(row["summary"], dispatch.SLOT_PARK_RESUMED["sweep"])
+        self.assertEqual(dispatch.end_answered_slot_parks(), [], "once only")
+
+    def test_an_answered_row_that_is_still_stale_is_told_again_as_stale(self) -> None:
+        self.announced()
+        dispatch.mark_worker_question_answered("rt-parked", "saved")
+        row = ledger.find_task(ledger.load_payload(), "rt-parked")
+        self.assertNotIn("slot_parked_key", row)
+        self.assertEqual(row["summary"], dispatch.SLOT_PARK_RESUMED["other"], "the answered line goes at once")
+        dispatch._SLOT_DEFER_CACHE.clear()
+        told: list[str] = []
+        with patch.object(dispatch, "notify", lambda tid, text, **k: told.append(text) or {}):
+            dispatch.announce_slot_parks(self.CAP)
+        self.assertEqual(len(told), 1)
+        self.assertIn("holds no worker slot now: stopped", told[0])
+        self.assertNotIn("unanswered", told[0])
+
+    def test_an_open_question_keeps_its_park_line(self) -> None:
+        self.announced()
+        self.assertEqual(dispatch.end_answered_slot_parks(), [])
+        self.assertTrue(ledger.find_task(ledger.load_payload(), "rt-parked")["summary"].startswith("holds no worker slot"))
+
+    def test_a_newer_worker_summary_is_left_alone(self) -> None:
+        self.announced()
+        ledger.locked_mutation(lambda p: ledger.find_task(p, "rt-parked").update(summary="building the key now"))
+        dispatch.mark_worker_question_answered("rt-parked", "saved")
+        row = ledger.find_task(ledger.load_payload(), "rt-parked")
+        self.assertEqual(row["summary"], "building the key now")
+        self.assertNotIn("slot_parked_key", row)
+
+    def test_a_row_already_marked_waiting_gets_no_second_line(self) -> None:
+        told: list[str] = []
+        write_ledger(*self.live, self.parked)
+        with patch.object(dispatch, "notify", lambda tid, text, **k: told.append(tid) or {}):
+            self.assertEqual(dispatch.announce_slot_parks(self.CAP), [])
+        self.assertEqual(told, [], "turn_wait.py already sent CoS the ask")
+
+    def test_the_sweep_line_does_not_reset_the_wait(self) -> None:
+        # The notice rewrites summary and updated_at; the row must stay parked after it.
+        write_ledger(*self.live, self.incident())
+
+        def fake_notify(tid, text, **k):
+            ledger.locked_mutation(lambda p: ledger.find_task(p, tid).update(summary=text, updated_at=ledger.now_iso()))
+            return {"delivered": True}
+        with patch.object(dispatch, "notify", fake_notify):
+            dispatch.announce_slot_parks(self.CAP)
+        dispatch._SLOT_DEFER_CACHE.clear()
+        counted, parked = dispatch.slot_workers(ledger.load_payload(), self.CAP)
+        self.assertEqual([t["id"] for t in parked], ["rt-parked"])
+
+
+class ParkedRowSteerTests(SteerFixture):
+    """The owner's answer to a parked worker (rt-a760813b3498, default (a)): a tab that still
+    takes messages resumes in place, no new worker; a tab that refuses the message continues
+    the row as a fork of its session, so the answer is never lost. Wrong impls: always fork
+    (two copies of a live session); report "send it yourself" for a parked row and lose it."""
+
+    SID = "44251fa3-f072-4071-9ee3-bb6075ef7f96"
+
+    def parked_row(self) -> dict:
+        now = datetime.now(timezone.utc)
+        return self.row("active", agent="claude", session_id=self.SID, thread_id=self.SID, worker_id="worker-a0bb2b0e7044",
+                        worktree=str(TMP / "wt-parked-steer"), branch=f"task/{self.PARENT}", finished_at=None,
+                        reaped_at=None, report_delivered=None, started_at=iso(now - timedelta(hours=5)),
+                        heartbeat_at=iso(now - timedelta(hours=4)), stale_since=iso(now - timedelta(hours=3)),
+                        worker_questions=[{"id": "q1", "asked_at": iso(now - timedelta(hours=4)), "delivered": True,
+                                           "answered": False, "question": "Save the key, then reply saved."}])
+
+    def test_a_live_tab_takes_the_answer_in_place(self) -> None:
+        write_ledger(self.parked_row())
+        with patch.object(dispatch, "steer_terminal_row", side_effect=AssertionError("no continuation")):
+            code, result = self.run_steer("saved")
+        self.assertEqual((code, result["status"]), (0, "delivered"))
+        row = ledger.find_task(ledger.load_payload(), self.PARENT)
+        self.assertEqual(row["status"], "active")
+        self.assertTrue(row["worker_questions"][0]["answered"])
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.idle = "waiting on the owner (q1 unanswered) and idle 240m"
+        p = patch.object(dispatch, "slot_deferred", side_effect=lambda row, cfg, *a, **k: self.idle)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def fork(self, reason: str, record_only: bool = False) -> tuple[int, dict, list]:
+        self.message_reply = {"ok": False, "reason": reason}
+        write_ledger(self.parked_row())
+        seen: list[tuple[str, str, str, bool]] = []
+
+        def fake_terminal(args, row, decision, slug, text):
+            seen.append((row["status"], decision["action"], text, bool(getattr(args, "parked_continuation", False))))
+            print(json.dumps({"status": "routed", "task_id": "rt-cont", "message": "continued"}))
+            return 0
+        args = argparse.Namespace(prompt=["saved"], origin="cos", task_id=self.PARENT, no_fallback_dispatch=False,
+                                  record_only=record_only)
+        out = io.StringIO()
+        with patch.object(dispatch, "steer_terminal_row", side_effect=fake_terminal), redirect_stdout(out), \
+                redirect_stderr(io.StringIO()):
+            code = dispatch.command_steer(args)
+        return code, json.loads(out.getvalue().strip().splitlines()[-1]), seen
+
+    def test_a_tab_that_refuses_the_message_continues_as_a_fork(self) -> None:
+        for reason in ("recipient runs no agent that reads messages", "no Claude composer on screen",
+                       "the Claude composer is not fully on screen; refusing to type into an unknown box"):
+            with self.subTest(reason=reason):
+                code, result, seen = self.fork(reason)
+                self.assertEqual((code, result["task_id"]), (0, "rt-cont"))
+                self.assertEqual(len(seen), 1)
+                status, action, text, parked = seen[0]
+                self.assertEqual((status, action, parked), ("blocked", "continuation", True))
+                self.assertIn("The owner answered to q1: saved", text)
+                self.assertIn("Finish its remaining steps", text)
+                row = ledger.find_task(ledger.load_payload(), self.PARENT)
+                self.assertEqual((row["status"], row["report_delivered"]), ("blocked", True))
+                self.assertTrue(row["worker_questions"][0]["answered"])
+
+    def test_the_fork_is_told_to_finish_the_parked_work(self) -> None:
+        task = {"id": "rt-cont", "attempt_id": "rt-cont.a1.aaa", "workstream": "launch-notes", "origin": "cos",
+                "continuation_of": self.PARENT, "session_id": self.SID, "prompt": "The owner answered to q1: saved",
+                "steer_resume": {"resume": True, "from_task": self.PARENT, "work": "worktree", "parked": True,
+                                 "parent_worktree": str(TMP / "wt-parked-steer"), "parent_branch": f"task/{self.PARENT}"}}
+        text = dispatch.resumed_launch_prompt(task, TMP / "wt-cont", "worker-cccccccccccc", TMP / "full.md")
+        self.assertIn("finishes the earlier task's remaining work", text)
+        self.assertNotIn("nothing else from the earlier task", text)
+
+    def test_a_busy_worker_behind_a_full_screen_view_is_not_forked(self) -> None:
+        self.idle = None   # "not fully on screen" also happens to a live Claude in a full-screen view
+        code, result, seen = self.fork("the Claude composer is not fully on screen; refusing to type into an unknown box")
+        self.assertEqual((seen, result["status"]), ([], "message"))
+        self.assertEqual(ledger.find_task(ledger.load_payload(), self.PARENT)["status"], "active")
+
+    def test_a_record_only_steer_never_ends_the_row(self) -> None:
+        code, result, seen = self.fork("recipient runs no agent that reads messages", record_only=True)
+        self.assertEqual(seen, [])
+        self.assertEqual(ledger.find_task(ledger.load_payload(), self.PARENT)["status"], "active")
+
+    def test_a_row_that_cannot_be_ended_starts_nothing_and_keeps_the_question_open(self) -> None:
+        with patch.object(dispatch, "run", return_value=subprocess.CompletedProcess([], 1, "", "locked")):
+            code, result, seen = self.fork("recipient runs no agent that reads messages")
+        self.assertEqual((code, seen), (1, []))
+        row = ledger.find_task(ledger.load_payload(), self.PARENT)
+        self.assertEqual(row["status"], "active")
+        self.assertFalse(row["worker_questions"][0]["answered"])
+
+    def test_a_missing_tab_keeps_the_old_path_and_starts_nothing(self) -> None:
+        # "workspace not found": the sweep relaunches a dead worker; the steer never forks here.
+        self.message_reply = {"ok": False, "reason": "workspace not found"}
+        write_ledger(self.parked_row())
+        with patch.object(dispatch, "steer_terminal_row", side_effect=AssertionError("no continuation")):
+            code, result = self.run_steer("saved")
+        self.assertEqual((result["status"], result["delivered"]), ("message", False))
+        self.assertEqual(ledger.find_task(ledger.load_payload(), self.PARENT)["status"], "active")
+
+    def test_a_refusal_on_a_row_that_is_not_parked_still_tells_the_surface(self) -> None:
+        self.message_reply = {"ok": False, "reason": "unreachable"}
+        row = {k: v for k, v in self.parked_row().items() if k not in {"stale_since", "worker_questions"}}
+        write_ledger(row)
+        with patch.object(dispatch, "steer_terminal_row", side_effect=AssertionError("no continuation")):
+            code, result = self.run_steer("also do X")
+        self.assertEqual((result["status"], result["delivered"]), ("message", False))
+
+
+class TurnWaitIncidentTextTests(unittest.TestCase):
+    """The closing line a worker parked on (rt-a760813b3498) reads as an ask."""
+
+    def test_reply_saved_in_cos_is_an_ask(self) -> None:
+        import turn_wait
+        text = ("I looked once more at 3:45 PM PT and the key still isn't saved. q1 is still waiting in CoS.\n\n"
+                "When you've clicked Copy and run the cmdkey line, reply \"saved\" in CoS. That reply reaches this task, "
+                "and I'll pick up from the scope check.")
+        self.assertTrue(turn_wait.classify(text)["waiting"])
+        for narration in ("Tests pass. Landing now.", "I checked the approval flow and it works.",
+                          "Read the file you have open and fixed the typo.",
+                          "Drafted the Q1 plan; the doc is open in Drive. Export is running in the background.",
+                          "Started the export in the background. q1 is still open in CoS, so I went with the default (a). "
+                          "I will pick this up when it finishes.",
+                          "Kicked off the build; I will reply to CoS with the result when it lands.",
+                          "The runbook now says what to do after you have signed in."):
+            self.assertFalse(turn_wait.classify(narration)["waiting"], narration)
 
 
 if __name__ == "__main__":

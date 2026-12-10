@@ -348,11 +348,96 @@ def archive_on_done(args: argparse.Namespace, root: Path | None = None) -> dict 
     script = root / "system" / "scripts" / "archive-workstream.sh"
     if not script.is_file():
         script = Path(__file__).resolve().parent / "archive-workstream.sh"
-    result = subprocess.run(["bash", str(script), slug], capture_output=True, text=True, check=False,
-                            env={**os.environ, "SWITCHBOARD_DIR": root.as_posix()}, cwd=str(root))
-    if result.returncode:
-        return {"slug": slug, "refused": (result.stderr or result.stdout).strip()[-300:] or f"exit {result.returncode}"}
-    return {"slug": slug, "archived": True, "out": (result.stdout or "").strip()[-300:]}
+    try:
+        timeout = float(os.environ.get("SWITCHBOARD_ARCHIVE_TIMEOUT") or ARCHIVE_TIMEOUT_SECONDS)
+    except ValueError:
+        timeout = ARCHIVE_TIMEOUT_SECONDS
+    rc, out, err = run_bounded(["bash", str(script), slug], timeout,
+                               env={**os.environ, "SWITCHBOARD_DIR": root.as_posix()}, cwd=str(root))
+    if rc is None:
+        lock = root / ".git" / "index.lock"
+        stale = f"; remove the leftover {lock.as_posix()} first" if lock.exists() else ""
+        return {"slug": slug, "refused": f"archive timed out after {timeout:.0f}s and was stopped; the folder may "
+                                         f"have moved without a commit, and a rerun commits it{stale}"}
+    if rc:
+        return {"slug": slug, "refused": (err or out).strip()[-300:] or f"exit {rc}"}
+    return {"slug": slug, "archived": True, "out": (out or "").strip()[-300:]}
+
+
+# A large workstream's archive step once ran past CoS's 300 s tool timeout. The
+# timeout killed this script but not archive-workstream.sh's python child, which kept
+# scanning on main, unseen, with a commit still to come. The archive now has its own
+# bound, well under CoS's, and a timeout stops the whole tree.
+ARCHIVE_TIMEOUT_SECONDS = 120.0
+
+
+def kill_tree(proc: subprocess.Popen) -> None:
+    """Stop `proc` and every process it started. On Windows a plain kill() stops only
+    bash and leaves its python child running."""
+    if os.name == "nt":
+        import no_window
+        try:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, check=False,
+                           timeout=15, **no_window.hidden_kwargs())
+        except subprocess.TimeoutExpired:
+            pass
+    else:
+        import signal
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def run_bounded(cmd: list[str], timeout: float, **kwargs) -> tuple[int | None, str, str]:
+    """(returncode, stdout, stderr), or (None, ...) when `cmd` outlived `timeout` and its
+    whole process tree was stopped."""
+    extra = {} if os.name == "nt" else {"start_new_session": True}
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                            text=True, encoding="utf-8", errors="replace", **extra, **kwargs)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return proc.returncode, out or "", err or ""
+    except subprocess.TimeoutExpired:
+        kill_tree(proc)
+        try:
+            out, err = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            out, err = "", ""
+        return None, out or "", err or ""
+
+
+def publish_sidebar(repo_root: Path, background: bool) -> None:
+    """publish-switchboard-status.sh. It can take over a minute with many tabs (one cmux call
+    per tab), so an owner's close starts it detached after the close and archive instead of
+    waiting on it; the state files it reads are already written. Every other emit keeps
+    the synchronous publish."""
+    cmd = ["bash", str(repo_root / "system" / "scripts" / "publish-switchboard-status.sh")]
+    if background:
+        log = repo_root / ".state" / "logs" / "publish-switchboard-status.log"
+        try:
+            log.parent.mkdir(parents=True, exist_ok=True)
+            if log.exists() and log.stat().st_size > 1_000_000:
+                log.replace(log.with_suffix(".log.1"))   # keep one old copy, never grow without bound
+            import no_window
+            with log.open("a", encoding="utf-8") as handle:
+                subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=handle, stderr=handle, cwd=str(repo_root),
+                                 **no_window.detached_kwargs())
+        except Exception as error:  # noqa: BLE001  (a sidebar refresh never fails a saved close)
+            print(f"[emit-workspace-update] WARNING: background sidebar publish did not start: {error}", file=sys.stderr)
+        return
+    # Through bash: Windows cannot execute a .sh file directly (WinError 193).
+    publish = subprocess.run(cmd, check=False)
+    if publish.returncode != 0:
+        print(
+            f"[emit-workspace-update] WARNING: publish-switchboard-status.sh exited {publish.returncode}; "
+            "the sidebar tile may be stale (state files are up to date)",
+            file=sys.stderr,
+        )
 
 
 def resolve_workspace_ref(repo_root: Path, source: str) -> str:
@@ -747,17 +832,8 @@ def main() -> None:
                 "(repair: python3 system/scripts/rebuild-switchboard-state.py --write)",
                 file=sys.stderr,
             )
-        publish = subprocess.run(
-            # Through bash: Windows cannot execute a .sh file directly (WinError 193).
-            ["bash", str(repo_root / "system" / "scripts" / "publish-switchboard-status.sh")],
-            check=False,
-        )
-        if publish.returncode != 0:
-            print(
-                f"[emit-workspace-update] WARNING: publish-switchboard-status.sh exited {publish.returncode}; "
-                "the sidebar tile may be stale (state files are up to date)",
-                file=sys.stderr,
-            )
+        if not args.close_workspace:
+            publish_sidebar(repo_root, background=False)
 
     # Close logic runs regardless of --skip-refresh: an explicit
     # --close-workspace is a lifecycle contract ("a state update without a
@@ -766,22 +842,27 @@ def main() -> None:
     # must never cancel an explicit --close-workspace.
     if args.close_workspace and args.skip_auto_close:
         print("[emit-workspace-update] --close-workspace overrides --skip-auto-close", file=sys.stderr)
-    if args.close_workspace or not args.skip_auto_close:
-        closed = maybe_close_waiting_workspace(
-            repo_root,
-            args.source,
-            args.status,
-            close_workspace=args.close_workspace,
-            workspace_ref=workspace_ref_to_close,
-        )
-        if args.close_workspace and not closed:
-            raise RuntimeError(f"Failed to close the workspace for {args.source}")
+    try:
+        if args.close_workspace or not args.skip_auto_close:
+            closed = maybe_close_waiting_workspace(
+                repo_root,
+                args.source,
+                args.status,
+                close_workspace=args.close_workspace,
+                workspace_ref=workspace_ref_to_close,
+            )
+            if args.close_workspace and not closed:
+                raise RuntimeError(f"Failed to close the workspace for {args.source}")
 
-    archived = archive_on_done(args)
-    if archived is not None and archived.get("refused"):
-        print(f"[emit-workspace-update] WARNING: {args.source} closed but not archived: {archived['refused']} "
-              f"(repair: bash system/scripts/command-center-action.sh archive {args.source.split(':', 1)[1]})",
-              file=sys.stderr)
+        archived = archive_on_done(args)
+        if archived is not None and archived.get("refused"):
+            print(f"[emit-workspace-update] WARNING: {args.source} closed but not archived: {archived['refused']} "
+                  f"(repair: bash system/scripts/command-center-action.sh archive {args.source.split(':', 1)[1]})",
+                  file=sys.stderr)
+    finally:
+        # The publish deferred from the refresh above runs after a failed close too.
+        if args.close_workspace and not args.skip_refresh:
+            publish_sidebar(repo_root, background=True)
 
     if refresh_failed:
         print(json.dumps({"source": args.source, "saved": True, "refresh_failed": True}))

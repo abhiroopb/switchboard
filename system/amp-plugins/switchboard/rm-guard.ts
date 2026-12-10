@@ -77,7 +77,7 @@ export interface RmAnalysis {
   /** Redirect and `tee` targets (unquoted, unexpanded) with the folder a
    * same-command `cd` left the shell in; filled only when the caller asks
    * (redirectCwds). */
-  redirects?: Array<{ value: string; cwd: string | undefined }>
+  redirects?: Array<{ value: string; cwd: string | undefined; raw?: string; op?: string }>
 }
 
 export type TargetClass = 'temp' | 'switchboard' | 'build' | 'blocked' | 'trash'
@@ -195,7 +195,7 @@ function readWord(s: string, i: number): Word {
         }
         if (d === '$' && s[j + 1] === '(') {
           const k = skipDollarParen(s, j)
-          subs.push({ start: j + 2, end: k - 1 })
+          dollarParenSubs(s, j, k, subs)
           for (let x = j; x < k; x++) push(s[x], x)
           j = k
           continue
@@ -216,7 +216,7 @@ function readWord(s: string, i: number): Word {
     }
     if (c === '$' && s[i + 1] === '(') {
       const k = skipDollarParen(s, i)
-      subs.push({ start: i + 2, end: k - 1 })
+      dollarParenSubs(s, i, k, subs)
       for (let x = i; x < k; x++) push(s[x], x)
       i = k
       continue
@@ -242,19 +242,122 @@ function readWord(s: string, i: number): Word {
   return { kind: 'word', start, end: i, raw: s.slice(start, i), value, map, subs }
 }
 
+/**
+ * The command substitutions of a `$(…)` that runs from `start` (the `$`) to `end` (after its `)`). A `$((…))`
+ * closing on `))` is arithmetic: its comparisons are text, but substitutions inside it still run, so they are
+ * kept (rt-7ad704f9f54e). Anything else is one command substitution.
+ */
+function dollarParenSubs(s: string, start: number, end: number, subs: Word['subs']) {
+  if (s[start + 2] === '(' && s[end - 2] === ')' && parensStayOpen(s, start + 3, end - 2)) arithmeticSubs(s, start + 3, end - 2, subs)
+  else subs.push({ start: start + 2, end: end - 1 })
+}
+
+/**
+ * True when no `)` in `from`..`to` closes a paren opened before `from`. Bash reads `$((…))` as arithmetic only
+ * then: `$((cd /tmp) && (rm -rf x))` is a command substitution that runs the rm (code review, rt-7ad704f9f54e).
+ */
+function parensStayOpen(s: string, from: number, to: number): boolean {
+  let depth = 0
+  for (let k = from; k < to; k++) {
+    const ch = s[k]
+    if (ch === '\\') { k++; continue }
+    if (ch === '"') { k = skipDoubleQuoted(s, k) - 1; continue }
+    if (ch === '$' && s[k + 1] === '(') { k = skipDollarParen(s, k) - 1; continue }
+    if (ch === '(') depth++
+    else if (ch === ')' && --depth < 0) return false
+  }
+  return depth === 0
+}
+
+/** Command substitutions (`$(…)`, backticks) inside arithmetic text from `from` to `to`. */
+function arithmeticSubs(s: string, from: number, to: number, subs: Word['subs']) {
+  for (let k = from; k < to;) {
+    const ch = s[k]
+    if (ch === '\\') { k += 2; continue }
+    // No single-quote skip: bash still runs a `$(…)` written inside `'…'` in arithmetic.
+    if (ch === '$' && s[k + 1] === '(') {
+      const e = Math.min(skipDollarParen(s, k), to)
+      dollarParenSubs(s, k, e, subs)
+      k = e
+      continue
+    }
+    if (ch === '`') {
+      const e = s.indexOf('`', k + 1)
+      const stop = e < 0 || e > to ? to : e
+      subs.push({ start: k + 1, end: stop })
+      k = stop + 1
+      continue
+    }
+    k++
+  }
+}
+
+/** Words that may come before a `((…))` arithmetic command in the same simple command (`if ((…))`, `for ((…))`). */
+const ARITH_LEAD = new Set(['for', 'if', 'then', 'elif', 'else', 'while', 'until', 'do', '!', 'time'])
+
+/** The end of a `((…))` arithmetic command whose body starts at `j` (after the two parens); -1 if it never closes. */
+function skipArithmetic(s: string, j: number): number {
+  let depth = 0
+  let k = j
+  while (k < s.length) {
+    const c = s[k]
+    if (c === '\\') { k += 2; continue }
+    if (c === "'") { const e = s.indexOf("'", k + 1); if (e < 0) return -1; k = e + 1; continue }
+    if (c === '"') { k = skipDoubleQuoted(s, k); continue }
+    if (c === '$' && s[k + 1] === '(') { k = skipDollarParen(s, k); continue }
+    if (c === '(') depth++
+    else if (c === ')') {
+      if (depth === 0) return s[k + 1] === ')' ? k + 2 : -1
+      depth--
+    }
+    k++
+  }
+  return -1
+}
+
+/** Text from `start` to `end` as one literal word (an arithmetic command, or an operator inside `[[ … ]]`). */
+function literalWord(s: string, start: number, end: number): Word {
+  const map: number[] = []
+  for (let x = start; x < end; x++) map.push(x)
+  return { kind: 'word', start, end, raw: s.slice(start, end), value: s.slice(start, end), map, subs: [] }
+}
+
 /** Split a command string into simple commands, with heredoc bodies attached to their owner. */
 function parse(s: string): SimpleCommand[] {
   const commands: SimpleCommand[] = []
   let cur: SimpleCommand = { words: [], heredocs: [], redirects: [], redirectOps: [] }
   const pending: Array<{ cmd: SimpleCommand; delim: string; stripTabs: boolean }> = []
+  // Inside `[[ … ]]`, `<` and `>` compare strings and `&&`, `||`, `(`, `)` group tests: none of them
+  // redirects or ends the command (rt-7ad704f9f54e).
+  let inTest = false
+  const atCommandStart = () => cur.redirects.length === 0 && !pending.some(h => h.cmd === cur)
+    && cur.words.every(w => ARITH_LEAD.has(w.raw))
   const flush = () => {
     if (cur.words.length || cur.heredocs.length || cur.redirects.length) commands.push(cur)
     cur = { words: [], heredocs: [], redirects: [], redirectOps: [] }
+    inTest = false
   }
   let i = 0
   while (i < s.length) {
     const c = s[i]
     if (isBlank(c)) { i++; continue }
+    if (inTest && c !== '\n') {
+      const op = /^(?:&&|\|\||[<>()])/.exec(s.slice(i, i + 2))
+      if (op) { cur.words.push(literalWord(s, i, i + op[0].length)); i += op[0].length; continue }
+    }
+    // `((…))` at a command start, or `for ((…))`, is arithmetic: `>`, `<` and `<<` in it compare or
+    // shift, never redirect (rt-7ad704f9f54e). Text that never closes keeps the old reading.
+    if (c === '(' && s[i + 1] === '(' && !inTest && atCommandStart()) {
+      const end = skipArithmetic(s, i + 2)
+      if (end > 0) {
+        // Command substitutions in it still run (`(( $(rm -rf x) ))`), so the analysis keeps reading them.
+        const word = literalWord(s, i, end)
+        arithmeticSubs(s, i + 2, end - 2, word.subs)
+        cur.words.push(word)
+        i = end
+        continue
+      }
+    }
     if (c === '#' && (i === 0 || isBlank(s[i - 1]) || s[i - 1] === '\n' || s[i - 1] === ';')) {
       const k = s.indexOf('\n', i)
       i = k < 0 ? s.length : k
@@ -311,7 +414,12 @@ function parse(s: string): SimpleCommand[] {
     if (c === ';' || c === '&' || c === '|' || c === '(' || c === ')') { flush(); i++; continue }
     const w = readWord(s, i)
     if (w.end === i) { i++; continue }
+    // `[[` is reserved only at a true command start (`if [[`, `! [[` included). After a redirect or a heredoc
+    // it is a plain, missing command, and a following `|| rm …` runs (code review, rt-7ad704f9f54e).
+    const startsTest = w.raw === '[[' && !inTest && atCommandStart()
     cur.words.push(w)
+    if (startsTest) inTest = true
+    else if (inTest && w.raw === ']]') inTest = false
     i = w.end
   }
   flush()
@@ -479,7 +587,9 @@ function analyzeInto(s: string, offset: number, vars: Map<string, string>, opts:
       }
     }
     // The shell opens a redirect in the folder it is in before the command runs.
-    if (out.redirects) for (const r of cmd.redirects) out.redirects.push({ value: r.value, cwd: vars.get(CWD_KEY) })
+    if (out.redirects) {
+      cmd.redirects.forEach((r, n) => out.redirects!.push({ value: r.value, cwd: vars.get(CWD_KEY), raw: r.raw, op: cmd.redirectOps?.[n] }))
+    }
     // `export A=b`, `local A=b`: assignments only.
     if (cmd.words.length && DECLARE.has(cmd.words[0].value)) {
       for (const w of cmd.words.slice(1)) {
@@ -553,7 +663,7 @@ function analyzeInto(s: string, offset: number, vars: Map<string, string>, opts:
     out.dataHeredocs += cmd.heredocs.length
     // `tee [-a] file…` writes its arguments in the current folder, like a redirect.
     if (out.redirects && head === 'tee') {
-      for (const v of values.slice(1)) if (!v.startsWith('-')) out.redirects.push({ value: v, cwd: vars.get(CWD_KEY) })
+      for (const w of words.slice(1)) if (!w.value.startsWith('-')) out.redirects.push({ value: w.value, cwd: vars.get(CWD_KEY), raw: w.raw, op: 'tee' })
     }
     if (RM_WORDS.has(head)) {
       const args = values.slice(1)
@@ -696,6 +806,38 @@ export function redirectCwds(cmd: string, opts: RmGuardOptions): Map<string, Set
     byTarget.get(r.value)!.add(r.cwd ?? '')
   }
   return byTarget
+}
+
+/** Redirect operators that open a file for writing. `>&word` writes the file `word` when the word is not an fd. */
+const WRITE_REDIRECTS = new Set(['>', '>>', '&>', '&>>', '>|', '<>', '>&'])
+
+/**
+ * The files a command writes through a redirect or `tee`, as written (quotes kept, nothing expanded), read
+ * the way the shell reads it: a `>` inside single or double quotes, after a backslash, in a here-string, in
+ * `((…))` arithmetic or in `[[ … ]]` is text, not a redirect, and data heredoc bodies are not scanned. Command
+ * substitutions, `bash -c` scripts and heredocs fed to a shell are scanned, like the delete analysis.
+ * Null when the text does not close (an open quote or heredoc) or cannot be read, so the caller falls back.
+ *
+ * Once the CoS delivery gate read `grep -nE "…streak >=…"` as a write to a file named
+ * `=` and held CoS on a dialog (rt-7ad704f9f54e).
+ */
+export function shellWriteTargets(cmd: string, opts: RmGuardOptions): string[] | null {
+  try {
+    if (!shellTextComplete(cmd)) return null
+    const out: RmAnalysis = { invocations: [], remote: [], dataHeredocs: 0, redirects: [] }
+    analyzeInto(cmd, 0, new Map(), opts, out, 0, null)
+    const targets: string[] = []
+    for (const r of out.redirects!) {
+      if (r.op !== 'tee' && !WRITE_REDIRECTS.has(r.op ?? '')) continue
+      const raw = r.raw ?? r.value
+      if (!raw) continue   // `>(cmd)` process substitution: the inner command is read on its own
+      if (r.op === '>&' && raw.startsWith('$')) continue   // `>&$fd`: an fd held in a variable
+      targets.push(raw)
+    }
+    return targets
+  } catch {
+    return null
+  }
 }
 
 // ── Target classification ──────────────────────────────────────────────

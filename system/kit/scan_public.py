@@ -33,8 +33,10 @@ GOOGLE_DOC = re.compile(r"docs\.google\.com/(?:document|spreadsheets|presentatio
 DRIVE_FILE = re.compile(r"drive\.google\.com/(?:file/d/|drive/folders/|open\?id=)([A-Za-z0-9_-]{25,})")
 DROPBOX_LINK = re.compile(r"dropbox\.com/(?:s|scl/fi|sh)/[A-Za-z0-9]{8,}")
 IPV4 = re.compile(r"(?<![\d.])(\d{1,3}(?:\.\d{1,3}){3})(?![\d.])")
+# The macOS home folder is written as `[U]sers` (same match), so the kit build's own hard scan does not read
+# this pattern as a real path.
 HOME_PATH = re.compile(r"(?:\b[A-Za-z]:[/\\]{1,2}[Uu]sers[/\\]{1,2}|(?<![\w.~-])(?:/mnt)?/[A-Za-z]/[Uu]sers/"
-                       r"|(?<![\w.~-])/Users/|(?<![\w.~-])/home/)([A-Za-z0-9._-]++)(?!\()")
+                       r"|(?<![\w.~-])/[U]sers/|(?<![\w.~-])/home/)([A-Za-z0-9._-]++)(?!\()")
 SAFE_HOME = re.compile(r"(?i)^(?:you|your[-_]?name|user|username|owner|example|me|runner|runneradmin|public|default|"
                        r"shared|linuxbrew|name|someone|alice|bob|carol|pat|sam|jane|john|person|home|tester|test|invented|fake|demo|"
                        r"x|a|it|kit|data|dev|switchboard|\.\.\.|<.*|\{.*|\$.*|%.*|\*)$|^[a-z]$")

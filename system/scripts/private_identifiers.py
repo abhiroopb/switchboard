@@ -401,16 +401,24 @@ WITHHELD_LINE = "(line withheld: it named a private identifier)"
 _LINE_LEAD = re.compile(r"^(\s*(?:[-*+]\s+|\d+[.)]\s+|#+\s+|>\s*)?)")
 
 
-def redact_bytes(raw: bytes, listed: IdentifierList) -> tuple[bytes, list[str]]:
+def redact_bytes(raw: bytes, listed: IdentifierList, known: set[bytes] | frozenset[bytes] = frozenset()
+                 ) -> tuple[bytes, list[str]]:
     """(raw with every line that holds a listed value replaced by WITHHELD_LINE, the kinds
     found). Lines split on b"\\n" only and are decoded just to be tested, so every other byte
     (CRLF, invalid UTF-8, U+2028) stays exactly as it was. The line's list or heading markup
     stays, so a Markdown note keeps its shape. Close-out and result-card commits can write
-    to a CONTEXT.md on main past the guard that finish runs, so this redacts them too."""
+    to a CONTEXT.md on main past the guard that finish runs, so this redacts them too.
+    Lines in `known` (lines the file's committed copy already holds, so already in history)
+    are kept as they are without a check. A known line that holds a value listed after it
+    was committed is not withheld here; guard_range reads moved lines as added
+    (--no-renames), so auto-push still refuses it until history is rewritten."""
     kinds: list[str] = []
     out: list[bytes] = []
     for line in raw.split(b"\n"):
         body = line[:-1] if line.endswith(b"\r") else line
+        if known and (line in known or body in known):   # an LF blob line matches its CRLF copy
+            out.append(line)
+            continue
         text = body.decode("utf-8", "replace")
         found = listed.kinds_in(text)
         if found:
@@ -428,10 +436,11 @@ def redact_text(text: str, listed: IdentifierList) -> tuple[str, list[str]]:
     return new.decode("utf-8"), kinds
 
 
-def redact_files(repo_root: Path, rels: Iterable[str]) -> dict:
+def redact_files(repo_root: Path, rels: Iterable[str], known: dict[str, set[bytes]] | None = None) -> dict:
     """Redact listed values in the named files on disk before they are committed.
     {status: absent | clean | redacted | error, kinds, paths}. `error` means the list is
-    known to exist and cannot be read: the caller must not commit."""
+    known to exist and cannot be read: the caller must not commit. `known` maps a path to
+    the lines it already had in HEAD, which are not checked again."""
     try:
         listed = load_list(Path(repo_root))
     except ListUnreadable as exc:
@@ -448,7 +457,7 @@ def redact_files(repo_root: Path, rels: Iterable[str]) -> dict:
             continue
         if b"\0" in raw[:8192]:
             continue
-        new, found = redact_bytes(raw, listed)
+        new, found = redact_bytes(raw, listed, (known or {}).get(rel, frozenset()))
         if found:
             tmp = path.with_name(f"{path.name}.{os.getpid()}.redact.tmp")
             tmp.write_bytes(new)

@@ -6,6 +6,7 @@ keeps every alert away from a live tab, and the only git calls are in GitBundle.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
 import io
@@ -395,6 +396,99 @@ class BackupContents(Scratch):
         self.assertEqual([l["path"] for l in lb.read_manifest(backup)["roots"]["claude"]["links"]], ["skills/linked"])
 
 
+class SecretsFolder(Scratch):
+    """rt-71409e743802: ~/.switchboard/secrets (the low-risk password store, API keys) never goes into a backup, and scrub
+    removes it from copies made before the rule. Values are invented."""
+
+    def test_secrets_folder_is_left_out_and_never_read(self) -> None:
+        write(self.home / ".switchboard/secrets/low-risk-passwords.txt", "example-site=invented-Va1ue\n")
+        backup = self.backup()
+        self.assertFalse([n for n in self.members(backup, "switchboard.zip") if n.startswith("secrets/")])
+        manifest = lb.read_manifest(backup)
+        self.assertTrue(any(r["recovery"] == "secrets-folder" for r in manifest["left_out"]))
+        self.assertIn("low_risk_secrets.py add", (backup / "LEFT-OUT.txt").read_text(encoding="utf-8"))
+        for path in backup.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(b"invented-Va1ue", path.read_bytes())
+
+    def test_stored_values_are_redacted_in_transcripts_and_keep_other_files_out(self) -> None:
+        """rt-2da6001bf910: a plain password pasted into a chat has no token shape, so only its stored value finds it."""
+        write(self.home / ".switchboard/secrets/low-risk-passwords.txt",
+              "# header\nexample-site=plain Pa55 phrase=x\nshort-x=abc\n")
+        write(self.home / ".switchboard/secrets/gemini-api-key.txt", "invented-gemini-key-0123456789\n")
+        write(self.home / ".switchboard/secrets/service-keys.txt", "EXAMPLE_API_KEY=\n")
+        write(self.home / ".claude/projects/repo/pw.jsonl",
+              json.dumps({"text": "my password is plain Pa55 phrase=x, ok"}) + "\n"
+              + json.dumps({"text": 'quoted "invented-gemini-key-0123456789"'}) + "\n"
+              + json.dumps({"text": "abc and EXAMPLE_API_KEY= stay"}) + "\n")
+        write(self.home / ".switchboard/messages/leak.md", "key invented-gemini-key-0123456789\n")
+        backup = self.backup()
+        lines = [json.loads(line)["text"]
+                 for line in self.members(backup, "claude.zip")["projects/repo/pw.jsonl"].decode().splitlines()]
+        self.assertEqual(lines[0], "my password is [REDACTED:known-secret], ok")
+        self.assertEqual(lines[1], 'quoted "[REDACTED:known-secret]"')
+        self.assertEqual(lines[2], "abc and EXAMPLE_API_KEY= stay")  # short values and blank templates mask nothing
+        self.assertNotIn("messages/leak.md", self.members(backup, "switchboard.zip"))
+        for path in backup.rglob("*"):
+            if path.is_file():
+                data = path.read_bytes()
+                self.assertNotIn(b"Pa55", data)
+                self.assertNotIn(b"invented-gemini-key", data)
+        self.assertEqual(lb._KNOWN_SECRETS, ())  # the values leave memory when the run ends
+
+    def test_known_values_cover_each_form_a_transcript_writes(self) -> None:
+        folder = self.base / "secrets"
+        write(folder / "store.txt", 'a-b=quote"and\\slash\nc-d=café-va1ue\n# x=ignored-comment\n')
+        values = lb.known_secret_values(folder)
+        self.assertIn(b'quote"and\\slash', values)
+        self.assertIn(b'quote\\"and\\\\slash', values)  # JSON-escaped
+        self.assertIn(b"caf\\u00e9-va1ue", values)  # JSON with ensure_ascii
+        self.assertIn(b"quote%22and%5Cslash", values)  # URL-encoded
+        self.assertNotIn(b"ignored-comment", values)
+        self.assertEqual(list(values), sorted(values, key=len, reverse=True))
+        self.assertEqual(lb.known_secret_values(self.base / "missing"), ())
+        # Credential Manager values (rt-5bf8364a0596) count the same way, even with no folder at all.
+        extra = lb.known_secret_values(self.base / "missing", ["invented-Cr3d=va1ue", "short"])
+        self.assertIn(b"invented-Cr3d=va1ue", extra)
+        self.assertIn(b"invented-Cr3d%3Dva1ue", extra)
+        self.assertNotIn(b"short", extra)
+
+    def test_scrub_removes_secrets_from_an_older_copy_and_it_still_verifies(self) -> None:
+        write(self.home / ".switchboard/secrets/service-keys.txt", "example=invented-Key1\n")
+        # An old-rules copy: the folder was not skipped, and its values were not redacted (rt-2da6001bf910).
+        with mock.patch.dict(lb.SWITCHBOARD_SKIP_PREFIXES, clear=False), mock.patch.object(lb, "known_secret_values", return_value=()):
+            lb.SWITCHBOARD_SKIP_PREFIXES.pop("secrets")
+            old = self.backup()  # an old-rules copy that holds secrets/
+        self.assertIn("secrets/service-keys.txt", self.members(old, "switchboard.zip"))
+        before = len(self.members(old, "switchboard.zip"))
+        plan = lb.scrub_plan(self.repo)
+        self.assertEqual([(p["root"], sorted(p["members"])) for p in plan], [("switchboard", ["secrets/service-keys.txt"])])
+        self.assertEqual(lb.scrub_archive(plan[0]), [])
+        members = self.members(old, "switchboard.zip")
+        self.assertEqual(len(members), before - 1)
+        self.assertNotIn("secrets/service-keys.txt", members)
+        self.assertEqual(lb.verify_dir(old, git_check=False), [])
+        manifest = lb.read_manifest(old)
+        self.assertEqual(manifest["roots"]["switchboard"]["files"], len(members))
+        self.assertTrue(any(r["recovery"] == "secrets-folder" and r.get("scrubbed_at") for r in manifest["left_out"]))
+        for path in old.rglob("*"):
+            if path.is_file():
+                self.assertNotIn(b"invented-Key1", path.read_bytes())
+        self.assertEqual(lb.scrub_plan(self.repo), [])  # a second pass finds nothing
+
+    def test_scrub_waits_for_a_running_backup(self) -> None:
+        write(self.home / ".switchboard/secrets/service-keys.txt", "example=invented-Key1\n")
+        # An old-rules copy: the folder was not skipped, and its values were not redacted (rt-2da6001bf910).
+        with mock.patch.dict(lb.SWITCHBOARD_SKIP_PREFIXES, clear=False), mock.patch.object(lb, "known_secret_values", return_value=()):
+            lb.SWITCHBOARD_SKIP_PREFIXES.pop("secrets")
+            old = self.backup()
+        (old.parent / ".run.lock").write_text(f"{os.getpid()}\n", encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = lb.main(["--repo", str(self.repo), "scrub", "--apply"])
+        self.assertEqual(code, 1)
+        self.assertIn("secrets/service-keys.txt", self.members(old, "switchboard.zip"))
+
+
 class Atomic(Scratch):
     def test_failure_publishes_nothing_and_keeps_the_previous_copy(self) -> None:
         good = self.backup("2026-11-07")
@@ -424,6 +518,343 @@ class Atomic(Scratch):
         (host_dir / ".run.lock").write_text("")
         with self.assertRaisesRegex(lb.BackupError, "another backup is running"):
             self.backup()
+
+
+def busy(winerror: int = 5) -> PermissionError:
+    """The refusal Windows gives a rename while another program holds the folder."""
+    error = PermissionError(13, "Access is denied")
+    error.winerror = winerror   # type: ignore[attr-defined]
+    return error
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.slept: list[float] = []
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.now += seconds
+
+    def __call__(self) -> float:
+        return self.now
+
+
+REAL_IN_SYNC_FOLDER = lb.in_sync_folder
+
+
+class BusyRename(unittest.TestCase):
+    """The final rename can fail with WinError 5 while a program holds the fresh
+    staging folder. It retries 5 and 32 for about 20 s, the trash helper's
+    busy-folder pattern, runs on while a sync client holds it, and then names the holder."""
+
+    def setUp(self) -> None:
+        for patcher in (mock.patch.object(lb, "IS_WINDOWS", True), mock.patch.object(lb, "in_sync_folder", return_value=False)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.clock = FakeClock()
+        self.src, self.dst = Path("host/.staging-2026-11-30-1"), Path("host/2026-11-30")
+
+    def run_rename(self, outcomes: list, holders=lambda _p: ["Windows Search (pid 7)"], **kw) -> mock.Mock:
+        rename = mock.Mock(side_effect=outcomes)
+        with mock.patch.object(lb.os, "rename", rename), mock.patch("sys.stderr", io.StringIO()):
+            lb.rename_retry(self.src, self.dst, wait=kw.get("wait", 20), sync_wait=kw.get("sync_wait", 90),
+                            holders=holders, sleep=self.clock.sleep, clock=self.clock)
+        return rename
+
+    def test_access_denied_is_retried_until_the_holder_lets_go(self) -> None:
+        rename = self.run_rename([busy(5), busy(5), None])
+        self.assertEqual(rename.call_count, 3)
+        self.assertEqual(self.clock.slept, [1, 2])
+
+    def test_in_use_by_another_process_is_retried_too(self) -> None:
+        self.assertEqual(self.run_rename([busy(32), None]).call_count, 2)
+
+    def test_gives_up_after_about_20_seconds_and_names_the_holder(self) -> None:
+        with self.assertRaises(PermissionError) as caught:
+            self.run_rename([busy(5)] * 50)
+        self.assertLessEqual(sum(self.clock.slept), 20)
+        self.assertGreaterEqual(sum(self.clock.slept), 19)
+        self.assertEqual(self.clock.slept[:5], [1, 2, 3, 5, 5])
+        text = str(caught.exception)
+        self.assertIn("held by Windows Search (pid 7)", text)
+        self.assertIn(".staging-2026-11-30-1 could not be renamed to 2026-11-30", text)
+        self.assertEqual(caught.exception.winerror, 5)
+
+    def test_a_sync_client_holder_gets_the_longer_wait(self) -> None:
+        with self.assertRaisesRegex(PermissionError, r"held by Dropbox \(pid 9\)"):
+            self.run_rename([busy(5)] * 50, holders=lambda _p: ["Dropbox (pid 9)"])
+        self.assertGreater(sum(self.clock.slept), 80)
+        self.assertLessEqual(sum(self.clock.slept), 90)
+
+    def test_a_folder_held_with_no_open_file_says_so(self) -> None:
+        with self.assertRaisesRegex(PermissionError, "held the folder itself"):
+            self.run_rename([busy(5)] * 50, holders=lambda _p: [])
+
+    def test_a_synced_folder_with_no_named_holder_gets_the_longer_wait(self) -> None:
+        # Dropbox can hold the folder itself, which the Restart Manager cannot see (code review).
+        for named in ([], None):
+            with self.subTest(named=named), mock.patch.object(lb, "in_sync_folder", return_value=True):
+                self.clock = FakeClock()
+                with self.assertRaises(PermissionError):
+                    self.run_rename([busy(5)] * 50, holders=lambda _p, n=named: n)
+                self.assertGreater(sum(self.clock.slept), 80)
+
+    def test_outside_a_synced_folder_no_named_holder_keeps_the_short_wait(self) -> None:
+        with self.assertRaises(PermissionError):
+            self.run_rename([busy(5)] * 50, holders=lambda _p: [])
+        self.assertLessEqual(sum(self.clock.slept), 20)
+
+    def test_a_dropbox_or_onedrive_folder_is_recognised(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="switchboard-sync-") as tmp:
+            root = Path(tmp)
+            (root / "Dropbox").mkdir()
+            (root / "Dropbox" / ".dropbox").write_text("{}")
+            self.assertTrue(REAL_IN_SYNC_FOLDER(root / "Dropbox" / "switchboard" / "local" / ".staging-x", env={}))
+            self.assertFalse(REAL_IN_SYNC_FOLDER(root / "plain" / ".staging-x", env={}))
+            self.assertTrue(REAL_IN_SYNC_FOLDER(root / "OneDrive" / "x", env={"OneDrive": str(root / "OneDrive")}))
+            self.assertFalse(REAL_IN_SYNC_FOLDER(root / "OneDriveOther" / "x", env={"OneDrive": str(root / "OneDrive")}))
+
+    def test_other_errors_fail_at_once(self) -> None:
+        missing = FileNotFoundError(2, "The system cannot find the file specified")
+        missing.winerror = 2   # type: ignore[attr-defined]
+        with self.assertRaises(FileNotFoundError):
+            self.run_rename([missing, None])
+        self.assertEqual(self.clock.slept, [])
+
+    def test_no_retry_off_windows(self) -> None:
+        with mock.patch.object(lb, "IS_WINDOWS", False), self.assertRaises(PermissionError):
+            self.run_rename([busy(5), None])
+        self.assertEqual(self.clock.slept, [])
+
+    def test_wait_override_is_capped_and_bad_values_fall_back(self) -> None:
+        for raw, want in (("5", 5.0), ("-3", 0.0), ("99999", lb.RENAME_WAIT_MAX_S), ("soon", lb.RENAME_WAIT_S),
+                          ("nan", lb.RENAME_WAIT_S)):
+            with mock.patch.dict(os.environ, {"SWITCHBOARD_BACKUP_RENAME_WAIT_S": raw}):
+                self.assertEqual(lb._wait_setting("SWITCHBOARD_BACKUP_RENAME_WAIT_S", lb.RENAME_WAIT_S), want, raw)
+
+
+class BusyRenameInARun(Scratch):
+    def test_a_busy_staging_folder_still_publishes_todays_copy(self) -> None:
+        real_rename, refusals = os.rename, []
+
+        def rename(src, dst, *a, **kw):
+            if Path(src).name.startswith(".staging-") and len(refusals) < 2:
+                refusals.append(src)
+                raise busy(5)
+            return real_rename(src, dst, *a, **kw)
+        with mock.patch.object(lb, "IS_WINDOWS", True), mock.patch.object(lb.os, "rename", rename), \
+                mock.patch.object(lb.time, "sleep"), mock.patch("sys.stderr", io.StringIO()):
+            backup = self.backup("2026-11-30")
+        self.assertEqual(len(refusals), 2)
+        self.assertEqual(backup.name, "2026-11-30")
+        self.assertEqual(lb.verify_dir(backup), [])
+        leftovers = [p.name for p in backup.parent.iterdir() if p.name.startswith(".")]
+        self.assertEqual(leftovers, [])
+
+
+class StagingOutsideTheSyncFolder(Scratch):
+    """rt-f99070d02378: Dropbox held the fresh .staging folder inside local/backups for
+    the whole 90 s wait. The copy is now built outside the sync folder and moved in at the end, and a
+    refused folder rename falls back to moving the files in one at a time, manifest.json last."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.outside = self.base / "localappdata" / "switchboard" / "backup-staging" / "testhost"
+        self.host_dir = self.repo / "local/backups/testhost"
+        for patcher in (mock.patch.object(lb.time, "sleep"), mock.patch("sys.stderr", io.StringIO()),
+                        mock.patch.dict(os.environ, {"SWITCHBOARD_BACKUP_RENAME_WAIT_S": "0",
+                                                     "SWITCHBOARD_BACKUP_RENAME_SYNC_WAIT_S": "0"})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def run_outside(self, day: str = "2026-12-08", **kw) -> dict:
+        built: list[Path] = []
+        real = lb.write_archive
+
+        def spy(root_name, source, target, *a, **k):
+            built.append(Path(target).parent.parent)
+            return real(root_name, source, target, *a, **k)
+        with mock.patch.object(lb, "write_archive", spy):
+            result = lb.run_backup(self.repo, home=self.home, day=day, host="testhost", staging_dir=self.outside, **kw)
+        self.assertEqual(set(built), {self.outside})
+        return result
+
+    def assert_clean(self, backup: Path) -> None:
+        self.assertEqual(lb.verify_dir(backup), [])
+        self.assertEqual([p.name for p in self.host_dir.iterdir() if p.name.startswith(".")], [])
+        self.assertEqual(list(self.outside.iterdir()), [])
+
+    def test_staging_goes_outside_a_dropbox_folder(self) -> None:
+        host_dir = Path("C:/Users/x/Dropbox/switchboard/local/backups/laptop1")
+        env = {"LOCALAPPDATA": "C:/Users/x/AppData/Local"}
+        with mock.patch.object(lb, "IS_WINDOWS", True), mock.patch.object(lb, "in_sync_folder", return_value=True):
+            self.assertEqual(lb.staging_parent(host_dir, "laptop1", env=env),
+                             Path("C:/Users/x/AppData/Local/switchboard/backup-staging/laptop1"))
+            self.assertEqual(lb.staging_parent(host_dir, "laptop1", override="D:/scratch", env=env),
+                             Path("D:/scratch/laptop1"))
+        with mock.patch.object(lb, "in_sync_folder", return_value=False):
+            self.assertEqual(lb.staging_parent(host_dir, "laptop1", env=env), host_dir)
+
+    def test_a_run_builds_outside_and_renames_the_folder_in(self) -> None:
+        result = self.run_outside()
+        self.assertEqual(result["status"], "ok", result)
+        self.assertFalse(any("file by file" in w for w in result["warnings"]))
+        self.assert_clean(Path(result["path"]))
+
+    def test_a_held_folder_rename_falls_back_to_moving_each_file(self) -> None:
+        real_rename = os.rename
+
+        def rename(src, dst, *a, **kw):
+            if Path(src).is_dir() and Path(src).name.startswith(".staging-"):
+                raise busy(5)
+            return real_rename(src, dst, *a, **kw)
+        with mock.patch.object(lb, "IS_WINDOWS", True), mock.patch.object(lb.os, "rename", rename):
+            result = self.run_outside()
+        self.assertEqual(result["status"], "ok", result)
+        self.assertTrue(any("file by file (files)" in w for w in result["warnings"]), result["warnings"])
+        self.assert_clean(Path(result["path"]))
+
+    def test_another_volume_copies_each_file_and_verifies_in_full(self) -> None:
+        real_rename = os.rename
+
+        def rename(src, dst, *a, **kw):
+            if str(self.outside) in str(src):
+                raise OSError(lb.errno.EXDEV, "Invalid cross-device link")
+            return real_rename(src, dst, *a, **kw)
+        with mock.patch.object(lb.os, "rename", rename), mock.patch.object(lb, "verify_dir", wraps=lb.verify_dir) as verify:
+            result = self.run_outside()
+        self.assertEqual(result["status"], "ok", result)
+        self.assertTrue(any("file by file (files-copied)" in w for w in result["warnings"]), result["warnings"])
+        self.assertIn(mock.call(Path(result["path"]), quick=False), verify.call_args_list)
+        self.assert_clean(Path(result["path"]))
+
+    def test_manifest_moves_in_last(self) -> None:
+        moved: list[str] = []
+        real_move = lb.move_file
+        with mock.patch.object(lb, "move_file", side_effect=lambda s, d: (moved.append(Path(d).name), real_move(s, d))[1]):
+            staging = self.base / "stage"
+            for name in ("manifest.json", "claude.zip", "LEFT-OUT.txt", "repo.bundle"):
+                write(staging / name, name)
+            lb.publish_files(staging, self.base / "final")
+        self.assertEqual(moved[-1], "manifest.json")
+        self.assertEqual(sorted(moved), sorted(["manifest.json", "claude.zip", "LEFT-OUT.txt", "repo.bundle"]))
+
+    def test_an_incomplete_copy_that_cannot_move_aside_is_filled_in_place(self) -> None:
+        stale = self.host_dir / "2026-12-08"
+        write(stale / "claude.zip", "half")
+        write(stale / "repo.bundle", "stale bundle")   # no manifest: a file-by-file move cut short
+        real_rename = os.rename
+
+        def rename(src, dst, *a, **kw):
+            if Path(src) == stale:
+                raise busy(5)
+            return real_rename(src, dst, *a, **kw)
+        with mock.patch.object(lb, "IS_WINDOWS", True), mock.patch.object(lb.os, "rename", rename):
+            result = self.run_outside()
+        self.assertEqual(result["status"], "ok", result)
+        self.assertFalse((stale / "repo.bundle").exists())
+        self.assert_clean(stale)
+
+    def test_a_good_copy_that_cannot_move_aside_stays(self) -> None:
+        good = Path(self.run_outside()["path"])
+        real_rename = os.rename
+
+        def rename(src, dst, *a, **kw):
+            if Path(src) == good:
+                raise busy(5)
+            return real_rename(src, dst, *a, **kw)
+        with mock.patch.object(lb, "IS_WINDOWS", True), mock.patch.object(lb.os, "rename", rename), \
+                self.assertRaises(PermissionError):
+            self.run_outside()
+        self.assert_clean(good)
+
+    def test_a_failed_move_puts_the_earlier_copy_back(self) -> None:
+        good = Path(self.run_outside()["path"])
+        before = lb.read_manifest(good)["finished_at"]
+        real_rename = os.rename
+
+        def rename(src, dst, *a, **kw):
+            if Path(src).is_dir() and Path(src).name.startswith(".staging-"):
+                raise busy(5)
+            if Path(dst).name == "manifest.json":
+                raise OSError(5, "I/O error")
+            return real_rename(src, dst, *a, **kw)
+        with mock.patch.object(lb, "IS_WINDOWS", True), mock.patch.object(lb.os, "rename", rename), \
+                self.assertRaises(OSError):
+            self.run_outside()
+        self.assertEqual(lb.read_manifest(good)["finished_at"], before)
+        self.assert_clean(good)
+
+    def test_a_copy_stranded_by_a_failed_rollback_is_never_swept_and_goes_back(self) -> None:
+        # Code review: the rollback's delete failed while Dropbox read the new files, so the only good
+        # copy sat in .replaced-<day>-<pid>, and the 24 h sweep would have deleted it.
+        good = Path(self.run_outside()["path"])
+        real_rename = os.rename
+
+        def rename(src, dst, *a, **kw):
+            if str(self.outside) in str(src):
+                raise OSError(lb.errno.EXDEV, "Invalid cross-device link")
+            return real_rename(src, dst, *a, **kw)
+        with mock.patch.object(lb.os, "rename", rename), \
+                mock.patch.object(lb, "verify_dir", side_effect=lambda p, **k: ["bad"] if Path(p) == good else []), \
+                mock.patch.object(lb, "remove_tree", side_effect=busy(32)), \
+                self.assertRaisesRegex(lb.BackupError, "the next run restores it"):
+            self.run_outside()
+        aside = [p for p in self.host_dir.iterdir() if p.name.startswith(".replaced-")]
+        self.assertEqual(len(aside), 1)
+        self.assertEqual(lb.verify_dir(aside[0]), [])
+        old = time.time() - 48 * 3600
+        os.utime(aside[0], (old, old))
+        lb.clear_stale_staging(self.host_dir)
+        self.assertTrue(aside[0].exists(), "the sweep must not delete the only good copy")
+        self.assertEqual(lb.recover_replaced(self.host_dir), ["2026-12-08"])
+        self.assertEqual(lb.verify_dir(good), [])
+        self.assertFalse(aside[0].exists())
+
+    def test_a_leftover_beside_a_good_copy_is_still_swept(self) -> None:
+        good = Path(self.run_outside()["path"])
+        leftover = self.host_dir / ".replaced-2026-12-08-1"
+        shutil.copytree(good, leftover)
+        old = time.time() - 48 * 3600
+        os.utime(leftover, (old, old))
+        self.assertEqual(lb.recover_replaced(self.host_dir), [])
+        lb.clear_stale_staging(self.host_dir)
+        self.assertFalse(leftover.exists())
+
+    def test_pruning_never_names_a_folder_recovery_would_restore(self) -> None:
+        for day in ("2026-10-01", "2026-12-08"):
+            write(self.host_dir / day / "x.txt", "x")
+        names: list[str] = []
+        real = lb.rename_retry
+        with mock.patch.object(lb, "rename_retry", side_effect=lambda s, d: (names.append(Path(d).name), real(s, d))[1]):
+            lb.prune(self.host_dir, daily=1, weekly=0)
+        self.assertEqual(len(names), 1)
+        self.assertTrue(names[0].startswith(".pruned-2026-10-01-"), names)
+
+
+@unittest.skipUnless(os.name == "nt", "the Windows Restart Manager")
+class HolderOnWindows(unittest.TestCase):
+    def test_more_files_than_the_limit_are_still_read(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="switchboard-busy-") as tmp:
+            folder = Path(tmp) / ".staging-x"
+            for i in range(30):
+                write(folder / f"sub{i % 3}" / f"f{i}.txt", "x")
+            with open(folder / "sub0" / "f0.txt", "rb"):
+                self.assertTrue(any(h.endswith(f"(pid {os.getpid()})") for h in lb.folder_holders(folder, limit=7) or []))
+            self.assertEqual(lb.folder_holders(folder, limit=7), [])
+
+    def test_an_open_file_blocks_the_rename_and_the_error_names_this_process(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="switchboard-busy-") as tmp:
+            folder = Path(tmp) / ".staging-x"
+            write(folder / "claude.zip", "data")
+            with open(folder / "claude.zip", "rb"):
+                self.assertTrue(any(h.endswith(f"(pid {os.getpid()})") for h in lb.folder_holders(folder) or []))
+                with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(PermissionError) as caught:
+                    lb.rename_retry(folder, Path(tmp) / "2026-11-30", wait=1.5, sync_wait=1.5)
+            self.assertIn(f"(pid {os.getpid()})", str(caught.exception))
+            lb.rename_retry(folder, Path(tmp) / "2026-11-30")   # let go: the rename goes through
+            self.assertTrue((Path(tmp) / "2026-11-30" / "claude.zip").exists())
 
 
 class CollapseGuard(Scratch):
@@ -976,6 +1407,16 @@ class IfDue(Scratch):
         register = text[text.index("$trigger = @(Task-Trigger $job)"):text.index("Register-ScheduledTask -TaskName $name")]
         self.assertIn("-AtLogOn -User", register)
         self.assertIn("$trigger += $catchUp", register)
+
+    def test_the_windows_task_retries_a_failed_0230_start_the_same_day(self) -> None:
+        # Once the 02:30 start exited 127 at wake from sleep and nothing ran again
+        # until the next 02:30, so that day had no copy. --if-due makes the retry a no-op.
+        text = (ROOT / "system/windows/register-scheduled-tasks.ps1").read_text(encoding="utf-8")
+        line = next(l for l in text.splitlines() if 'Label = "com.switchboard.local-backup"' in l)
+        self.assertIn('AlsoAt = "14:30"', line)
+        register = text[text.index("$trigger = @(Task-Trigger $job)"):text.index("Register-ScheduledTask -TaskName $name")]
+        self.assertIn('-Daily -At $job.AlsoAt', register)
+        self.assertIn("$trigger += $retry", register)
 
     def test_the_mac_agent_runs_if_due_at_load(self) -> None:
         text = (ROOT / "system/launchd/com.switchboard.local-backup.plist").read_text(encoding="utf-8")

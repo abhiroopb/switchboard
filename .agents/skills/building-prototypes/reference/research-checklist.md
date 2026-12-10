@@ -33,7 +33,9 @@ Pick two or three products or patterns that solve the same problem. For each, re
 
 Internal products count. Design-system documentation counts. A pattern library entry counts. Use the competitive-analyst reviewer for the market view and the product-designer reviewer for the interaction view.
 
-## 4. Design system
+## 4. Owner exemplar and design system
+
+When `knowledge/build-exemplars.md` exists, name the owner exemplar this prototype follows first: its path, its poster, and what you borrow (screen structure, navigation, components, density, look). It outranks the public comparables above. When the exemplar uses literal px values instead of tokens, map its sizes onto the baseline `--text-*` and `--space-*` names so `check` still passes.
 
 Name the design system or component library the prototype follows and link its documentation. List the tokens you will use (type scale, spacing, colour roles, radius) in `RESEARCH.md` so every version uses the same values. If the organisation has a design system, use it; if not, pick one public system and say which.
 

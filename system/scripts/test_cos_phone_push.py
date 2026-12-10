@@ -49,6 +49,7 @@ class Base(unittest.TestCase):
             "SWITCHBOARD_LOCAL_DIR": str(self.local), "SWITCHBOARD_MACHINE": "TESTBOX",
             "SWITCHBOARD_PHONE_PUSH_STATE_DIR": str(self.tmp / "state"), "SWITCHBOARD_PHONE_PUSH_NO_TIMER": "1",
             push.PRESENCE_ENV: "1",   # a switchboard launch; Override drops it
+            "SWITCHBOARD_PHONE_PUSH_CLAUDE": "on",   # these pin the Claude leg; AppOnly covers the default
         })
         self.env.start()
         self.addCleanup(self.env.stop)
@@ -286,6 +287,49 @@ class Gates(Base):
         self.assertEqual(self.decide("what's the status of the rest"), {})
         self.assertEqual(self.decisions(), [])
         self.assertEqual(push.cue("2b", "cos-1", self.root), "")
+
+
+class AppOnly(Base):
+    """rt-8b37fec7be6f: Claude's own push is opt-in, so the phone app is the only path by default.
+    Wrong impls these catch: CoS still told to call PushNotification (or audited for not calling it); a
+    held alert typed into CoS as a flush line instead of pushed; a CoS restart for a presence override
+    that no longer matters; the Claude leg not coming back when switched on."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        os.environ.pop("SWITCHBOARD_PHONE_PUSH_CLAUDE", None)
+        self.legs: list[tuple[str, int]] = []
+        patcher = mock.patch.object(push, "app_leg", side_effect=lambda root, kind, held, lead=None: self.legs.append((kind, held)) or "added")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_cue_is_app_only_and_adds_nothing_to_cos(self) -> None:
+        out = self.decide(QUESTION)
+        self.assertEqual((out["decision"], out["channel"], out["cue"], out["app"]), ("cued", "app", "", "added"))
+        self.assertEqual(self.legs, [("question", 0)])
+        self.assertFalse(push.pending_path(self.root, "cos-1").exists())
+        self.assertEqual(push.cue(DONE.replace("done:", "done: also"), "cos-1", self.root), "")
+
+    def test_a_held_alert_flushes_straight_to_the_app(self) -> None:
+        self.decide(DONE)
+        self.assertEqual(self.decide(QUESTION, SWITCHBOARD_PHONE_PUSH_NOW="2026-11-16T22:01:00Z")["decision"], "held")
+        with mock.patch.dict(os.environ, {"SWITCHBOARD_PHONE_PUSH_NOW": "2026-11-16T22:02:05Z"}), \
+             mock.patch.object(push, "send_flush_line") as send:
+            out = push.flush(self.root)
+        send.assert_not_called()
+        self.assertEqual((out["status"], out["app"]), ("pushed", "added"))
+        self.assertEqual(self.legs[-1], ("question", 0))
+
+    def test_no_heal_for_a_missing_presence_override(self) -> None:
+        with mock.patch.dict(os.environ, {push.PRESENCE_ENV: ""}):
+            self.assertFalse(push.override_missing(self.root))
+            self.assertNotIn("heal", self.decide(QUESTION))
+
+    def test_the_claude_leg_comes_back_when_switched_on(self) -> None:
+        out = self.decide(QUESTION, SWITCHBOARD_PHONE_PUSH_CLAUDE="on")
+        self.assertEqual(out["channel"], "claude+app")
+        self.assertIn("PushNotification", out["cue"])
+        self.assertTrue(push.pending_path(self.root, "cos-1").exists())
 
 
 class Flush(Base):

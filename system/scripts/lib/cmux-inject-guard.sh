@@ -157,7 +157,14 @@ cig_composer_state() {
     { line[NR] = $0 }
     /╭.*╮/ { top = NR; bot = 0 }          # new box-top -> reset bottom
     /╰.*╯/ { if (top && !bot) bot = NR }  # first box-bottom after that top
-    /^[[:space:]]*(❯|>([^>]|$))/ { if (NR > 1 && cig_rule(line[NR-1])) { ctop = NR; cbot = 0 } }
+    # A prompt mark that reopens a composer inside a draft is draft text, never a new empty composer. Claude Code
+    # indents every draft line after the first by two spaces and draws its real rules from column 0, so a reopen is
+    # a pasted composer when it sits straight under the rule that closed the composer, when no bottom rule was seen
+    # yet and the rule above it is not a plain rule, or when the bottom rule or the new top rule is indented. The
+    # state is then unknown (none), so a guarded send defers instead of typing over the draft. Column-0 rules still
+    # let a later composer win over an old one left in scrollback. The plain rule is written as ten literals plus
+    # (─)*, not a brace interval, so it holds in a byte locale and in mawk.
+    /^[[:space:]]*(❯|>([^>]|$))/ { if (NR > 1 && cig_rule(line[NR-1])) { if (ctop && (cbot == NR - 1 || (!cbot && line[NR-1] !~ /^[[:space:]]*──────────(─)*[[:space:]]*$/) || (cbot && (line[cbot] ~ /^[[:space:]]/ || line[NR-1] ~ /^[[:space:]]/)))) extra = 1; else { ctop = NR; cbot = 0; extra = 0 } } }
     cig_rule($0) { if (ctop && NR > ctop && !cbot) cbot = NR }
     END {
       if (top) {
@@ -172,7 +179,7 @@ cig_composer_state() {
         print "amp-empty"; exit
       }
       if (ctop) {
-        if (!cbot) { print "none"; exit }
+        if (!cbot || extra) { print "none"; exit }
         for (i = ctop; i < cbot; i++) {
           s = line[i]
           if (i == ctop) {
@@ -275,10 +282,11 @@ cig_flatten() {
 cig_claude_draft() {
   awk "$CIG_AWK_RULE"'
     { line[NR] = $0 }
-    /^[[:space:]]*(❯|>([^>]|$))/ { if (NR > 1 && cig_rule(line[NR-1])) { ctop = NR; cbot = 0 } }
+    # Same reopen rule as cig_composer_state: a pasted composer inside a draft yields no draft text.
+    /^[[:space:]]*(❯|>([^>]|$))/ { if (NR > 1 && cig_rule(line[NR-1])) { if (ctop && (cbot == NR - 1 || (!cbot && line[NR-1] !~ /^[[:space:]]*──────────(─)*[[:space:]]*$/) || (cbot && (line[cbot] ~ /^[[:space:]]/ || line[NR-1] ~ /^[[:space:]]/)))) extra = 1; else { ctop = NR; cbot = 0; extra = 0 } } }
     cig_rule($0) { if (ctop && NR > ctop && !cbot) cbot = NR }
     END {
-      if (!ctop || !cbot) exit
+      if (!ctop || !cbot || extra) exit
       body = ""
       for (i = ctop; i < cbot; i++) { s = line[i]; if (i == ctop) sub(/^[[:space:]]*(❯|>)/, "", s); body = body s }
       gsub(/[[:space:]]/, "", body)

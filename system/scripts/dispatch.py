@@ -57,6 +57,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import math
 import os
 import re
 import secrets
@@ -91,8 +92,10 @@ import keep_awake  # noqa: E402  (Windows: hold the laptop awake while work is l
 import private_workstreams  # noqa: E402  (finish and auto-push refuse a private workstream's files; close-outs withhold reports)
 import system_owners  # noqa: E402  (owner of the VM, hosted page, job, or repo a failure names)
 import usage_limits  # noqa: E402  (a Claude session stopped on the usage or context limit)
+import owner_time  # noqa: E402  (times a worker sees carry the owner's zone with UTC beside it)
 import main_rewrites  # noqa: E402  (strip-unpushed: old ids of rewritten unpushed main commits)
 import task_leftovers  # noqa: E402  (stop dev servers and monitors a finished task left behind)
+import dispatch_hold  # noqa: E402  (`dispatch.py hold on|off`: the one launch hold, state not config)
 
 CMUX = _cmux_bin()
 LAUNCH_PROMPTS = STATE_DIR / "launch-prompts"
@@ -211,6 +214,39 @@ _spec.loader.exec_module(ledger)  # type: ignore[union-attr]
 IDLE_RESUME_MINUTES = int(os.environ.get("SWITCHBOARD_IDLE_RESUME_MINUTES") or 10)  # idle this long with branch unmerged -> one resume message; idle again this long -> one line to the origin
 FF_RETRIES = 3  # finish: re-rebase and retry when main moved between the rebase and the fast-forward
 
+
+def _ff_lock_waits() -> tuple[float, ...]:
+    """SWITCHBOARD_FF_LOCK_WAITS as seconds between fast-forward attempts while another git command holds a lock on main.
+    "0" means one attempt and no waits. A typo (an empty item, a word, a negative or non-finite number) falls back
+    to the default with a warning, so dispatch.py still imports."""
+    default = (1.0, 2.0, 3.0, 5.0, 8.0, 11.0)
+    raw = (os.environ.get("SWITCHBOARD_FF_LOCK_WAITS") or "").strip()
+    if not raw:
+        return default
+    try:
+        waits = tuple(float(x) for x in raw.split(","))
+    except ValueError:
+        waits = ()
+    if not waits or any(not math.isfinite(w) or w < 0 for w in waits):
+        print(f"warning: SWITCHBOARD_FF_LOCK_WAITS={raw!r} is not a list of seconds, using the default", file=sys.stderr)
+        return default
+    return () if waits == (0.0,) else waits
+
+
+# A landing survives a held or stale .git/index.lock on main. A scheduled job killed mid-`git reset`, an antivirus
+# scan or an indexer can hold main's index.lock when a worker's branch lands. The fast-forward then waits
+# (FF_LOCK_WAITS, 30 s in all, one budget across the rebase retries too), and a lock that outlasts the waits makes
+# the landing "blocked", not "failed": the work did not fail. The sweep lands it once the lock is gone
+# (retry_stale_lock_landings). Nothing here deletes a lock file: on Windows no holder check proves one stale.
+FF_LOCK_WAITS = _ff_lock_waits()
+FF_LOCK_RETRIES = len(FF_LOCK_WAITS)
+FF_LOCK_BUDGET_SECONDS = sum(FF_LOCK_WAITS)
+INDEX_LOCK_PREFIX = "main's .git/index.lock"
+# git's own message when another process holds a lock file: "Unable to create '<path>.lock': File exists."
+# Match that, not any ".lock" text, so a merge error that names a tracked file such as poetry.lock still fails at
+# once, and an unwritable checkout ("Permission denied") never reads as a held lock.
+GIT_LOCK_ERROR = re.compile(r"Unable to create '[^']*\.lock': File exists")
+
 DEFAULTS = {
     # 0 (or absent) = no cap on concurrent workers (the owner's call:
     # RAM, timeouts and quota are the only limits that matter). A positive number queues the (n+1)th task behind the oldest live
@@ -220,6 +256,12 @@ DEFAULTS = {
     # launches wait, and the commit % and zombie count that raise a capacity
     # alert. 0 turns each one off.
     "max_workers_windows": 3,
+    # A live worker parked on the owner (needs_ruling) and idle this many minutes stops
+    # counting toward the cap (slot_deferred). 0 = always counted.
+    "owner_wait_free_slot_minutes": 10,
+    # An owner-urgent jump-queue row may start one worker above the cap when this much RAM is free and no
+    # memory hold applies (rt-c5e515d479ce); 0 = never above the cap.
+    "owner_urgent_overflow_free_gb": 1.5,
     "commit_hold_pct": 92,
     "memory_hold_floor_workers": 1,
     "spawn_hold_ms": 400,
@@ -1916,20 +1958,47 @@ def pid_alive(pid: int) -> bool:
     return winlink.pid_alive(pid)   # os.kill(pid, 0) would terminate the process on Windows
 
 
-def create_worktree(task_id: str) -> tuple[Path, str]:
+# A ref write git could not finish because another program held the file for a moment. On Windows the main
+# checkout's .git may sit in a synced folder: git writes refs/heads/task/<id>.lock and renames it into place, and Git for
+# Windows retries a refused rename for only about 70 ms, so a sync or virus scan of the new file fails the whole
+# `worktree add` with "couldn't set 'refs/heads/task/<id>'". Those are worth another try; a real conflict (a bad
+# name, main missing) is not.
+WORKTREE_ADD_TRANSIENT_RE = re.compile(
+    r"couldn't set '|cannot lock ref|unable to create '[^']*\.lock'|\.lock': File exists|could not write config"
+    r"|unable to write|Permission denied|Device or resource busy|Invalid argument|Resource temporarily unavailable",
+    re.I)
+WORKTREE_ADD_WAITS = (2.0, 5.0, 10.0)
+
+
+def create_worktree(task_id: str, waits: tuple[float, ...] | None = None) -> tuple[Path, str]:
     branch = f"task/{task_id}"
     path = worktree_path(task_id)
     WORKTREES.mkdir(parents=True, exist_ok=True)
     ensure_fsmonitor_off()
-    if path.exists():
-        stop_fsmonitor_daemon(path)
-        migrate_scratch(path, task_id)
-        remove_shared_links(path)
-        git("worktree", "remove", "--force", str(path), check=False)
-        winlink.rmtree(path, ignore_errors=True)
-    git("worktree", "prune", check=False)
-    git("branch", "-D", branch, check=False)
-    git(*FSMONITOR_OFF, "worktree", "add", "-b", branch, str(path), "main")
+
+    def clear() -> None:
+        if path.exists():
+            stop_fsmonitor_daemon(path)
+            migrate_scratch(path, task_id)
+            remove_shared_links(path)
+            git("worktree", "remove", "--force", str(path), check=False)
+            winlink.rmtree(path, ignore_errors=True)
+        git("worktree", "prune", check=False)
+        git("branch", "-D", branch, check=False)
+
+    clear()
+    waits = WORKTREE_ADD_WAITS if waits is None else waits
+    for attempt in range(len(waits) + 1):
+        try:
+            git(*FSMONITOR_OFF, "worktree", "add", "-b", branch, str(path), "main")
+            break
+        except RuntimeError as exc:
+            if attempt >= len(waits) or not WORKTREE_ADD_TRANSIENT_RE.search(str(exc)):
+                raise
+            log(f"worktree add for {task_id} hit a busy ref or file ({str(exc).splitlines()[-1][:200]}); "
+                f"retry {attempt + 1} of {len(waits)} in {waits[attempt]:g} s")
+            time.sleep(waits[attempt])
+            clear()   # whatever the failed try left (a half-made folder, a branch) goes before the next
     link_shared_state(path)
     return path, branch
 
@@ -2228,7 +2297,42 @@ def tracked_into_ignored_dirs(added: list[str]) -> list[tuple[str, str]]:
     return sorted(seen.items())
 
 
-def finish_branch(task: dict[str, Any], allow_mass_delete: bool = False, accept_main_edits: bool = False) -> dict[str, Any]:
+def git_operation_in_progress(path: Path) -> str:
+    """'rebase', 'merge', 'cherry-pick' or 'revert' when that operation is mid-way in the
+    checkout at `path`, else ""."""
+    markers = (("rebase-merge", "rebase"), ("rebase-apply", "rebase"), ("MERGE_HEAD", "merge"),
+               ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert"))
+    for marker, name in markers:
+        where = git("rev-parse", "--git-path", marker, cwd=path, check=False).stdout.strip()
+        if where and (Path(where) if Path(where).is_absolute() else path / where).exists():
+            return name
+    return ""
+
+
+def ff_merge(branch: str, deadline: float | None = None) -> subprocess.CompletedProcess:
+    """`git merge --ff-only <branch>` on REPO_ROOT, retried with growing waits while git reports a held lock file,
+    until `deadline` (time.monotonic(); default FF_LOCK_BUDGET_SECONDS from now)."""
+    deadline = time.monotonic() + FF_LOCK_BUDGET_SECONDS if deadline is None else deadline
+    ff = git("merge", "--ff-only", branch, check=False)
+    for attempt in range(FF_LOCK_RETRIES):
+        if not ff.returncode or not GIT_LOCK_ERROR.search((ff.stderr or "") + (ff.stdout or "")):
+            return ff
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return ff
+        time.sleep(min(FF_LOCK_WAITS[attempt], left))
+        ff = git("merge", "--ff-only", branch, check=False)
+    return ff
+
+
+def index_lock_failure(ff: subprocess.CompletedProcess) -> bool:
+    """True when this fast-forward failed because main's index.lock was held."""
+    match = GIT_LOCK_ERROR.search((ff.stderr or "") + (ff.stdout or ""))
+    return bool(match) and "index.lock" in match.group(0)
+
+
+def finish_branch(task: dict[str, Any], allow_mass_delete: bool = False, accept_main_edits: bool = False,
+                  keep_scratch: bool = False) -> dict[str, Any]:
     """Commit the worktree, rebase onto main, fast-forward main. Returns
     {landed: bool, commit, reason}. Never pushes. A conflict leaves the branch
     and worktree in place for a human or a follow-up task. Symlinks that point
@@ -2239,7 +2343,8 @@ def finish_branch(task: dict[str, Any], allow_mass_delete: bool = False, accept_
     path the branch also changes, made after this task started, are refused as
     probable stray writes (see stray_main_writes) unless accept_main_edits is
     set, in which case they are committed on main with attribution as before.
-    On landing, the worktree's own `.amp/in` scratch moves into main's."""
+    On landing, the worktree's own `.amp/in` scratch moves into main's, unless
+    keep_scratch is set (a partial landing: the worker may still need it)."""
     branch, path = task.get("branch"), Path(task.get("worktree") or "")
     if not branch:
         if task.get("worker_id") or task.get("worktree"):
@@ -2259,6 +2364,13 @@ def finish_branch(task: dict[str, Any], allow_mass_delete: bool = False, accept_
                 "reason": f"{REPO_ROOT} has {head or 'a detached HEAD'} checked out, not main; "
                           f"check out main there, then run dispatch.py finish --task-id {task['id']}"}
     has_worktree = path.is_dir() and (path / ".git").exists()
+    busy = git_operation_in_progress(path) if has_worktree else ""
+    if busy:
+        # `git add -A` would commit onto the detached rebase HEAD, and the rebase --abort below
+        # would then reset the worker's hand resolution away (rt-f053b161f78a review). Counted
+        # as a rebase conflict so a grace window keeps running rather than failing the task.
+        return {"landed": False, "conflict": True, "rebase_conflict": True, "files": [], "in_progress": busy,
+                "reason": f"a {busy} is in progress in {path}; finish it (or abort it) and commit, then report again"}
     if has_worktree:
         for rel in ("system/state/todo.json",):
             if winlink.is_shared(path / rel, REPO_ROOT / rel):
@@ -2302,7 +2414,7 @@ def finish_branch(task: dict[str, Any], allow_mass_delete: bool = False, accept_
         outcome = {"landed": True, "commit": git("rev-parse", "--short", "main").stdout.strip(), "changes": 0}
         if rejected:
             outcome["rejected_symlinks"] = rejected
-        if has_worktree:
+        if has_worktree and not keep_scratch:
             outcome["scratch"] = migrate_scratch(path, task["id"])
         return outcome
     # A worker that committed on its own may have committed the loop itself.
@@ -2336,6 +2448,9 @@ def finish_branch(task: dict[str, Any], allow_mass_delete: bool = False, accept_
     else:
         rebase = git("rebase", "main", cwd=path, check=False)
     if rebase.returncode:
+        # git's own words, for the log only: a finish can report a conflict on every file
+        # while the next run rebases cleanly onto the same main, and nothing recorded why.
+        log(f"finish {task['id']}: git rebase main failed: {(rebase.stderr or rebase.stdout or '').strip()[:400]}")
         git("rebase", "--abort", cwd=path, check=False)
         files = [l for l in git("diff", "--name-only", f"main...{branch}", check=False).stdout.split() if l]
         # rebase_conflict marks the three real rebase conflicts (here and the two
@@ -2397,13 +2512,16 @@ def finish_branch(task: dict[str, Any], allow_mass_delete: bool = False, accept_
     if readme_reset:
         git("checkout", "--", README_REL, check=False)
         owner_tabs.forget_own_write(REPO_ROOT, [README_REL])
-    ff = git("merge", "--ff-only", branch, check=False)
+    lock_deadline = time.monotonic() + FF_LOCK_BUDGET_SECONDS   # one lock budget for this landing
+    ff = ff_merge(branch, lock_deadline)
     # main can move between the rebase and the fast-forward (another task landing,
     # a reconciliation commit). That is not a conflict: rebase once more and retry,
     # bounded, before reporting a real failure.
     for _ in range(FF_RETRIES):
         if not ff.returncode or not has_worktree:
             break
+        if GIT_LOCK_ERROR.search((ff.stderr or "") + (ff.stdout or "")):
+            break   # the lock outlasted the waits: report it as a lock below, not as a rebase problem
         rebase = git("rebase", "main", cwd=path, check=False)
         if rebase.returncode:
             git("rebase", "--abort", cwd=path, check=False)
@@ -2412,10 +2530,16 @@ def finish_branch(task: dict[str, Any], allow_mass_delete: bool = False, accept_
             return {"landed": False, "conflict": True, "rebase_conflict": True, "files": changed,
                     "reason": f"rebase conflict on branch {branch} against commits that landed on main meanwhile; "
                               f"resolve in {path} then run dispatch.py finish --task-id {task['id']}"}
-        ff = git("merge", "--ff-only", branch, check=False)
+        ff = ff_merge(branch, lock_deadline)
     if ff.returncode:
         if readme_reset:
             rerender_main_readme()
+        if index_lock_failure(ff):
+            return {"landed": False, "conflict": True, "index_lock": True,
+                    "reason": f"{INDEX_LOCK_PREFIX} was still there after {FF_LOCK_BUDGET_SECONDS:g} s of waits, so main "
+                              f"could not move; branch {branch} is ready and the work itself did not fail; the next "
+                              f"sweep lands it once the lock is gone (if no git command is running, delete "
+                              f"{REPO_ROOT / '.git' / 'index.lock'}, or run dispatch.py finish --task-id {task['id']})"}
         return {"landed": False, "conflict": True, "reason": f"fast-forward of main from {branch} failed: {ff.stderr.strip()[:200]}"}
     outcome = {"landed": True, "commit": git("rev-parse", "--short", "main").stdout.strip(), "changes": len(changed)}
     if rejected:
@@ -2429,7 +2553,7 @@ def finish_branch(task: dict[str, Any], allow_mass_delete: bool = False, accept_
         owner_tabs.forget_own_write(REPO_ROOT, overlap)
     if readme_reset:
         outcome["readme_rerender"] = rerender_main_readme()
-    if has_worktree:
+    if has_worktree and not keep_scratch:
         outcome["scratch"] = migrate_scratch(path, task["id"])
     return outcome
 
@@ -2620,6 +2744,17 @@ def commit_main_overlap(task: dict[str, Any], paths: list[str]) -> dict[str, Any
 # --- worker close-out record -------------------------------------------------------------
 
 CLOSEOUT_HEADING = "## Worker close-outs"
+CLOSEOUT_RESULT_WITHHELD = "(result withheld: it named a private identifier; the full report is in the ledger row)"
+
+
+def _names_private_identifier(text: str, root: Path) -> bool:
+    """True when text names a listed private identifier, or when the list exists and cannot be
+    read (fail closed: the close-out commit would withhold or refuse that line anyway)."""
+    try:
+        listed = private_identifiers.load_list(root)
+    except private_identifiers.ListUnreadable:
+        return True
+    return bool(listed and listed.kinds_in(text))
 
 
 def closeout_line(task: dict[str, Any], status: str, result: str, thread_id: str) -> str:
@@ -2651,6 +2786,14 @@ def record_closeout(task: dict[str, Any], status: str, result: str, thread_id: s
     if private_workstreams.is_private_slug(slug, root):
         result = private_workstreams.WITHHELD_REPORT
     line = closeout_line(task, status, result, thread_id)
+    if _names_private_identifier(line, root):
+        # The commit's redaction used to replace the whole line, task id included, so the check
+        # above never found it and every sweep appended another "(line withheld ...)" to the
+        # same CONTEXT.md. Withhold only the result here, keeping the task id so the line stays
+        # idempotent.
+        line = closeout_line(task, status, CLOSEOUT_RESULT_WITHHELD, thread_id)
+        if _names_private_identifier(line, root):
+            line = f"- {now().date().isoformat()} · `{task['id']}` · {status}: {CLOSEOUT_RESULT_WITHHELD}"
     if sep:
         text = head + sep + tail.rstrip("\n") + "\n" + line + "\n"
     else:
@@ -2674,21 +2817,24 @@ def record_on_main(task: dict[str, Any], status: str = "", result: str = "", thr
     if owner_tabs.sandbox_reaching_main(REPO_ROOT):
         return {"recorded": False, "reason": "sandboxed run; main is not written"}
     rel = owner_tabs.workstream_context_rel(REPO_ROOT, str(task.get("workstream") or ""))
-    # Dirty only with switchboard's own earlier uncommitted close-out or card counts as
-    # clean, so this commit carries those lines too (owner_tabs.is_own_write).
-    # A file that differs from HEAD only in line endings is clean too (owner_tabs._dirty).
-    was_dirty = owner_tabs.dirty_by_others(REPO_ROOT, rel)
-    outcome = record_closeout(task, status, result or str(task.get("summary") or ""),
-                              thread_id or str(task.get("thread_id") or ""), REPO_ROOT)
-    if not outcome.get("recorded"):
+    # Write and commit under the landing lock, so another worker of this workstream
+    # landing the same CONTEXT.md never finds the line mid-commit.
+    with owner_tabs.landing_lock(REPO_ROOT):
+        # Dirty only with switchboard's own earlier uncommitted close-out or card counts as
+        # clean, so this commit carries those lines too (owner_tabs.is_own_write).
+        # A file that differs from HEAD only in line endings is clean too (owner_tabs._dirty).
+        was_dirty = owner_tabs.dirty_by_others(REPO_ROOT, rel)
+        outcome = record_closeout(task, status, result or str(task.get("summary") or ""),
+                                  thread_id or str(task.get("thread_id") or ""), REPO_ROOT)
+        if not outcome.get("recorded"):
+            return outcome
+        if was_dirty:
+            outcome.update(committed=False, reason=f"{rel} had uncommitted edits on main; line appended, left for the next landing to commit")
+            return outcome
+        # A CONTEXT.md this call created (a renamed or brand-new workstream) is untracked;
+        # the helper stages it by explicit path before the path-limited commit.
+        outcome.update(owner_tabs.commit_written_paths(REPO_ROOT, [rel], f"{task['id']}: worker close-out recorded in {rel}"))
         return outcome
-    if was_dirty:
-        outcome.update(committed=False, reason=f"{rel} had uncommitted edits on main; line appended, left for the next landing to commit")
-        return outcome
-    # A CONTEXT.md this call created (a renamed or brand-new workstream) is untracked;
-    # the helper stages it by explicit path before the path-limited commit.
-    outcome.update(owner_tabs.commit_written_paths(REPO_ROOT, [rel], f"{task['id']}: worker close-out recorded in {rel}"))
-    return outcome
 
 
 def command_record(args: argparse.Namespace) -> int:
@@ -2768,17 +2914,21 @@ def record_ruling(task: dict[str, Any], text: str, by: str) -> tuple[bool, dict[
     if owner_tabs.sandbox_reaching_main(REPO_ROOT):
         context: dict[str, Any] = {"recorded": False, "reason": "sandboxed run; main is not written"}
     else:
-        was_dirty = owner_tabs.dirty_by_others(REPO_ROOT, rel)
-        context = record_decision(task, text, REPO_ROOT, by)
-        if context.get("recorded") and not was_dirty:
-            # The shared helper: it stages a new file, and a failed commit is remembered as
-            # switchboard's own write, so the next close-out still commits it.
-            commit = owner_tabs.commit_written_paths(REPO_ROOT, [rel], f"{task['id']}: the owner's decision recorded in {rel}")
-            context["committed"] = bool(commit.get("committed"))
-            if not commit.get("committed"):
-                context["reason"] = commit.get("reason", "")
-        elif context.get("recorded"):
-            context.update(committed=False, reason=f"{rel} had uncommitted edits on main; line appended, left for the next landing")
+        # Write and commit as one step under the landing lock: a record-only steer's line
+        # that sits uncommitted, even for seconds, lets a worker's finish that lands the same
+        # CONTEXT.md in that gap refuse it as a stray write.
+        with owner_tabs.landing_lock(REPO_ROOT):
+            was_dirty = owner_tabs.dirty_by_others(REPO_ROOT, rel)
+            context = record_decision(task, text, REPO_ROOT, by)
+            if context.get("recorded") and not was_dirty:
+                # The shared helper: it stages a new file, and a failed commit is remembered as
+                # switchboard's own write, so the next close-out still commits it.
+                commit = owner_tabs.commit_written_paths(REPO_ROOT, [rel], f"{task['id']}: the owner's decision recorded in {rel}")
+                context["committed"] = bool(commit.get("committed"))
+                if not commit.get("committed"):
+                    context["reason"] = commit.get("reason", "")
+            elif context.get("recorded"):
+                context.update(committed=False, reason=f"{rel} had uncommitted edits on main; line appended, left for the next landing")
     ok = proc.returncode == 0 and "error" not in ledger_out
     return ok, {k: v for k, v in ledger_out.items() if k in {"id", "status", "decisions", "_duplicate_decision", "error"}}, context
 
@@ -2887,6 +3037,23 @@ def command_unlock(args: argparse.Namespace) -> int:
 
 # --- origin messages -------------------------------------------------------------------
 
+# The variables that name the calling tab. A child that inherits them acts "from" that tab.
+TAB_IDENTITY_ENV = ("CMUX_WORKSPACE_ID", "CMUX_SURFACE_ID", "WMUX_SURFACE_ID", "WMUX_WORKSPACE_ID")
+
+
+def tab_neutral_env() -> dict[str, str]:
+    """os.environ without the worker's identity (SWITCHBOARD_WORKER*) or the calling tab's.
+
+    rt-14078b3b29aa: a release started by a finishing worker's report inherited
+    that worker's CMUX_WORKSPACE_ID. It launched the next queued row and bound the new tab
+    correctly, then notify("started") ran report-to-cos.sh with no --workspace-ref, which
+    resolved the finishing worker's tab from the env and wrote it over the new row's ref.
+    Two rows ended on the same workspace ref, reap refused to close it ("held by live row"),
+    and steers for them went to the wrong tab until the next sweep healed the refs. Every
+    background child dispatch starts is tab-neutral now."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("SWITCHBOARD_WORKER") and k not in TAB_IDENTITY_ENV}
+
+
 def notify(task_id: str, text: str, status: str = "active", urgent: bool = False) -> dict[str, Any]:
     """One plain line to the origin surface via report-to-cos.sh (no hooks)."""
     task = ledger.find_task(ledger.load_payload(), task_id) or {}
@@ -2900,8 +3067,11 @@ def notify(task_id: str, text: str, status: str = "active", urgent: bool = False
         cmd += ["--workstream", task["workstream"]]
     if urgent:
         cmd.append("--urgent")
+    # The row's own tab, never the caller's: report-to-cos.sh otherwise resolves CMUX_WORKSPACE_ID.
+    if re.fullmatch(r"workspace:\d+", task.get("workspace_ref") or ""):
+        cmd += ["--workspace-ref", task["workspace_ref"]]
     cmd.append(text)
-    env = {k: v for k, v in os.environ.items() if not k.startswith("SWITCHBOARD_WORKER")}
+    env = tab_neutral_env()
     env["REPORT_TO_COS_NO_HOOKS"] = "1"
     result = run(cmd, env=env, timeout=180)
     try:
@@ -2929,6 +3099,295 @@ def live_workers(payload: dict[str, Any]) -> list[dict[str, Any]]:
             continue  # worker gone without a report; the sweep fails it
         out.append(t)
     return out
+
+
+# A worker that only waits on the owner gives up its slot. A worker once sat idle for hours
+# on "waiting on the owner", held one of the three Windows slots, and four tasks queued
+# behind it. Such a row
+# stays active, keeps its tab, worktree and session, and the owner's answer still arrives as
+# a steer that resumes it in place; it just stops counting toward the cap once it has been
+# parked and idle for dispatch.owner_wait_free_slot_minutes. A worker that is still doing
+# something (a turn in flight, recent transcript or sub-agent writes, a background command
+# with no completion notice, a queued steer, a landing conflict) keeps its slot.
+# A background Bash opens its tool result with the first line; a background sub-agent with
+# the second (its agentId is the task id its completion notice names).
+BACKGROUND_STARTED = re.compile(r"\s*(?:Command running in background with ID: ([A-Za-z0-9_-]+)"
+                                r"|Async agent launched successfully.*?agentId: ([A-Za-z0-9_-]+))", re.S)
+BACKGROUND_ENDED = re.compile(r"<task-id>([A-Za-z0-9_-]+)</task-id>")
+_SLOT_DEFER_CACHE: dict[tuple[str, str], tuple[float, str | None]] = {}
+SLOT_DEFER_CACHE_SECONDS = 30
+# rt-a760813b3498: a worker asked the owner to save a key (ask-cos.sh q1) and ended its turn
+# on "reply saved in CoS". turn_wait.py did not read that closing line as an ask, so the row
+# never got needs_ruling, and slot_deferred looked only at needs_ruling. It held one of three
+# Windows slots for four hours, flagged stale for most of them, while four owner asks queued.
+# So any of three signs now parks an idle worker:
+# the owner-wait mark, an unanswered ask-cos.sh question on the row, or the stale mark
+# expire-leases writes (no heartbeat for 30 minutes and not Running). The idle evidence
+# below is unchanged, so a worker still doing something keeps its slot whatever the sign.
+SLOT_PARK_KINDS = ("owner", "question", "stale")
+
+
+def open_worker_question(task: dict[str, Any]) -> dict[str, Any] | None:
+    """The newest ask-cos.sh question on the row that has no answer yet, or None."""
+    open_q = [q for q in task.get("worker_questions") or [] if isinstance(q, dict) and not q.get("answered")]
+    return open_q[-1] if open_q else None
+
+
+def slot_park_signal(task: dict[str, Any]) -> tuple[str, datetime | None, str] | None:
+    """(kind, since, label) when a live row shows a sign that it waits rather than works, else
+    None. kind is one of SLOT_PARK_KINDS; `since` is when that wait began; label names it."""
+    if ledger.owner_wait_marked(task):
+        return ("owner", ledger.parse_iso(task.get("needs_ruling_at")) or ledger.parse_iso(task.get("updated_at")),
+                "waiting on the owner")
+    question = open_worker_question(task)
+    if question is not None:
+        qid = str(question.get("id") or "a question")
+        return ("question", ledger.parse_iso(question.get("asked_at")) or ledger.parse_iso(question.get("delivered_at")),
+                f"waiting on the owner ({qid} unanswered)")
+    if task.get("stale_since"):
+        # Never updated_at: a sweep notice writes it, and the wait must not restart on its own line.
+        beat = ledger.parse_iso(task.get("heartbeat_at") or task.get("started_at"))
+        return ("stale", beat or ledger.parse_iso(task.get("stale_since")) or ledger.parse_iso(task.get("created_at")),
+                "stopped (no heartbeat, not Running)")
+    return None
+
+
+def _record_parts(record: dict[str, Any]) -> list[str]:
+    """The texts of a transcript record's tool results and user text, one per part, for
+    the background-task scan. Assistant prose never counts: a worker that writes the phrase
+    in a message has not started anything."""
+    if record.get("type") == "queue-operation":
+        return [str(record.get("content") or "")]
+    if record.get("type") != "user":
+        return []
+    content = (record.get("message") or {}).get("content")
+    if isinstance(content, str):
+        return [content]
+    parts: list[str] = []
+    for part in content or []:
+        if not isinstance(part, dict):
+            continue
+        inner = part.get("content") if part.get("type") == "tool_result" else part.get("text")
+        if isinstance(inner, list):
+            parts.extend(str(i.get("text") or "") for i in inner if isinstance(i, dict))
+        else:
+            parts.append(str(inner or ""))
+    return parts
+
+
+def claude_background_pending(session_id: str, since: datetime) -> list[str]:
+    """Background commands a Claude worker started after `since` with no completion
+    notice yet: their ids, oldest first. A run_in_background Bash answers "Command
+    running in background with ID: <id>" and later a <task-notification> naming
+    <task-id><id></task-id> (completed, failed or killed); a background sub-agent answers
+    "Async agent launched successfully ... agentId: <id>". Only the main thread counts, and
+    a start only when a tool result opens with that line: a grep or cat that prints another
+    transcript's start line has started nothing."""
+    path = claude_transcript_path(session_id)
+    if path is None:
+        return []
+    started: dict[str, None] = {}
+    ended: set[str] = set()
+    try:
+        with path.open(encoding="utf-8") as handle:
+            for line in handle:
+                if "background with ID" not in line and "agentId" not in line and "<task-id>" not in line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if record.get("isSidechain"):
+                    continue
+                stamp = ledger.parse_iso(record.get("timestamp"))
+                for text in _record_parts(record):
+                    if text.lstrip().startswith("<task-notification>"):
+                        # Only a completion notice ends a task, never a cat of another transcript.
+                        ended.update(BACKGROUND_ENDED.findall(text))
+                    begun = BACKGROUND_STARTED.match(text)
+                    if begun and stamp is not None and stamp >= since:
+                        started.setdefault(begun.group(1) or begun.group(2))
+    except (OSError, ValueError):
+        return []
+    return [t for t in started if t not in ended]
+
+
+def owner_wait_free_minutes(cfg: dict[str, Any]) -> float:
+    try:
+        return float(cfg.get("owner_wait_free_slot_minutes", DEFAULTS["owner_wait_free_slot_minutes"]) or 0)
+    except (TypeError, ValueError):
+        return float(DEFAULTS["owner_wait_free_slot_minutes"])
+
+
+def slot_deferred(task: dict[str, Any], cfg: dict[str, Any], agents: dict[str, Any] | None = None,
+                  at: datetime | None = None) -> str | None:
+    """Why a live row that only waits holds no worker slot, or None while it holds one.
+    Needs all of: an active row with a slot_park_signal (marked waiting on the owner, an
+    unanswered ask-cos.sh question, or the stale mark) for owner_wait_free_slot_minutes;
+    no undelivered steer and no landing conflict; and an idle worker. A Claude worker is idle when its last turn
+    ended, its own files (transcript, sub-agent and background output) show nothing for the
+    same minutes, and no background command it started in the last wedged_hours is still
+    running. Another agent is idle when its cmux stamp reads Idle or Needs input and neither
+    stamp nor heartbeat moved for those minutes. Unreadable evidence keeps the slot."""
+    minutes = owner_wait_free_minutes(cfg)
+    signal = slot_park_signal(task) if minutes > 0 and task.get("status") == "active" else None
+    if signal is None:
+        return None
+    kind, since, label = signal
+    if (task.get("landing") or {}).get("state") == "conflict" or task.get("usage_limit"):
+        return None
+    if any(isinstance(s, dict) and not s.get("delivered_at") for s in task.get("pending_steers") or []):
+        return None   # the owner's answer is on its way in; the worker is about to run
+    at = at or now()
+    window = timedelta(minutes=minutes)
+    if since is None or at - since < window:
+        return None
+    thread = str(task.get("thread_id") or "")
+    key = (str(task.get("id") or ""), f"{kind}:{since.isoformat()}")
+    cached = _SLOT_DEFER_CACHE.get(key)
+    if cached is not None and cached[0] > time.monotonic():
+        return cached[1]
+    why: str | None = None
+    if CLAUDE_SESSION_ID.match(thread):
+        live = claude_liveness(thread)
+        activity = (live or {}).get("activity_at")
+        try:
+            hold = timedelta(hours=float(cfg.get("wedged_hours") or DEFAULTS["wedged_hours"]))
+        except (TypeError, ValueError):
+            hold = timedelta(hours=float(DEFAULTS["wedged_hours"]))
+        if live is not None and live.get("idle_since") is not None \
+                and (activity is None or at - activity >= window) \
+                and not claude_background_pending(thread, at - hold):
+            idle_for = int((at - max(since, activity or since)).total_seconds() // 60)
+            why = f"{label} and idle {idle_for}m"
+    elif thread:
+        agent = (ledger.live_agents() if agents is None else agents).get(thread) or {}
+        stamped = datetime.fromtimestamp(agent["state_ts"], tz=timezone.utc) if agent.get("state_ts") else None
+        beat = ledger.parse_iso(task.get("heartbeat_at"))
+        quiet = beat is None or at - beat >= window
+        if agent.get("state") in {"Idle", "Needs input"} and stamped is not None and at - stamped >= window and quiet:
+            why = f"{label} and idle {int((at - max(since, stamped)).total_seconds() // 60)}m"
+        elif kind == "stale" and quiet and agent.get("state") in {"", "Idle", "Needs input"}:
+            # wmux keeps no stamp, so a missing one proves nothing: the thread's own last turn
+            # must have ended (unreadable evidence keeps the slot).
+            ended = thread_idle_since(thread)
+            if ended is not None and at - ended >= window:
+                why = f"{label} and idle {int((at - max(since, ended)).total_seconds() // 60)}m"
+    _SLOT_DEFER_CACHE[key] = (time.monotonic() + SLOT_DEFER_CACHE_SECONDS, why)
+    return why
+
+
+def slot_workers(payload: dict[str, Any], cfg: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """(rows that count toward the worker cap, live rows that only wait and do not).
+    live_workers less slot_deferred rows; every capacity decision reads this. A parked copy
+    carries slot_why and slot_kind (owner, question or stale)."""
+    counted, parked = [], []
+    agents: dict[str, Any] | None = None
+    for task in live_workers(payload):
+        signal = slot_park_signal(task) if task.get("status") == "active" else None
+        if signal is not None:
+            if agents is None:
+                agents = ledger.live_agents()
+            try:
+                why = slot_deferred(task, cfg, agents)
+            except Exception as error:  # noqa: BLE001  (unreadable evidence keeps the slot; capacity never breaks)
+                log(f"{task.get('id')}: slot check failed, row stays counted ({error})")
+                why = None
+            if why:
+                parked.append({**task, "slot_why": why, "slot_kind": signal[0]})   # a copy: the ledger row is never changed
+                continue
+        counted.append(task)
+    return counted, parked
+
+
+def announce_slot_parks(cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    """One line to the origin when a live row stops holding a worker slot because it has an
+    unanswered ask-cos.sh question or went stale (rt-a760813b3498). The row stays active
+    with its tab, worktree and session; the line says so, so CoS knows queued work may now
+    start and that the owner's answer still resumes it. Once per wait: slot_parked_key
+    records which one was told. A row marked waiting on the owner already sent its ask to
+    CoS through turn_wait.py, so it gets no second line. Runs in the sweep after release."""
+    payload = ledger.load_payload()
+    _, parked = slot_workers(payload, cfg)
+    told: list[dict[str, Any]] = []
+    for row in parked:
+        kind = str(row.get("slot_kind") or "")
+        signal = slot_park_signal(row)
+        if kind not in {"question", "stale"} or signal is None or signal[1] is None:
+            continue
+        key = f"{kind}:{signal[1].isoformat()}"
+        if row.get("slot_parked_key") == key:
+            continue
+        why = str(row.get("slot_why") or signal[2])
+
+        def mark(p, tid=row["id"], key=key, why=why):
+            live = ledger.find_task(p, tid)
+            if live is None or live.get("status") != "active" or live.get("slot_parked_key") == key:
+                return None
+            live.update(slot_parked_key=key, slot_parked_at=ledger.now_iso(), slot_parked_why=why)
+            return dict(live)
+
+        if not ledger.locked_mutation(mark):
+            continue
+        ref = str(row.get("workspace_ref") or "its tab")
+        if kind == "question":
+            question = open_worker_question(row) or {}
+            text = (f"holds no worker slot now: {why}. Its tab ({ref}) and session stay open, so queued work can take "
+                    f"the slot, and the owner's answer to {question.get('id') or 'its question'} still resumes it as a steer")
+        else:
+            text = (f"holds no worker slot now: {why}, branch {row.get('branch') or '?'} not landed. Its tab ({ref}) and "
+                    f"session stay open, so queued work can take the slot; it counts again as soon as it works, and a "
+                    f"steer resumes it")
+        notify(row["id"], text, status="active")
+        log(f"{row['id']}: slot freed ({why}); origin told once")
+        told.append({"task_id": row["id"], "kind": kind, "why": why})
+    return told
+
+
+SLOT_PARK_PREFIX = "holds no worker slot now:"
+SLOT_PARK_RESUMED = {
+    "steer": "working again: the owner's answer reached the worker, so it holds a worker slot again",
+    "sweep": "working again: its wait on the owner is over, so it holds a worker slot again",
+    # The told wait ended but the row is still idle or stale: no claim either way until the next sweep reads it.
+    "other": "its wait on the owner is over; the next sweep says whether it holds a worker slot",
+}
+
+
+def end_slot_park(task: dict[str, Any], *, by: str, stamp: str) -> bool:
+    """In place: a row that announce_slot_parks() told CoS "holds no worker slot now" while it waited, whose wait has
+    since ended, drops that record and that summary. Without this the line stayed after the owner's answer, so CoS read
+    two working rows as freed slots while capacity counted them and queued rows waited on them
+    (rt-c5e515d479ce). True when it changed. The same wait still open keeps its record:
+    the key names which wait was told."""
+    if task.get("status") not in {"routing", "active"} or not task.get("slot_parked_key"):
+        return False
+    signal = slot_park_signal(task)
+    if signal is not None and signal[1] is not None and f"{signal[0]}:{signal[1].isoformat()}" == task["slot_parked_key"]:
+        return False
+    for key in ("slot_parked_key", "slot_parked_at", "slot_parked_why"):
+        task.pop(key, None)
+    # The told line always goes once its wait is over (code review: kept while the row was also stale, it could stay
+    # for good). Another wait still open gets no "working again" line: the next announce_slot_parks() tells CoS about
+    # that wait in its own words, because the told key is gone.
+    if str(task.get("summary") or "").strip().lower().startswith(SLOT_PARK_PREFIX):
+        task["summary"] = SLOT_PARK_RESUMED["other"] if signal is not None else SLOT_PARK_RESUMED.get(by, SLOT_PARK_RESUMED["sweep"])
+    task.update(slot_park_ended_at=stamp, slot_park_ended_by=by, updated_at=stamp)
+    return True
+
+
+def end_answered_slot_parks() -> list[str]:
+    """Sweep pass: end_slot_park() for every live row, so an answer recorded any way (a steer, the inbox, CoS's record)
+    clears the "holds no worker slot now" line within one tick. Returns the task ids it changed."""
+    stamp = ledger.now_iso()
+
+    def mutate(payload):
+        return [str(row.get("id")) for row in payload.get("tasks", [])
+                if row.get("slot_parked_key") and end_slot_park(row, by="sweep", stamp=stamp)]
+
+    changed = ledger.locked_mutation(mutate) or []
+    for tid in changed:
+        log(f"{tid}: slot park ended; summary refreshed")
+    return changed
 
 
 def _on_windows() -> bool:
@@ -3027,9 +3486,13 @@ def commit_hold_reason(cfg: dict[str, Any], memory: dict[str, Any] | None = None
             f"of the current limit; closing apps or a reboot frees it")
 
 
-def at_capacity(live: int, cfg: dict[str, Any], memory: dict[str, Any] | None = None) -> bool:
+def at_capacity(live: int, cfg: dict[str, Any], memory: dict[str, Any] | None = None,
+                running: int | None = None) -> bool:
+    """`live` is the slot count against the cap; `running` (default `live`) is every live
+    worker process, which the memory hold's floor counts: a worker parked on the owner
+    holds no slot but still holds memory."""
     cap = worker_cap(cfg)
-    return (cap is not None and live >= cap) or bool(commit_hold_reason(cfg, memory, live=live))
+    return (cap is not None and live >= cap) or bool(commit_hold_reason(cfg, memory, live=live if running is None else running))
 
 
 NOT_STARTED_AFTER = timedelta(seconds=int(os.environ.get("SWITCHBOARD_NOT_STARTED_SECONDS") or 600))
@@ -3178,6 +3641,60 @@ def failed_dependency(task: dict[str, Any], payload: dict[str, Any]) -> tuple[st
 MAINTENANCE_WORKSTREAM = "switchboard-maintenance"
 
 
+def jumps_queue(task: dict[str, Any]) -> bool:
+    """A row marked to jump the queue (router-dispatch.sh --jump-queue or `dispatch.py
+    jump-queue`). A dispatch fix (rt-14078b3b29aa) once waited behind 8 owner tasks
+    while the queue it was fixing stayed stuck, and no surface had a way to move it up. It
+    was later widened (rt-b2ae5dc60d26): an owner ask of any workstream jumps when the owner
+    says it is urgent or is waiting at the laptop. mark_jump_queue() is the only writer, and it refuses an owner-topic
+    row without a reason, so the marker always says who and why. A marked row goes first in
+    line for the next free slot; it never runs past the worker cap or a memory, usage-limit
+    or dated hold."""
+    return bool(task.get("jump_queue"))
+
+
+def mark_jump_queue(task_id: str, origin: str, reason: str = "", by: str = "") -> tuple[dict[str, Any] | None, str]:
+    """Mark a queued or routing row to jump the queue. A switchboard-maintenance row is a switchboard
+    breakage fix and needs no reason. Any other workstream is an owner ask and needs the
+    reason in plain words (the owner said it is urgent, or the owner is waiting at the
+    laptop): CoS marks only a row the owner asked for. The row records who marked it (`by`,
+    default the origin surface) and why. Returns (row, "") or (None, why it was refused)."""
+    why: list[str] = []
+    reason = " ".join(str(reason or "").split())
+
+    def mutate(payload):
+        row = ledger.find_task(payload, task_id)
+        if row is None:
+            why.append(f"no task {task_id}")
+            return None
+        maintenance = str(row.get("workstream") or "") == MAINTENANCE_WORKSTREAM
+        if not maintenance and not reason:
+            why.append(f"--jump-queue on an owner ask ({row.get('workstream') or 'no workstream'}) needs a reason: "
+                       f"the owner said it is urgent, or the owner is waiting at the laptop (--jump-reason / --reason)")
+            return None
+        if row.get("status") not in {"queued", "routing"}:
+            why.append(f"{task_id} is {row.get('status')}, not waiting to start")
+            return None
+        row["jump_queue"] = {"at": ledger.now_iso(), "origin": origin, "by": by or origin,
+                             "kind": "switchboard-fix" if maintenance else "owner-urgent",
+                             "reason": reason or "switchboard breakage fix"}
+        row["updated_at"] = ledger.now_iso()
+        return dict(row)
+
+    row = ledger.locked_mutation(mutate)
+    if row is not None:
+        log(f"{task_id}: marked to jump the queue by {by or origin}: {row['jump_queue']['reason']}")
+    return row, (why[0] if why else "")
+
+
+def jump_note(task: dict[str, Any]) -> str:
+    """The plain words a report line carries for a row that jumped: who marked it and why."""
+    mark = task.get("jump_queue")
+    if not isinstance(mark, dict):
+        return "it jumped the queue"
+    return f"it jumped the queue ({mark.get('by') or mark.get('origin') or 'cos'}: {mark.get('reason') or 'urgent'})"
+
+
 def queue_rank(task: dict[str, Any], cfg: dict[str, Any], at: datetime | None = None) -> tuple[int, float]:
     """Sort key for who gets a free slot: (class, created). Class 0 is the owner's own asks
     (every workstream but switchboard-maintenance) and class 1 is switchboard fixing itself, which CoS
@@ -3187,6 +3704,8 @@ def queue_rank(task: dict[str, Any], cfg: dict[str, Any], at: datetime | None = 
     last in its class."""
     born = ledger.parse_iso(task.get("created_at"))
     created = born.timestamp() if born else float("inf")
+    if jumps_queue(task):
+        return (-1, created)   # an urgent switchboard fix or owner ask (--jump-queue) takes the next free slot
     if cfg.get("queue_owner_first", DEFAULTS["queue_owner_first"]) is False \
             or str(task.get("workstream") or "") != MAINTENANCE_WORKSTREAM:
         return (0, created)
@@ -3263,6 +3782,159 @@ def launch_hold_text(hold: dict[str, Any]) -> str:
     return f"held until {usage_limits.pacific(hold['until'])} because {hold['reason']}"
 
 
+# --- the switchboard hold (`dispatch.py hold on|off`, rt-5173ebc3e043) ------------------------
+# One switch in system/state/dispatch-hold.json, never router.yaml: a hand-edited TEMP hold
+# in router.yaml was once reverted by CoS and put back by a worker that took the revert for
+# a file-sync glitch, and nothing ran for nine hours.
+
+def owner_hold() -> dict[str, Any] | None:
+    """The switchboard hold in force, or None (dispatch_hold.current; a broken file is a hold)."""
+    return dispatch_hold.current(STATE_DIR)
+
+
+def hold_blocks(task: dict[str, Any]) -> dict[str, Any] | None:
+    """The hold that keeps `task` from launching, or None. A row dispatched
+    --through-hold (the repair a hold exists for) is never held."""
+    if task.get("through_hold"):
+        return None
+    return owner_hold()
+
+
+def hold_queue_reason(hold: dict[str, Any]) -> str:
+    return f"waiting on the switchboard hold ({dispatch_hold.describe(hold)}); it starts when the hold lifts"
+
+
+HOLD_NOTICE_SENDER = "switchboard hold"
+HOLD_TELL_TEXT = ("switchboard hold on: new worker launches are {described}. You are not stopped: finish your task as usual "
+                  "unless that reason says otherwise. Never edit system/config/router.yaml or any other file to keep, "
+                  "re-apply or lift a hold; the hold lives only in dispatch.py hold. A notice tells you when it lifts.")
+HOLD_LIFT_TEXT = ("switchboard hold lifted by {by} at {at} (it was {described}). New workers launch again. Carry on as usual, "
+                  "and undo nothing you did for the hold except a pause it asked for.")
+
+
+def hold_notice(task_id: str, text: str) -> dict[str, Any]:
+    """Tell one running worker about the hold. A switchboard notice, never a same-task steer:
+    a steer counts as the owner's answer (it answers the worker's open question, ends its
+    owner wait and closes its ruling to-do) and says "the owner's words follow", which a
+    hold notice is not (code review, rt-5173ebc3e043). Only a live Claude tab gets it;
+    anything else is skipped and nothing is ever spawned."""
+    row = ledger.find_task(ledger.load_payload(), task_id) or {}
+    ref = str(row.get("workspace_ref") or "")
+    if row.get("status") not in {"routing", "active"} or not ref.startswith("workspace:"):
+        return {"task_id": task_id, "status": "skipped", "reason": "no running worker tab"}
+    if str(row.get("agent") or agent_kind()) != "claude":
+        return {"task_id": task_id, "status": "skipped", "reason": "not a Claude worker; tell it by hand"}
+    message = (f"switchboard notice for {task_id} from dispatch.py hold (not the owner's words, and not an answer to any "
+               f"question you asked). Sent {owner_time.label(datetime.now(timezone.utc))}.\n\n{text}")
+    try:
+        sent = cmux_agent_message(ref, message, sender=HOLD_NOTICE_SENDER)
+    except Exception as error:  # noqa: BLE001  (one worker's notice never stops the hold from changing)
+        return {"task_id": task_id, "status": "failed", "reason": str(error)[:200]}
+    if sent.get("ok"):
+        log(f"hold notice delivered to {task_id} ({ref})")
+        return {"task_id": task_id, "status": "delivered", "delivered": True}
+    return {"task_id": task_id, "status": "failed", "reason": str(sent.get("reason") or "not delivered")[:200]}
+
+
+def live_worker_rows(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    return [t for t in payload.get("tasks", []) if t.get("status") in {"routing", "active"} and t.get("worker_id")]
+
+
+def command_hold(args: argparse.Namespace) -> int:
+    """`dispatch.py hold on|off|status|tell`: the one way to hold new workers."""
+    action = args.hold_action
+    worker = os.environ.get("SWITCHBOARD_WORKER_TASK_ID") or os.environ.get("SWITCHBOARD_WORKER_ID")
+    if action in {"on", "off"} and worker:
+        # The incident behind the hold was a worker putting a hold back. CoS sets and lifts holds;
+        # a worker that needs one asks CoS through ask-cos.sh.
+        print(json.dumps({"status": "rejected", "reason": f"a worker ({worker}) never sets or lifts the switchboard hold; "
+                          "ask CoS through ask-cos.sh"}))
+        return 2
+    payload = ledger.load_payload()
+    queued = [t for t in payload.get("tasks", []) if t.get("status") == "queued"]
+    live = live_worker_rows(payload)
+    if action == "status":
+        hold = owner_hold()
+        waiting = [t["id"] for t in queued if hold_blocks(t) is not None]
+        out = {"held": hold is not None, "hold": hold, "text": dispatch_hold.describe(hold) if hold else "",
+               "queued_waiting": waiting, "live_workers": [t["id"] for t in live],
+               "message": (f"New workers are {dispatch_hold.describe(hold)}. {len(waiting)} queued wait on it; "
+                           f"{len(live)} running." if hold else "No hold: new workers launch as usual.")}
+        print(json.dumps(out))
+        return 0
+    if action == "tell":
+        if owner_hold() is None:
+            print(json.dumps({"status": "rejected", "reason": "no hold is on", "message": "No hold is on; nothing recorded."}))
+            return 2
+        told = dispatch_hold.record_told(list(args.task_id or []), STATE_DIR)
+        print(json.dumps({"status": "ok", "told": told,
+                          "message": f"Recorded: {len(told)} worker(s) get a notice when the hold lifts."}))
+        return 0
+    if action == "on":
+        try:
+            hold, created = dispatch_hold.turn_on(args.by or "", args.reason or "", STATE_DIR)
+        except ValueError as error:
+            print(json.dumps({"status": "rejected", "reason": str(error)}))
+            return 2
+        steers: list[dict[str, Any]] = []
+        if args.tell_running:
+            text = HOLD_TELL_TEXT.format(described=dispatch_hold.describe(hold))
+            for row in live:
+                steers.append(hold_notice(row["id"], text))
+            dispatch_hold.record_told([s["task_id"] for s in steers if s["status"] == "delivered"], STATE_DIR)
+        publish = publish_hold_status()
+        message = (f"Hold {'on' if created else 'updated'}: new workers are {dispatch_hold.describe(hold)}. "
+                   f"{len(queued)} queued wait; {len(live)} running keep going"
+                   + (f" and {sum(1 for s in steers if s['status'] == 'delivered')} were told" if args.tell_running else "")
+                   + ". Lift it with dispatch.py hold off --by <name>.")
+        print(json.dumps({"status": "on", "created": created, "hold": hold, "told": steers, "publish": publish,
+                          "message": message}))
+        return 0
+    # off
+    try:
+        lifted = dispatch_hold.turn_off(args.by or "", STATE_DIR)
+    except ValueError as error:
+        print(json.dumps({"status": "rejected", "reason": str(error)}))
+        return 2
+    if lifted is None:
+        print(json.dumps({"status": "off", "lifted": None, "message": "No hold was on."}))
+        return 0
+    text = HOLD_LIFT_TEXT.format(by=lifted["lifted_by"], at=dispatch_hold.when(lifted["lifted_at"]),
+                                 described=dispatch_hold.describe(lifted))
+    live_ids = {t["id"] for t in live}
+    steers = []
+    for told in lifted.get("told") or []:
+        task_id = str(told.get("task_id") or "")
+        if task_id in live_ids:   # a finished worker needs no steer, and a continuation would start work
+            steers.append(hold_notice(task_id, text))
+    released = None if args.no_release else release_now(argparse.Namespace(sync=False), config())
+    publish = publish_hold_status()
+    message = (f"Hold lifted by {lifted['lifted_by']} ({dispatch_hold.describe(lifted)}). "
+               f"{len(queued)} queued start as slots allow; told {sum(1 for s in steers if s['status'] == 'delivered')} of "
+               f"{len(steers)} running worker(s) that knew about the hold.")
+    print(json.dumps({"status": "off", "lifted": lifted, "steered": steers, "release": released, "publish": publish,
+                      "message": message}))
+    return 0
+
+
+def publish_hold_status() -> str:
+    """Refresh the sidebar status at once (detached, best effort); the tick covers a miss."""
+    if os.environ.get("SWITCHBOARD_TEST_SANDBOX") == "1" or STATE_DIR != REPO_ROOT / "system" / "state":
+        return "skipped"
+    script = SCRIPTS / "publish-running-tasks-status.sh"
+    log_path = STATE_DIR / "worker-dispatch" / "hooks.log"
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("ab") as out:
+            subprocess.Popen(["bash", str(script)], stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                             cwd=str(REPO_ROOT), env=tab_neutral_env(), close_fds=True,
+                             **({"creationflags": 0x08000200} if os.name == "nt" else {"start_new_session": True}))
+        return "started"
+    except OSError as error:
+        log(f"hold status publish not started ({error}); the next tick publishes it")
+        return "failed"
+
+
 def queue_hold(task: dict[str, Any], payload: dict[str, Any], cfg: dict[str, Any] | None = None) -> str | None:
     """Why a queued row cannot take a free slot now, apart from capacity, or None when it
     can. The same holds release_queued() applies: a continuation owns its work, a
@@ -3270,6 +3942,8 @@ def queue_hold(task: dict[str, Any], payload: dict[str, Any], cfg: dict[str, Any
     quiet-window task. A held row never makes a fresh dispatch wait."""
     if continuation_heir(task, payload) is not None:
         return "continuation"
+    if hold_blocks(task) is not None:
+        return "hold"
     dep = unmet_dependency(task, payload)
     if dep is not None:
         return str(dep["id"])
@@ -3304,7 +3978,7 @@ def release_now(args: argparse.Namespace, cfg: dict[str, Any]) -> str:
             command_release(argparse.Namespace())
         return "inline"
     log_path = STATE_DIR / "worker-dispatch" / "hooks.log"
-    env = {k: v for k, v in os.environ.items() if not k.startswith("SWITCHBOARD_WORKER")}
+    env = tab_neutral_env()
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("ab") as out:
@@ -3315,6 +3989,41 @@ def release_now(args: argparse.Namespace, cfg: dict[str, Any]) -> str:
     except OSError as error:
         log(f"release after a yielded slot not started ({error}); the next sweep runs it")
         return "failed"
+
+
+def clock_clause(repo: Any, now: datetime | None = None) -> str:
+    """The launch time in the owner's zone with UTC beside it, and how to read the clock.
+    Git Bash on Windows has no zone database, so `TZ=America/Los_Angeles date` there prints
+    UTC with no zone label, and a worker that reads it as local time is hours off."""
+    stamp = owner_time.label(now or datetime.now(timezone.utc))
+    return (f"Clock: this prompt was written {stamp}. Every time you show the owner names its zone, Pacific (PT) unless "
+            f"SWITCHBOARD_TZ says otherwise. Ledger and state times ending in Z or +00:00 are UTC; running-task-state.py show "
+            f"lists each one in the owner's zone under _times. For the current time run python3 {repo}/system/scripts/owner_time.py now; "
+            f"for a ledger time, python3 {repo}/system/scripts/owner_time.py convert <time>. Never read the clock from `date` "
+            f"in Git Bash on Windows: it has no zone database, so `TZ=America/Los_Angeles date` prints UTC with no zone label.")
+
+
+WEB_STEPS_CLAUSE = (
+    "Web steps are yours: a step on a website (a dashboard, a console, an account setting, a sign-up, a token "
+    "edit) is the worker's, never a question of who does it. Do it with Claude in Chrome in the owner's Brave: sign in with "
+    "Brave's saved sign-in and password autofill, or with Google sign-in and consent on the owner's account. Never read, "
+    "type, copy, or export a password, cookie, or key value (the guard refuses a typed key or card number); a key a site "
+    "shows goes to the owner as the one add-command line from the keys rule below. A brief with a web step starts you with "
+    "the extension; if yours did not, ask for a signed-in relaunch through ask-cos.sh, with you doing the step as the "
+    "default. Stop and ask CoS only at a hard limit: a passkey, 2FA, or Windows Hello prompt; a site with no saved sign-in "
+    "and no Google sign-in; a purchase, a payment, or payment details; an external send or post; a bank, brokerage, email, "
+    "password-manager, or private-topic site the brief does not name with `Browser: owner-named`; a bot check; the "
+    "Cloudflare Access and login-method settings, which the owner keeps dashboard-only; and creating an account that needs "
+    "a password (Google sign-in is fine).")
+
+
+def web_steps_clause() -> str:
+    """The web-steps rule for a worker, only where this machine has Claude in Chrome (local/agents-local.md)."""
+    try:
+        import claude_in_chrome_guard
+        return WEB_STEPS_CLAUSE if claude_in_chrome_guard.enabled() else ""
+    except Exception:  # noqa: BLE001  a broken guard module never blocks a launch prompt
+        return ""
 
 
 def launch_prompt(task: dict[str, Any], worktree: Path, worker_id: str) -> str:
@@ -3353,6 +4062,10 @@ def launch_prompt(task: dict[str, Any], worktree: Path, worker_id: str) -> str:
         f"Before writing anywhere outside this repo (for example ~/Documents/Demos, ~/.agents/skills/<name>, ~/Development/example-clone), "
         f"run: python3 {repo}/system/scripts/dispatch.py lock --task-id {tid} --path <absolute path>. It returns allowed=true or waits "
         f"FIFO behind the task that holds that path and tells the origin; keep the lock until you report.",
+        f"Edit a skill's source, never its installed copy: a folder under ~/.claude/skills with a .switchboard-source file is a copy the "
+        f"skill sync overwrites (your edits move to local/skill-edits/ and stop working), and the skill-copy guard refuses the write. "
+        f"Edit the source that file names (.agents/skills/<name> in your worktree, or local/skills/<name>, which is shared), then "
+        f"reinstall with python3 {repo}/system/scripts/install-claude-skills.py --only <name>.",
         "Never wait on a prompt (a permission prompt can block a worker for hours): "
         "act on the delete yourself or continue with a similar or related action so the task never blocks completely. When a delete, an overwrite, or a guardrail block would stop "
         "you, take a non-destructive alternative and continue: write to a new folder or file name instead of deleting the old one, "
@@ -3362,6 +4075,35 @@ def launch_prompt(task: dict[str, Any], worktree: Path, worker_id: str) -> str:
         "Tool routing: the Chrome DevTools lease is one scarce browser, only for surfaces with no CLI/MCP. Figma: the Figma web app; "
         "Docs/Sheets/Slides/Drive use `switchboard drive`; Slack uses `switchboard slack`. "
         "Fall back to the browser only after that call fails, and say which call failed.",
+        "Browser choice is never a question: when a skill "
+        "or step wants a browser the rules do not allow (a fresh or throwaway profile, a skill's own Chrome, an unsanctioned tool), "
+        "use the sanctioned one for this machine and carry on, with no ask-cos question: mcp__chrome-devtools-headless__ for headless "
+        "pages and screenshots (the taste-skill inspector already runs in that profile), mcp__chrome-devtools__ for the agent profile "
+        "where this machine has one, and Claude in Chrome (mcp__claude-in-chrome__) for the owner's signed-in pages. ask-cos.sh "
+        "answers a browser-tool choice itself. Signed-in work: first use a stored low-risk password or a direct API or script route "
+        "(the workstream CONTEXT names them), so no browser is needed; then Claude in Chrome, which "
+        "needs no Allow click (before clicking something that opens a native confirm or alert, override window.confirm and "
+        "window.alert on that tab with javascript_tool, because a native dialog freezes the extension's tab). "
+        "mcp__chrome-devtools-owner__ is the last resort: a worker with the extension passes `extensionUnavailable` on its first "
+        "call saying why the extension cannot do the step, and only then may it ask CoS for Brave's Allow click. Brave shows that "
+        "dialog for every new connection, so it appears each time no approved connection is live; with none live, a worker's "
+        "owner-Brave call is refused until the owner's yes comes back as a steer, which writes a one-time grant. Ask once "
+        "through ask-cos.sh with an alternative as the default, and never retry the refused call before that steer arrives. Never click, answer, or suppress the Allow dialog or a site prompt, and never change Brave or extension settings.",
+        "Keys and low-risk passwords: keys, tokens and low-risk sign-ins (add-on and "
+        "service accounts) live on Windows in Credential Manager as switchboard-<service>-<purpose> entries, with "
+        "~/.switchboard/secrets as the fallback, and only scripts read them, through get() in system/scripts/low_risk_secrets.py "
+        "(Secret.user holds the entry's user name). Never read, copy, search, or print anything in ~/.switchboard/secrets or "
+        "Credential Manager, by any tool. In Claude Code, Read, Grep, Glob, Edit and Write are denied in that folder natively, "
+        "the secrets gate (in Claude Code and in Amp) refuses any tool call that reaches it, inline code that reads Credential "
+        "Manager, and code that prints a revealed value, and guardrail rule 12 refuses any cmdkey save or delete of a switchboard-* "
+        "entry. A script you write uses a value only through get() and never prints, logs, or passes it as a command-line "
+        "argument; get() also masks the value in the script's own output. Check for an "
+        "entry with `python3 system/scripts/low_risk_secrets.py check <name>` (list shows names only). If it is missing, ask "
+        "once through ask-cos.sh with only the line `python3 system/scripts/low_risk_secrets.py add-command <name> [--user "
+        "<sign-in name>] [--from \"<where>\"]` prints: no Credential "
+        "Manager dialog steps, no alternatives. Then continue on your default; the store keeps it from then on. Bank, "
+        "brokerage, payment, tax, email, Google, Apple, password-manager, private-topic and work sign-ins, and anything "
+        "that can spend money or reset other accounts, never go in the store and still need the owner each time.",
         "Email drafts: every email you draft for the owner is created with `switchboard mail draft` from the owner's "
         "own account and is never sent. Report To, Subject, the draft id, and the full text in your callback. Reply-To stays "
         "unset unless the owner says otherwise; email keeps its exemption from the :robot_face: prefix.",
@@ -3468,6 +4210,8 @@ def launch_prompt(task: dict[str, Any], worktree: Path, worker_id: str) -> str:
         "and tax detail out of that line: text that looks sensitive gets a generic title with a pointer to your report.",
         f"Questions go to CoS, never to this tab (the owner never has to look at a worker tab): never stop and wait for input here. When you need a ruling mid-task, "
         f"run bash {repo}/system/scripts/ask-cos.sh --task-id {tid} --option \"<a>\" --option \"<b>\" --default <letter> \"<question>\", "
+        f"writing each option as \"Short label: one sentence\" and adding --summary \"<what is being decided, plain words, no ids>\" "
+        f"so the phone inbox shows it clearly, "
         f"then keep working on that default; it records the question on your ledger row and delivers one [WORKER QUESTION] line "
         f"to CoS without clobbering a draft. The owner's answer arrives in this thread as a steer; adjust when it lands, and say "
         f"in your report which default you used for any question still unanswered.",
@@ -3543,6 +4287,7 @@ def launch_prompt(task: dict[str, Any], worktree: Path, worker_id: str) -> str:
         "Agent-mode routing: ultra is the default for every switchboard worker thread. If this session is not already ultra and "
         "the owner did not explicitly choose high for it, recommend once that the owner press Ctrl+S and select ultra; otherwise continue.",
         review_rule(),
+        clock_clause(repo),
         f"Done is observable, not self-reported: this task is done only when branch task/{tid} is merged to main AND your one-line "
         f"report is delivered. A steer or interruption mid-task does not change the deliverable: handle it, then resume. If you are "
         f"genuinely blocked, state exactly what is needed, report it, and do not end your turn while a retry path exists (retry on a "
@@ -3580,6 +4325,10 @@ def launch_prompt(task: dict[str, Any], worktree: Path, worker_id: str) -> str:
         lines.insert(3, secondary_clause(task, repo))
     if task.get("provisional_workstream"):
         lines.insert(3, rehome_clause(task, repo))
+    web = web_steps_clause()
+    if web:
+        at = next((i for i, line in enumerate(lines) if line.startswith("Browser choice is never a question")), len(lines) - 2)
+        lines.insert(at + 1, web)
     lines.extend(profile_worker_clauses(repo))
     return "\n\n".join(lines) + "\n"
 
@@ -3604,9 +4353,13 @@ def resumed_launch_prompt(task: dict[str, Any], worktree: Path, worker_id: str, 
         work = ("The earlier task's work is on main, so this checkout already has it."
                 + (f" Your earlier worktree {old_tree} is not yours anymore: never edit or run git there." if old_tree else ""))
     lines = [
-        f"RESUMED SESSION. This session is a fork of your session as the worker for {parent} (workstream {slug}). That task "
-        f"has ended and its tab is gone. You are now switchboard worker {worker_id} for a new task, {tid} (attempt {aid}), origin "
-        f"{origin}: a continuation that does only the owner's steer below, nothing else from the earlier task.",
+        (f"RESUMED SESSION. This session is a fork of your session as the worker for {parent} (workstream {slug}). That task "
+         f"was parked waiting on the owner and its tab no longer takes messages. You are now switchboard worker {worker_id} for a "
+         f"new task, {tid} (attempt {aid}), origin {origin}: a continuation that finishes the earlier task's remaining "
+         f"work with the owner's answer below." if plan.get("parked") else
+         f"RESUMED SESSION. This session is a fork of your session as the worker for {parent} (workstream {slug}). That task "
+         f"has ended and its tab is gone. You are now switchboard worker {worker_id} for a new task, {tid} (attempt {aid}), origin "
+         f"{origin}: a continuation that does only the owner's steer below, nothing else from the earlier task."),
         f"Everything in your earlier launch prompt still binds (tool routing, sends and drafts, review notes, names never "
         f"numbers, questions through ask-cos.sh, the report shape), with these changes:",
         f"- Checkout: the git worktree {worktree} on branch task/{tid}, created from main just now. Edit only "
@@ -3621,6 +4374,7 @@ def resumed_launch_prompt(task: dict[str, Any], worktree: Path, worker_id: str, 
         "'import json,os,sys; print(next(w[\"ref\"] for w in json.load(sys.stdin)[\"workspaces\"] if "
         "w[\"id\"]==os.environ[\"CMUX_WORKSPACE_ID\"]))'. report-to-cos.sh is your last action.",
         f"- The full contract for this attempt is in {full_prompt.as_posix()}; read it only for a rule you do not remember.",
+        f"- {clock_clause(repo)}",
         f"Router return contract: task {tid}.",
         f"Original request (preserve its scope): {task['prompt']}",
     ]
@@ -3881,6 +4635,31 @@ def verify_worker_amp(ref: str, task_id: str, command: str, agent: str | None = 
     return verdict
 
 
+def _config_text(slug: str) -> str:
+    try:
+        return (REPO_ROOT / "workstreams" / slug / "config.yaml").read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
+def continued_briefs(row: dict[str, Any], depth: int = 5) -> list[str]:
+    """The briefs of the tasks this row continues, nearest first (a steer continuation keeps its parent's
+    signed-in need). Never raises: a launch never fails over this."""
+    briefs: list[str] = []
+    try:
+        payload = ledger.load_payload()
+        parent = str(row.get("continuation_of") or "")
+        seen = {str(row.get("id") or "")}
+        while parent and parent not in seen and len(briefs) < depth:
+            seen.add(parent)
+            task = ledger.find_task(payload, parent) or {}
+            briefs.append(str(task.get("prompt") or ""))
+            parent = str(task.get("continuation_of") or "")
+    except Exception:  # noqa: BLE001
+        pass
+    return briefs
+
+
 def launch_command_for(row: dict[str, Any]) -> str:
     """The exact shell line a worker tab runs: `cat <launch prompt> | <env> amp -m <mode>`.
     One builder for launch() and for every later retype (the sweep, `dispatch.py
@@ -3916,12 +4695,17 @@ def launch_command_for(row: dict[str, Any]) -> str:
     env_vars["SWITCHBOARD_AGENT_MODE"] = mode
     chrome = ""
     if claude:
-        # Claude in Chrome (the owner's main browser): only a brief with a
-        # `Browser: signed-in <reason>` line gets --chrome, and only where
-        # SWITCHBOARD_CLAUDE_IN_CHROME=on. The reason rides along for the claude_in_chrome_guard.py hook log.
+        # Claude in Chrome (the owner's main browser): only a stated signed-in need gets
+        # --chrome, and only where SWITCHBOARD_CLAUDE_IN_CHROME=on: the brief's `Browser: signed-in <reason>` line, a web
+        # step in the brief (web steps are the worker's; `Browser: none` opts out), the line or
+        # web step in a brief this row continues, or the workstream's `browser_signed_in:` (rt-6d3221dc7705:
+        # signed-in work without the extension falls back to DevTools and the owner clicks Allow). The reason
+        # rides along for the claude_in_chrome_guard.py hook log.
         try:
             import claude_in_chrome_guard
-            chrome_env, chrome = claude_in_chrome_guard.launch_parts(row)
+            chrome_env, chrome = claude_in_chrome_guard.launch_parts(
+                row, parent_prompts=continued_briefs(row),
+                config_need=claude_in_chrome_guard.workstream_need(_config_text(slug)))
             env_vars.update(chrome_env)
         except Exception:  # a broken guard module never blocks a launch; the worker just gets no --chrome
             chrome = ""
@@ -4138,7 +4922,7 @@ def spawn_launcher(task_id: str) -> dict[str, Any] | None:
     the caller falls back to the inline launch."""
     LAUNCH_LOGS.mkdir(parents=True, exist_ok=True)
     log_path = LAUNCH_LOGS / f"{task_id}.log"
-    env = {k: v for k, v in os.environ.items() if not k.startswith("SWITCHBOARD_WORKER")}
+    env = tab_neutral_env()
     try:
         with log_path.open("ab") as out:
             out.write(f"{ledger.now_iso()} launcher spawned by dispatch\n".encode())
@@ -4175,6 +4959,13 @@ def command_launch(args: argparse.Namespace) -> int:
         print(json.dumps({"status": "skipped", "task_id": args.task_id, "row_status": task.get("status"),
                           "reason": "row is not an unlaunched routing row"}))
         return 0
+    paused = hold_blocks(task)
+    if paused is not None:   # the hold went on between the dispatch ack and this launcher
+        reason = hold_queue_reason(paused)
+        run([sys.executable, str(SCRIPTS / "running-task-state.py"), "queue", "--task-id", args.task_id, "--summary", reason],
+            timeout=30)
+        print(json.dumps({"status": "held", "task_id": args.task_id, "reason": reason}))
+        return 0
     try:
         row = launch(task, cfg)
     except Exception as error:
@@ -4204,13 +4995,20 @@ def command_launch(args: argparse.Namespace) -> int:
 def claim_launch(task_id: str) -> dict[str, Any] | None:
     """Exactly one launcher per row. `dispatch` and a concurrent `release` (the
     post-report hook) both call launch(); without this, both created the same
-    worktree and the loser's cleanup would wipe the winner's checkout. A claim older than 5 min is treated as a crashed launcher."""
+    worktree and the loser's cleanup would wipe the winner's checkout. A claim older than 5 min is treated as a crashed launcher.
+    The switchboard hold is checked once more here, the last step every launch path shares: a
+    hold set between a release pass's check and its launch puts the row back in the queue."""
+    held = owner_hold()
+
     def mutate(payload):
         row = ledger.find_task(payload, task_id)
         if row is None or row.get("status") not in {"queued", "routing"} or row.get("worker_id"):
             return None
         since = ledger.parse_iso(row.get("launching_at"))
         if since and now() - since < timedelta(minutes=5):
+            return None
+        if held is not None and not row.get("through_hold"):
+            row.update(status="queued", summary=hold_queue_reason(held), updated_at=ledger.now_iso())
             return None
         row.update(status="routing", launching_at=ledger.now_iso(), summary="starting a worker", updated_at=ledger.now_iso())
         return dict(row)
@@ -4476,6 +5274,10 @@ def launch(task: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any] | None:
         full_file.write_text(prompt_text, encoding="utf-8")
         prompt_text = resumed_launch_prompt({**task, "branch": branch}, worktree, worker_id, full_file)
     prompt_file.write_text((resume_note(task, worktree, branch) + prompt_text) if resumed else prompt_text, encoding="utf-8")
+    if not resumed and int(task.get("attempt") or 1) == 1:
+        # A dispatch or a steer continuation whose CoS text carried the owner's `Force-push grant:` line, recorded on
+        # the row at dispatch. Only the first attempt: a retry hours later must not stretch the owner's 30 minutes.
+        force_push_grant_at_launch(task)
     cwd = worktree / "workstreams" / slug
     if not cwd.is_dir():
         cwd = worktree
@@ -4673,9 +5475,20 @@ def command_dispatch(args: argparse.Namespace) -> int:
         print(json.dumps({"status": "failed", "task_id": task_id, "reason": start.stderr.strip()[:300]}))
         return 1
     task = json.loads(start.stdout)
+    if note_force_push_grant(task_id, prompt, args.origin):
+        task = ledger.find_task(ledger.load_payload(), task_id) or task
+    if getattr(args, "jump_queue", False):
+        marked, refused = mark_jump_queue(task_id, args.origin, getattr(args, "jump_reason", "") or "",
+                                          getattr(args, "jump_by", "") or "")
+        if marked is not None:
+            task, owner["jump_queue"] = marked, True
+        else:
+            owner["jump_queue_refused"] = refused
+            print(f"--jump-queue refused: {refused}", file=sys.stderr)
     supplemental = bool(args.continuation_of) and bool(getattr(args, "supplemental", False))
     steer_resume = getattr(args, "steer_resume", None) if args.continuation_of else None
-    if args.continuation_of or executor_box or pending:
+    through_hold = bool(getattr(args, "through_hold", False))
+    if args.continuation_of or executor_box or pending or through_hold:
         def note_options(payload):
             row = ledger.find_task(payload, task_id)
             if pending:
@@ -4686,6 +5499,8 @@ def command_dispatch(args: argparse.Namespace) -> int:
                 row["steer_resume"] = steer_resume
             if supplemental:
                 row["supplemental"] = True
+            if through_hold:
+                row["through_hold"] = True   # the repair a switchboard hold exists for launches anyway
             return row
         task = ledger.locked_mutation(note_options)
     if args.continuation_of and getattr(args, "retire_parent_ask", True):
@@ -4700,10 +5515,13 @@ def command_dispatch(args: argparse.Namespace) -> int:
                 break
         retire_review_ask(args.continuation_of, by=f"dispatch:{args.origin}",
                           reason=f"handled in chat: continued as {task_id}: {' '.join(steer_text.split())[:120]}")
+        # The continuation carries the owner's answer, so the parent's open ask-cos questions are answered too;
+        # otherwise they stayed live in the inbox (rt-0e76a278cda6).
+        mark_worker_question_answered(args.continuation_of, f"Continued as {task_id}: {' '.join(steer_text.split())[:400]}")
     payload = ledger.load_payload()
     dep = unmet_dependency(task, payload)
-    # A dated hold also keeps the ask out of an open owner tab: the tab would start it now.
-    if dep is None and launch_hold(task, cfg) is None and owner_tab_eligible(args, cfg, pending, supplemental, executor_box):
+    # A dated hold, or the switchboard hold, also keeps the ask out of an open owner tab: the tab would start it now.
+    if dep is None and launch_hold(task, cfg) is None and hold_blocks(task) is None and owner_tab_eligible(args, cfg, pending, supplemental, executor_box):
         sent = deliver_to_owner_tab(task, slug, args.origin)
         if sent.get("delivered"):
             print(json.dumps({"router": "dispatch", "created": True, "status": "routed", "launch": "owner-tab",
@@ -4718,16 +5536,20 @@ def command_dispatch(args: argparse.Namespace) -> int:
         if sent.get("reason"):
             log(f"{task_id}: owner tab not used ({sent['reason']}); opening a worker")
             owner["owner_tab_skipped"] = sent["reason"]
-    workers = [t for t in live_workers(payload) if t["id"] != task_id]
+    counted, parked = slot_workers(payload, cfg)
+    workers = [t for t in counted if t["id"] != task_id]
+    running = len([t for t in [*counted, *parked] if t["id"] != task_id])   # memory counts every process
     ahead: list[dict[str, Any]] = []
     if dep is not None:
         reason = f"waiting on {task_name(dep)} because this task depends on it"
+    elif (paused := hold_blocks(task)) is not None:
+        reason = hold_queue_reason(paused)
     elif (dated := launch_hold(task, cfg)) is not None:
         reason = f"{launch_hold_text(dated)}; it starts on its own after that"
-    elif (memory_hold := commit_hold_reason(cfg, live=len(workers))):
+    elif (memory_hold := commit_hold_reason(cfg, live=running)):
         reason = f"waiting on memory because {memory_hold}"
     elif workers and at_capacity(len(workers), cfg, memory={}):
-        reason = capacity_reason(workers, cfg)
+        reason = capacity_reason(workers, cfg, parked)
     elif worker_cap(cfg) is not None and (ahead := queued_ahead(task, payload, cfg)):
         # A slot is free but an older queued row is first in line: this row
         # queues behind it and a release starts it now. With no cap nothing queues on
@@ -4736,6 +5558,8 @@ def command_dispatch(args: argparse.Namespace) -> int:
                   f"this task starts after it")
     else:
         reason = ""
+    if reason and jumps_queue(task) and dep is None:
+        reason += f"; {jump_note(task)} and is first in line for the next free slot"
     if reason:
         run([sys.executable, str(SCRIPTS / "running-task-state.py"), "queue", "--task-id", task_id, "--summary", reason], timeout=30)
         released = release_now(args, cfg) if ahead else None
@@ -4778,6 +5602,11 @@ def command_dispatch(args: argparse.Namespace) -> int:
         return 1
     if row is None:
         live = ledger.find_task(ledger.load_payload(), task_id) or task
+        if live.get("status") == "queued" and str(live.get("summary") or "").startswith("waiting on the switchboard hold"):
+            print(json.dumps({"status": "queued", "task_id": task_id, "attempt_id": live.get("attempt_id"), "workstream": slug,
+                              "origin": args.origin, "reason": live["summary"], "owner": owner,
+                              "message": f"{task_lead(task_id, slug, pending_name)} {live['summary']}{owner_note(choice)}"}))
+            return 0
         print(json.dumps({"status": "already-live", "task_id": task_id, "attempt_id": live.get("attempt_id"),
                           "workspace_ref": live.get("workspace_ref"), "origin": args.origin, "reason": "another launcher holds this row"}))
         return 0
@@ -4926,6 +5755,10 @@ def steer_resume_plan(parent: dict[str, Any], cfg: dict[str, Any]) -> dict[str, 
         return {**plan, "reason": f"the parent's transcript ({sid}) is gone"}
     worktree, branch = str(parent.get("worktree") or ""), str(parent.get("branch") or "")
     if parent.get("landed_commit"):
+        work = "main"
+    elif parent.get("partial_landing") and branch and on_main(branch) and not unlanded_work(parent):
+        # A blocked or needs-ruling report landed everything (land_partial); the kept worktree
+        # holds nothing main lacks.
         work = "main"
     elif worktree and Path(worktree).is_dir():
         work = "worktree"
@@ -5104,10 +5937,13 @@ def steer_decision(row: dict[str, Any] | None, agents: dict[str, dict[str, Any]]
             "agent": agent or str((live or {}).get("agent") or "")}
 
 
-def steer_message(task_id: str, origin: str, text: str) -> str:
-    """What a live worker receives for a same-task steer."""
+def steer_message(task_id: str, origin: str, text: str, now: datetime | None = None) -> str:
+    """What a live worker receives for a same-task steer. It names when it was sent, in the
+    owner's zone with UTC beside it, so the worker never reads the time off Git Bash `date`."""
+    sent = owner_time.label(now or datetime.now(timezone.utc))
     return (f"Same-task steer for {task_id} from {origin} (the owner's words follow). Handle it inside this task: it changes "
-            f"how you deliver, never what the deliverable is, and you still report once with report-to-cos.sh.\n\n{text}")
+            f"how you deliver, never what the deliverable is, and you still report once with report-to-cos.sh. "
+            f"Sent {sent}.\n\n{text}")
 
 
 def cmux_agent_message(target: str, text: str, sender: str, timeout: float = 45.0) -> dict[str, Any]:
@@ -5276,7 +6112,8 @@ def deliver_row_steers(task_id: str, cfg: dict[str, Any]) -> dict[str, list[dict
             origin = str(entry.get("origin") or row.get("origin") or "cos")
             text = str(entry.get("text") or "")
             if agent == "claude" and ref:
-                sent = cmux_agent_message(ref, steer_message(task_id, origin, text), sender=f"switchboard steer ({origin})")
+                sent = cmux_agent_message(ref, steer_message(task_id, origin, text, now=owner_time.parse(entry.get("queued_at") or "")),
+                                          sender=f"switchboard steer ({origin})")   # stamped when the owner wrote it, not at delivery
                 ambiguous = not sent.get("ok") and (bool(sent.get("ambiguous")) or "timed out" in str(sent.get("reason") or ""))
                 if not sent.get("ok") and not ambiguous:
                     log(f"{task_id}: queued steer {entry['id']} not delivered yet ({sent.get('reason')})")
@@ -5372,6 +6209,213 @@ def permission_steer(text: str) -> str:
     return word if word in {"allow", "deny", "auto-allow"} else ""
 
 
+# A steer that sends a worker to the owner's Brave (rt-35e2b67933be: a CoS steer once told a worker started without
+# --chrome to open a link in Brave; it fell back to DevTools and raised an Allow dialog).
+_OWNER_WORDS = r"(?:owner'?s|{{OWNER_FIRST}}'?s|your|my|his|their|real|main|signed[- ]in)"
+_BRAVE = r"brave(?!\.com|\s+search)"
+_TOOL = r"(?:chrome-devtools-owner|claude[- ]in[- ]chrome|mcp__claude-in-chrome\w*|mcp__chrome-devtools-owner\w*)"
+BRAVE_STEER_RE = re.compile(
+    # a page action, then "in/on/with ... Brave" in the same clause (a URL's dots and commas may sit between them)
+    r"\b(?:open|visit|go to|navigate|load|browse|log ?in|sign ?in|click|use|check|look at|view|read)\b"
+    r"(?:[^.?!,;\n]|[.?!,;](?=\S)){0,120}?"
+    rf"\b(?:in|on|with|through|via|using)\s+(?:the\s+)?"
+    rf"(?:(?:{_OWNER_WORDS}\s+)*{_BRAVE}\b|(?:{_OWNER_WORDS}\s+)+chrome\b|{_TOOL})"
+    # or straight to the browser or the signed-in tools: "use Brave", "switch to Claude in Chrome"
+    rf"|\b(?:use|using|call|switch to|fall back to|go through)\s+(?:the\s+)?(?:(?:{_OWNER_WORDS}\s+)*{_BRAVE}\b|{_TOOL})",
+    re.I)
+NEGATION = re.compile(r"\b(?:don'?t|do not|never|not|no|without|instead of|avoid|skip|rather than)\b", re.I)
+CLAUSE_BREAK = re.compile(r"[.?!;,\n]")
+BRAVE_STEER_REFUSAL = ("Not sent: this worker started without a web step or a `Browser: signed-in` line, so it has no Claude in "
+                       "Chrome and the owner's Brave entry refuses it; a steer cannot open Brave for it. Dispatch a new "
+                       "task whose brief opens with `Browser: signed-in <reason>` (flush left, before the first blank "
+                       "line) and the work so far, or steer it to the API or the agent profile instead "
+                       "(dispatch-core.md, rt-35e2b67933be).")
+
+
+def steer_opens_brave(text: str) -> bool:
+    """The steer tells the worker to do something in the owner's Brave (or with Claude in Chrome or the DevTools
+    fallback). A mention negated in its own clause ("do not open it in Brave", "use the agent profile, never Brave",
+    "Use Claude in Chrome? No") does not count."""
+    text = text or ""
+    for match in BRAVE_STEER_RE.finditer(text):
+        clause_start = max((m.end() for m in CLAUSE_BREAK.finditer(text, 0, match.start())), default=0)
+        if NEGATION.search(text[clause_start:match.end()]):
+            continue
+        if re.match(r"\s*\?\s*(?:no|nope|not)\b", text[match.end():], re.I):
+            continue
+        return True
+    return False
+
+
+def row_signed_in(row: dict[str, Any], slug: str) -> bool:
+    """Whether this row's worker starts with a stated signed-in need: Claude in Chrome (SWITCHBOARD_CHROME_NEED), or
+    SWITCHBOARD_BROWSER_SIGNED_IN where the extension switch is off. An Amp worker never has either."""
+    if str(row.get("agent") or "amp") != "claude":
+        return False
+    try:
+        import claude_in_chrome_guard
+        env, _ = claude_in_chrome_guard.launch_parts(
+            row, parent_prompts=continued_briefs(row),
+            config_need=claude_in_chrome_guard.workstream_need(_config_text(slug)))
+    except Exception:  # noqa: BLE001  an unreadable guard reads as not signed in, as the launch does
+        return False
+    return bool(env.get(claude_in_chrome_guard.NEED_ENV) or env.get(claude_in_chrome_guard.SIGNED_IN_ENV))
+
+
+def brave_steer_refusal(row: dict[str, Any], slug: str, text: str) -> str | None:
+    return BRAVE_STEER_REFUSAL if steer_opens_brave(text) and not row_signed_in(row, slug) else None
+
+
+# A yes must lead the steer (after an optional "{{OWNER_FIRST}} says"), so "Go with the API instead" or "Fine, use the API"
+# never reads as one; any no-word anywhere cancels it.
+ALLOW_YES_RE = re.compile(r"^\s*(?:(?:{{OWNER_FIRST}}|the owner)(?:\s+(?:says|said))?\s*[:,]?\s*)?"
+                          r"(?:yes|yep|yeah|ok|okay|approved?|allow(?:ed)?|go ahead|do it)\b", re.I)
+ALLOW_NO_RE = re.compile(r"\b(?:no|nope|not|don'?t|do not|never|deny|denied|skip|wait|hold|later|stop|instead|"
+                         r"rather)\b", re.I)
+ALLOW_OPTION_YES_RE = re.compile(r"\b(?:allow|click|approve|yes)\b", re.I)
+ALLOW_LETTER_RE = re.compile(r"^\s*\(?([a-e])(?:\)|[.:]|\s*$)", re.I)
+ALLOW_OPTION_REF_RE = re.compile(r"\((?P<a>[a-e])\)|\b(?:option|with|pick|choose|go for)\s+\(?(?P<b>[a-e])\b", re.I)
+
+
+def open_allow_question(row: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The newest open ask-cos question on this row, when it is an Allow ask (ask_cos.py marks it allow_ask)."""
+    open_q = [q for q in (row or {}).get("worker_questions") or [] if isinstance(q, dict) and not q.get("answered")]
+    if not open_q:
+        return None
+    newest = open_q[-1]
+    if newest.get("allow_ask"):
+        return newest
+    try:
+        import ask_cos
+        return newest if ask_cos.is_allow_ask(str(newest.get("question") or ""), list(newest.get("options") or [])) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def allow_yes(question: dict[str, Any], text: str) -> bool:
+    """The steer answers the Allow question with yes: the Allow option's letter ("a", "(a)", "a)", "a."), or a
+    leading yes word, and no no-word anywhere in the steer."""
+    text = text or ""
+    if ALLOW_NO_RE.search(text):
+        return False
+    options = list(question.get("options") or [])
+
+    def allow_option(letter: str) -> bool:
+        index = "abcde".index(letter.lower())
+        option = str(options[index]) if index < len(options) else ""
+        return bool(ALLOW_OPTION_YES_RE.search(option)) and not ALLOW_NO_RE.search(option)
+    named = [m.group("a") or m.group("b") for m in ALLOW_OPTION_REF_RE.finditer(text)]
+    if any(not allow_option(letter) for letter in named):  # "ok, go with b" picks b, whatever leads
+        return False
+    letter = ALLOW_LETTER_RE.match(text)
+    if letter:
+        return allow_option(letter.group(1))
+    return bool(ALLOW_YES_RE.match(text))
+
+
+def permission_relayed_since(row: dict[str, Any] | None, since: str) -> bool:
+    """A permission prompt from this worker's tab reached CoS after `since` (an ISO time)."""
+    ref = str((row or {}).get("workspace_ref") or "")
+    try:
+        import permission_relay
+        asked = datetime.fromisoformat(str(since).replace("Z", "+00:00")).timestamp()
+        return bool(ref) and permission_relay.relayed(ref, within_seconds=max(0.0, time.time() - asked))
+    except Exception:  # noqa: BLE001  unknown reads as relayed: a bare allow then goes to the permission path
+        return True
+
+
+def allow_answer_steer(row: dict[str, Any] | None, text: str) -> bool:
+    """A bare "allow" answers the worker's open Allow question, not a permission dialog, unless a permission prompt
+    from its tab reached CoS after that question was asked."""
+    question = open_allow_question(row)
+    return bool(question) and not permission_relayed_since(row, str(question.get("asked_at") or ""))
+
+
+def allow_grant_on_steer(row: dict[str, Any] | None, task_id: str, text: str) -> bool:
+    """A steer that answers the worker's open Allow question with yes writes a one-time grant, so owner_browser.py
+    lets that worker's next attach raise the dialog once (rt-35e2b67933be). Bookkeeping never blocks a steer."""
+    question = open_allow_question(row)
+    if not question or not allow_yes(question, text):
+        return False
+    try:
+        import owner_browser
+        owner_browser.write_grant(task_id, text, by=f"cos steer answering {question.get('id') or 'an Allow ask'}")
+    except Exception as exc:  # noqa: BLE001
+        log(f"allow grant on {task_id} not written ({type(exc).__name__}: {exc})")
+        return False
+    log(f"allow grant written on {task_id} from a steer answering {question.get('id')}")
+    return True
+
+
+GRANT_ORIGINS = {"cos", "launchpad"}
+
+
+def force_push_grant_on_cos_text(task_id: str, text: str, origin: str, by: str, cwd: str | None = None) -> bool:
+    """A CoS or Launchpad steer with a flush-left `Force-push grant: <repo> <refs>: <the owner's words>` line grants
+    TASK exactly that force push, once, for 30 minutes (rt-a798f62b6aa6). Written here, in the steering process,
+    only when that process is not a worker (no worker markers in its environment and its working folder outside any
+    task worktree); guardrail rule 15 refuses a worker's steer or dispatch that
+    carries the line. Bookkeeping never blocks a steer or a launch."""
+    if str(origin or "cos") not in GRANT_ORIGINS or "grant:" not in str(text or "").lower():
+        return False
+    try:
+        import force_push_grant
+        grant = force_push_grant.grant_from_steer(task_id, text, by=by, cwd=cwd)
+    except Exception as exc:  # noqa: BLE001
+        log(f"force-push grant on {task_id} not written ({type(exc).__name__}: {exc})")
+        return False
+    if grant:
+        log(f"force-push grant written on {task_id} ({by}) for {grant['repo']}; it expires in 30 minutes and covers "
+            "one push")
+    return bool(grant)
+
+
+def note_force_push_grant(task_id: str, prompt: str, origin: str, cwd: str | None = None) -> bool:
+    """At dispatch, in the dispatching process: record a CoS or Launchpad prompt's `Force-push grant:` line on the row
+    (`force_push_grant`), so launch() writes the grant from the background launcher, whose own environment says
+    nothing about who dispatched."""
+    if str(origin or "cos") not in GRANT_ORIGINS or "grant:" not in str(prompt or "").lower():
+        return False
+    try:
+        import force_push_grant
+        fields = force_push_grant.grant_fields(prompt)
+        refusal = force_push_grant.writer_refusal(cwd=cwd) if fields else None
+    except Exception as exc:  # noqa: BLE001
+        log(f"force-push grant line on {task_id} not read ({type(exc).__name__}: {exc})")
+        return False
+    if not fields:
+        return False
+    if refusal:
+        log(f"force-push grant line on {task_id} ignored: {refusal}")
+        return False
+    repo, refs, words = fields
+
+    def note(payload: dict[str, Any]) -> None:
+        row = ledger.find_task(payload, task_id)
+        if row is not None:
+            row["force_push_grant"] = {"repo": repo[:200], "refs": [list(r) for r in refs][:20], "words": words[:300],
+                                       "origin": origin, "at": ledger.now_iso()}
+    ledger.locked_mutation(note)
+    return True
+
+
+def force_push_grant_at_launch(task: dict[str, Any]) -> bool:
+    """launch(): write the force-push grant a dispatch recorded on the row (note_force_push_grant), first attempt only."""
+    noted = task.get("force_push_grant") if isinstance(task.get("force_push_grant"), dict) else None
+    if not noted or not noted.get("repo") or not noted.get("refs") or not noted.get("words"):
+        return False
+    try:
+        import force_push_grant
+        force_push_grant.write_grant(task["id"], str(noted["repo"]), [tuple(r) for r in noted["refs"]],
+                                     str(noted["words"]), by=f"dispatch.py launch ({noted.get('origin') or 'cos'})",
+                                     checked=True)
+    except Exception as exc:  # noqa: BLE001
+        log(f"force-push grant on {task['id']} not written at launch ({type(exc).__name__}: {exc})")
+        return False
+    log(f"force-push grant written on {task['id']} at launch; it expires in 30 minutes and covers one push")
+    return True
+
+
 def command_permission_steer(args: argparse.Namespace, row: dict[str, Any], decision: dict[str, Any], slug: str,
                              answer: str) -> int:
     """A worker blocked on a permission prompt reaches CoS
@@ -5390,7 +6434,7 @@ def command_permission_steer(args: argparse.Namespace, row: dict[str, Any], deci
     log(f"permission steer {answer} on {args.task_id} ({ref}): {result.get('status')} {result.get('reason') or ''}".strip())
     status = str(result.get("status") or "failed")
     if status == "answered" and auto:
-        message = f"{lead} permission prompt auto-allowed in {ref} (own task files). Tell the owner: {result.get('report_line')}"
+        message = f"{lead} permission prompt auto-allowed in {ref}. Tell the owner: {result.get('report_line')}"
     elif status == "answered":
         verb = "allowed" if answer == "allow" else "denied (the worker's turn stops; steer what to do instead)"
         message = f"{lead} permission prompt {verb} in {ref}"
@@ -5403,14 +6447,21 @@ def command_permission_steer(args: argparse.Namespace, row: dict[str, Any], deci
 
 
 def mark_worker_question_answered(task_id: str, answer: str) -> None:
-    """A delivered steer on a row with an open ask-cos.sh question answers the newest
-    one (worker questions come to CoS, answers go back as a steer)."""
+    """A delivered steer on a row with open ask-cos.sh questions answers them (worker questions
+    come to CoS, answers go back as a steer). The newest takes the answer text; any earlier one
+    still open is answered by the same steer, so an older question never stays live on the phone
+    inbox after later ones are answered."""
     def mutate(payload):
         row = ledger.find_task(payload, task_id)
         open_q = [q for q in (row or {}).get("worker_questions") or [] if isinstance(q, dict) and not q.get("answered")]
         if not open_q:
             return None
-        open_q[-1].update(answered=True, answered_at=ledger.now_iso(), answer=answer[:500])
+        stamp = ledger.now_iso()
+        open_q[-1].update(answered=True, answered_at=stamp, answer=answer[:500])
+        for earlier in open_q[:-1]:
+            earlier.update(answered=True, answered_at=stamp,
+                           answer=f"Answered by the steer that answered {open_q[-1].get('id')}: {answer[:400]}")
+        end_slot_park(row, by="steer", stamp=stamp)   # its "holds no worker slot now" line goes with the question
         return dict(open_q[-1])
     try:
         if ledger.locked_mutation(mutate):
@@ -5435,7 +6486,9 @@ def end_owner_wait_on_steer(task_id: str) -> bool:
         # The answer's time stays on the row: a steer that lands as the turn ends, before
         # turn_wait.py writes the wait, still ends it at the next heartbeat.
         row["owner_answered_at"] = stamp
-        return dict(row) if ledger.end_owner_wait(row, by="steer", stamp=stamp) else None
+        ended = ledger.end_owner_wait(row, by="steer", stamp=stamp)
+        unparked = end_slot_park(row, by="steer", stamp=stamp)
+        return dict(row) if ended or unparked else None
     try:
         return bool(ledger.locked_mutation(mutate))
     except Exception:  # noqa: BLE001  (bookkeeping never blocks a steer)
@@ -5474,8 +6527,17 @@ def command_steer(args: argparse.Namespace) -> int:
         return 1
     slug = str((row or {}).get("workstream") or "")
     permission = permission_steer(text)
+    if permission == "allow" and allow_answer_steer(row, text):
+        permission = ""  # "allow" answers the worker's open Brave Allow question, not a permission dialog
     if permission:
         return command_permission_steer(args, row or {}, decision, slug, permission)
+    starts_nothing = getattr(args, "record_only", False) and decision["action"] == "continuation"
+    refusal = None if starts_nothing else brave_steer_refusal(row or {}, slug, text)
+    if refusal:
+        log(f"steer on {args.task_id} refused: it sends a worker with no signed-in line to the owner's Brave")
+        print(json.dumps({"status": "rejected", "delivered": False, "task_id": args.task_id, "workstream": slug,
+                          "reason": refusal, "message": f"{task_lead(args.task_id, slug)} steer not sent: {refusal}"}))
+        return 2
     if decision["action"] == "queue" and getattr(args, "no_fallback_dispatch", False):
         # Opt-out (--no-fallback-dispatch): neither queue nor spawn, for a caller that
         # will message the thread itself once the launcher binds one.
@@ -5496,15 +6558,19 @@ def command_steer(args: argparse.Namespace) -> int:
                                       sender=f"switchboard steer ({args.origin})")
             if sent.get("ok"):
                 log(f"steer on {args.task_id} delivered to {decision['workspace_ref']} by cmux agent message {sent.get('id')}")
+                # Written once the yes is on its way, from the question as it stood (rt-35e2b67933be).
+                granted = allow_grant_on_steer(row, args.task_id, text)
+                force_push_grant_on_cos_text(args.task_id, text, args.origin, by=f"dispatch.py steer ({args.origin})")
                 mark_worker_question_answered(args.task_id, text)
                 end_owner_wait_on_steer(args.task_id)
                 note_owner_action_steer(args.task_id, text)
+                grant_note = "; one-time Brave Allow grant written for it" if granted else ""
                 print(json.dumps({"status": "delivered", "delivered": True, "task_id": args.task_id, "workstream": slug,
                                   "steer": decision, "thread_id": decision["thread_id"],
                                   "workspace_ref": decision["workspace_ref"], "thread_live": True,
-                                  "message_id": sent.get("id"),
+                                  "message_id": sent.get("id"), "allow_grant": granted,
                                   "message": f"{task_lead(args.task_id, slug)} steer delivered to the running worker "
-                                             f"({decision['workspace_ref']}); it picks it up at its next step"}))
+                                             f"({decision['workspace_ref']}); it picks it up at its next step{grant_note}"}))
                 return 0
             log(f"steer on {args.task_id}: cmux agent message to {decision['workspace_ref']} refused ({sent.get('reason')})")
             # A timeout may come after cmux queued the message: never send the steer a
@@ -5526,6 +6592,13 @@ def command_steer(args: argparse.Namespace) -> int:
                 decision = {**decision, "action": "queue",
                             "reason": f"cmux agent message refused ({sent.get('reason')}) while the worker is starting "
                                       f"({decision['status']}); queued on {args.task_id}"}
+            elif row and NO_READER.search(str(sent.get("reason") or "")) and not getattr(args, "record_only", False) \
+                    and not getattr(args, "no_fallback_dispatch", False) and slot_deferred(row, config()):
+                # Parked (idle, and waiting on the owner or stale) and its open tab runs no agent
+                # that reads messages (the session exited): the answer would be lost, so it continues
+                # as a fork of the session (rt-a760813b3498). A missing tab keeps the old path; a
+                # record-only steer starts nothing and never ends the row.
+                return continue_parked_row(args, row, decision, slug, text, str(sent.get("reason") or "refused"))
         if decision["action"] == "message":
             if not sent:   # an Amp row: the surface sends it natively. A refused send answers nothing.
                 note_owner_action_steer(args.task_id, text)
@@ -5547,6 +6620,9 @@ def command_steer(args: argparse.Namespace) -> int:
         if queued is not None:
             name = steer_worker_name(slug)
             log(f"steer on not-started row {args.task_id} ({decision['status']}) queued as {queued['entry']['id']}")
+            granted = allow_grant_on_steer(row, args.task_id, text)
+            force_push_grant_on_cos_text(args.task_id, text, args.origin,
+                                         by=f"dispatch.py queued steer ({args.origin})")
             note_owner_action_steer(args.task_id, text)
             # The worker may have acked between the decision and the queue write.
             spawn_steer_delivery(args.task_id)
@@ -5554,13 +6630,64 @@ def command_steer(args: argparse.Namespace) -> int:
                               "workstream": slug, "steer": decision, "steer_id": queued["entry"]["id"],
                               "queue_length": queued["queued"], "thread_id": decision.get("thread_id") or "",
                               "workspace_ref": decision.get("workspace_ref") or "", "thread_live": False,
-                              "timeout_minutes": steer_queue_timeout(config()),
-                              "message": f"steer queued for {name} worker ({args.task_id}); delivers when it starts"}))
+                              "timeout_minutes": steer_queue_timeout(config()), "allow_grant": granted,
+                              "message": f"steer queued for {name} worker ({args.task_id}); delivers when it starts"
+                                         + ("; one-time Brave Allow grant written for it" if granted else "")}))
             return 0
         # The row went terminal between the decision and the write: continue it instead.
         row = ledger.find_task(ledger.load_payload(), args.task_id) or {}
         decision = {**decision, "action": "continuation", "status": str(row.get("status") or decision["status"])}
     return steer_terminal_row(args, row or {}, decision, slug, text)
+
+
+# cmux says the first; the wmux shim names what it saw on screen instead (cmux-shim.py).
+NO_READER = re.compile(r"runs no agent that reads messages|no claude composer on screen"
+                       r"|claude composer is not fully on screen", re.I)
+
+
+def continue_parked_row(args: argparse.Namespace, row: dict[str, Any], decision: dict[str, Any], slug: str,
+                        text: str, refusal: str) -> int:
+    """The owner's answer for a worker parked on them (or stale) whose open tab no longer runs
+    an agent that reads messages (rt-a760813b3498). The
+    parked row ends blocked, one continuation forks its session to finish the remaining work
+    through the normal steer continuation (queued behind the worker cap like any dispatch),
+    and only then is its question marked answered. A tab that still takes the message never
+    comes here: the answer resumes it in place."""
+    question = open_worker_question(row) or {}
+    summary = (f"blocked: parked {('on ' + str(question.get('id'))) if question.get('id') else 'waiting'} and its tab no "
+               f"longer takes messages ({refusal[:120]}); the owner's answer continues it as a fork of its session")
+    try:
+        run([sys.executable, str(SCRIPTS / "running-task-state.py"), "update", "--task-id", args.task_id,
+             "--status", "blocked", "--replace-report", "--summary", summary], timeout=60)
+    except subprocess.TimeoutExpired:
+        pass
+    fresh = ledger.find_task(ledger.load_payload(), args.task_id) or {}
+    if fresh.get("status") != "blocked":
+        # Never a continuation beside a row that is still live: the surface hears the refusal.
+        log(f"steer on parked row {args.task_id}: could not end the row ({fresh.get('status')}); nothing started")
+        print(json.dumps({"status": "message", "delivered": False, "task_id": args.task_id, "workstream": slug,
+                          "steer": decision, "delivery_error": refusal,
+                          "message": f"{task_lead(args.task_id, slug)} parked tab refused the steer ({refusal[:120]}) and the "
+                                     f"row could not be ended for a continuation; nothing was sent, try the steer again"}))
+        return 1
+    try:   # its answer is the steer below; the parked row itself needs no second report
+        run([sys.executable, str(SCRIPTS / "running-task-state.py"), "report-delivered", "--task-id", args.task_id,
+             "--note", "settled without send: continued by the owner's steer"], timeout=60)
+    except subprocess.TimeoutExpired:
+        log(f"{args.task_id}: report-delivered timed out; the report retry settles it")
+    log(f"steer on parked row {args.task_id}: {refusal}; continuing it as a fork of its session")
+    asked = f" to {question.get('id')}" if question.get("id") else ""
+    steer = (f"The owner answered{asked}: {text}\n\nThe earlier task was parked on that answer with its work unfinished. "
+             f"Finish its remaining steps now with this answer, carrying any work still in its worktree into this checkout, "
+             f"then report as usual.")
+    ns = argparse.Namespace(**{**vars(args), "parked_continuation": True})
+    code, result = run_captured(lambda a: steer_terminal_row(a, fresh, {**decision, "action": "continuation", "status": "blocked",
+                                                                         "reason": f"parked row's tab refused the steer ({refusal[:120]})"},
+                                                             slug, steer), ns)
+    if result.get("task_id") and result.get("status") != "failed":
+        mark_worker_question_answered(args.task_id, text)
+    print(json.dumps(result))
+    return code
 
 
 def run_captured(func: Any, ns: argparse.Namespace) -> tuple[int, dict[str, Any]]:
@@ -5629,15 +6756,20 @@ def _steer_terminal_row(args: argparse.Namespace, row: dict[str, Any], decision:
     log(f"steer on terminal row {args.task_id} ({decision['status']}): dispatching a continuation of {parent_id} "
         + (f"that forks the session of {source.get('id')}" if plan["resume"] else f"from a cold start ({plan.get('reason')})"))
     note_owner_action_steer(args.task_id, text)
+    parked = bool(getattr(args, "parked_continuation", False))
     prompt = (f"Steer on {args.task_id} ({slug}), continued because that row is "
               f"{decision['status']} and its tab is reaped:\n\n{text}")
+    if parked:
+        prompt = (f"Steer on {args.task_id} ({slug}), continued because that row was parked on the owner and its tab no "
+                  f"longer takes messages:\n\n{text}")
     if parent_id != args.task_id:
         prompt = (f"Steer on {args.task_id} ({slug}), continued from its newest continuation {parent_id}, which "
                   f"finished moments ago:\n\n{text}")
     ns = argparse.Namespace(prompt=[prompt], origin=args.origin, workstream=None, task_id=None, request_id=None,
                             delivery=None, depends_on=[], continuation_of=parent_id, force_redispatch=False,
                             retire_parent_ask=True, supplemental=False,
-                            steer_resume={k: v for k, v in plan.items() if k != "reason"} if plan["resume"] else None)
+                            steer_resume=({**{k: v for k, v in plan.items() if k != "reason"}, **({"parked": True} if parked else {})}
+                                          if plan["resume"] else None))
     code, result = run_captured(command_dispatch, ns)
     if parent_id != args.task_id:
         retire_review_ask(args.task_id, by=f"dispatch:{args.origin}",
@@ -5692,11 +6824,98 @@ def record_only_steer(args: argparse.Namespace, named: dict[str, Any], target: d
     return 0 if ok else 1
 
 
+def command_jump_queue(args: argparse.Namespace) -> int:
+    """`dispatch.py jump-queue --task-id rt-x [--reason ...]`: an already waiting row (a switchboard
+    fix, or an owner ask of any workstream, steer continuations included) goes first in line,
+    and a release runs now in case a slot is free."""
+    row, why = mark_jump_queue(args.task_id, args.origin, getattr(args, "reason", "") or "", getattr(args, "by", "") or "")
+    if row is None:
+        print(json.dumps({"status": "refused", "task_id": args.task_id, "reason": why}))
+        return 2
+    cfg = config()
+    slug = str(row.get("workstream") or MAINTENANCE_WORKSTREAM)
+    lead = f"{task_lead(args.task_id, slug)} {jump_note(row)}"
+    if row.get("status") != "queued":
+        print(json.dumps({"status": "jumped", "task_id": args.task_id, "launch": "already starting", "release": None,
+                          "jump_queue": row["jump_queue"], "message": f"{lead}; it is already starting"}))
+        return 0
+    # Say what release will do, from the same check it makes (capacity_verdict). "release: spawned" alone read as a
+    # launch while the row stayed queued behind 3 of 3 workers(rt-c5e515d479ce).
+    payload = ledger.load_payload()
+    task = ledger.find_task(payload, args.task_id) or row
+    # The holds release_queued() applies before capacity (code review): a continuation, a hold or pause, a
+    # prerequisite, the usage limit or quiet window, a dated launch hold, or a row still ahead of it in line.
+    paused = queue_pause_hold(task)
+    hold = queue_hold(task, payload, cfg)
+    ahead = queued_ahead(task, payload, cfg)
+    if paused is not None:
+        verdict = {"start": False, "reason": f"waiting on the {paused}"}
+    elif hold is not None:
+        verdict = {"start": False, "reason": f"held: {hold}"}
+    else:
+        verdict = capacity_verdict(task, payload, cfg, live_memory(cfg))
+        if verdict["start"] and ahead and not verdict.get("overflow"):
+            verdict = {"start": False, "reason": f"{task_name(ahead[0])} is ahead of it in line for the free slot"}
+    if verdict["start"]:
+        released = release_now(argparse.Namespace(sync=False), cfg)
+        how = "above the cap because it is owner-urgent and RAM allows" if verdict.get("overflow") else "a worker slot is free"
+        # A detached release ("spawned") is a release process, not a launch, so it is never reported as one.
+        launch = {"spawned": "release started", "inline": "release ran"}.get(str(released), "waiting")
+        if launch == "release ran":
+            state = (ledger.find_task(ledger.load_payload(), args.task_id) or {}).get("status")
+            launch = "starting" if state in {"routing", "active"} else "waiting"
+        message = {"starting": f"{lead}; {how}, and it is starting now",
+                   "release started": f"{lead}; {how}, so a release is launching it now; its summary says if that fails",
+                   }.get(launch, f"{lead}; a slot is free but the release did not start it ({released}); the next sweep tries again")
+    else:
+        released, launch = None, "waiting"
+        refresh_queue_summary(args.task_id, verdict["reason"] + "; it is first in line for the next free slot")
+        message = f"{lead}; it is first in line but waits: {verdict['reason']}"
+    print(json.dumps({"status": "jumped", "task_id": args.task_id, "launch": launch, "release": released,
+                      **({"waiting_on": verdict["reason"]} if launch == "waiting" else {}),
+                      **({"overflow": True} if verdict.get("overflow") else {}),
+                      "jump_queue": row["jump_queue"], "message": message}))
+    return 0
+
+
+# How long a release waits for another release to finish before it leaves the work to that
+# one, and how long one release pass may spend launching before it leaves the rest of the
+# queue to the next pass. One pass once spent over 600 s on three launches against
+# a slow wmux, the sweep killed it mid-launch (TimeoutExpired, which also ended that sweep
+# before reap), and every post-report release meanwhile queued behind its lock
+# (rt-14078b3b29aa). A pass that stops early leaves the rows queued, never half-launched.
+RELEASE_LOCK_WAIT_SECONDS = float(os.environ.get("SWITCHBOARD_RELEASE_LOCK_WAIT_SECONDS") or 90)
+RELEASE_LAUNCH_BUDGET_SECONDS = float(os.environ.get("SWITCHBOARD_RELEASE_BUDGET_SECONDS") or 300)
+
+
 def command_release(args: argparse.Namespace) -> int:
+    began = time.monotonic()   # the launch budget counts the lock wait too
     LOCKS.mkdir(parents=True, exist_ok=True)
+    rerun = LOCKS / "release.rerun"
     with (LOCKS / "release.lock").open("w") as guard:
-        fcntl.flock(guard, fcntl.LOCK_EX)  # one release at a time (several post-report hooks can fire together)
-        return release_queued(config())
+        # One release at a time (several post-report hooks can fire together). A release
+        # that cannot get the lock in RELEASE_LOCK_WAIT_SECONDS leaves the queue to the one
+        # holding it, so a hung launch never stacks up a line of waiting releases. It leaves
+        # a rerun mark first: the holder sorted its queue before this release's row arrived,
+        # so it makes one more pass for it instead of leaving it to the next tick.
+        deadline = began + RELEASE_LOCK_WAIT_SECONDS
+        while True:
+            try:
+                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:   # another holder; a real lock fault still raises
+                if time.monotonic() >= deadline:
+                    rerun.touch()
+                    log(f"release skipped: another release held the lock for over {RELEASE_LOCK_WAIT_SECONDS:.0f}s; it runs once more")
+                    print(json.dumps({"started": [], "held": [], "skipped": "another release is running"}))
+                    return 0
+                time.sleep(0.5)
+        rerun.unlink(missing_ok=True)   # this pass reads the queue fresh
+        rc = release_queued(config(), began)
+        while rerun.exists() and time.monotonic() - began < RELEASE_LAUNCH_BUDGET_SECONDS:
+            rerun.unlink(missing_ok=True)
+            rc = release_queued(config(), began)
+        return rc
 
 
 def queue_pause_hold(task: dict[str, Any]) -> str | None:
@@ -5704,7 +6923,11 @@ def queue_pause_hold(task: dict[str, Any]) -> str | None:
     `waiting_on` text, or None. flag_stuck_routes() reads the same answer, so a row
     release holds on purpose is never called stuck (rt-000000000210 a1:
     queued 37 min behind capacity and then the usage limit, flagged stuck at 6:13 PM
-    PT the moment a slot freed while the limit still held it)."""
+    PT the moment a slot freed while the limit still held it). The switchboard hold
+    (`dispatch.py hold on`) comes first: it holds every row not dispatched --through-hold."""
+    hold = hold_blocks(task)
+    if hold is not None:
+        return f"switchboard hold ({dispatch_hold.describe(hold)})"
     limited = usage_limit_until()
     if limited is not None and str(task.get("agent") or agent_kind()) == "claude":
         # A Claude worker launched now would stop on its first turn (rt-000000000211 and
@@ -5718,13 +6941,77 @@ def queue_pause_hold(task: dict[str, Any]) -> str | None:
     return None
 
 
-def capacity_reason(workers: list[dict[str, Any]], cfg: dict[str, Any]) -> str:
+def capacity_reason(workers: list[dict[str, Any]], cfg: dict[str, Any],
+                    parked: list[dict[str, Any]] | None = None) -> str:
     """"waiting on <task> because N workers are already running (cap)" naming the oldest
-    live worker, the same words a fresh dispatch queues with."""
+    live worker, the same words a fresh dispatch queues with. Workers parked on the owner
+    (slot_workers) hold no slot, and the line says so, so a tab count that disagrees with
+    the cap reads plainly."""
     oldest = min(workers, key=lambda t: t.get("created_at") or "") if workers else None
     key = 'max_workers_windows' if _on_windows() and int(cfg.get('max_workers_windows') or 0) > 0 else 'max_workers'
     lead = f"waiting on {task_name(oldest)} because " if oldest else "waiting because "
-    return f"{lead}{len(workers)} workers are already running (dispatch.{key} {worker_cap(cfg)})"
+    line = f"{lead}{len(workers)} workers are already running (dispatch.{key} {worker_cap(cfg)})"
+    if parked:
+        line += (f"; {len(parked)} more {'waits' if len(parked) == 1 else 'wait'} on the owner "
+                 f"and {'holds' if len(parked) == 1 else 'hold'} no slot")
+    return line
+
+
+def urgent_overflow_refusal(task: dict[str, Any], workers: list[dict[str, Any]], parked: list[dict[str, Any]],
+                            cfg: dict[str, Any], memory: dict[str, Any] | None) -> str:
+    """Why an owner-urgent row may not start one worker above the cap now, or "" when it may.
+
+    rt-c5e515d479ce: jump-queue said "jumped, release: spawned" twice while an owner-urgent
+    row stayed queued behind 3 of 3 workers, with about 0.5 GB of RAM free. Owner-urgent at the cap now means
+    both starting a 4th worker when RAM allows and saying plainly when it waits: a row CoS marked owner-urgent (the
+    owner is waiting at the laptop or said it is urgent) may take one slot above the cap, never more than one at a time,
+    only while dispatch.owner_urgent_overflow_free_gb of RAM is free and no memory hold applies. Otherwise it waits first
+    in line, and this text says why."""
+    mark = task.get("jump_queue") if isinstance(task.get("jump_queue"), dict) else {}
+    if mark.get("kind") != "owner-urgent":
+        return "it is not owner-urgent"
+    try:
+        need = float(cfg.get("owner_urgent_overflow_free_gb", DEFAULTS["owner_urgent_overflow_free_gb"]) or 0)
+    except (TypeError, ValueError):
+        need = 0.0
+    if need <= 0:
+        return "dispatch.owner_urgent_overflow_free_gb is 0, so it never starts above the cap"
+    cap = worker_cap(cfg)
+    if cap is not None and len(workers) > cap:
+        return f"one worker already runs above the cap of {cap}"
+    held = commit_hold_reason(cfg, memory, live=len(workers) + len(parked) + 1)
+    if held:
+        return held
+    free = (memory or {}).get("free_ram_gb")
+    if free is None:
+        return "free RAM could not be read"
+    if float(free) < need:
+        return f"only {float(free):.1f} GB of RAM is free and one more worker starts with {need:g} GB free"
+    return ""
+
+
+def capacity_verdict(task: dict[str, Any], payload: dict[str, Any], cfg: dict[str, Any],
+                     memory: dict[str, Any] | None) -> dict[str, Any]:
+    """Whether `task` may start now against the worker cap and memory: {"start": bool, "reason": the queued row's
+    "waiting on ..." line when it may not, "held": "capacity" | "memory", "overflow": True when an owner-urgent row
+    starts one above the cap}. release_queued() and jump-queue both read it, so what jump-queue says is what release does."""
+    workers, parked = slot_workers(payload, cfg)
+    running = len(workers) + len(parked)
+    out: dict[str, Any] = {"workers": workers, "parked": parked}
+    if not at_capacity(len(workers), cfg, memory=memory, running=running):
+        return {**out, "start": True, "reason": ""}
+    cap = worker_cap(cfg)
+    memory_hold = "" if cap is not None and len(workers) >= cap else commit_hold_reason(cfg, memory, live=running)
+    if memory_hold:
+        return {**out, "start": False, "held": "memory", "reason": f"waiting on memory because {memory_hold}"}
+    reason = capacity_reason(workers, cfg, parked)
+    if jumps_queue(task) and (task.get("jump_queue") or {}).get("kind") == "owner-urgent":
+        refused = urgent_overflow_refusal(task, workers, parked, cfg, memory)
+        if not refused:
+            return {**out, "start": True, "overflow": True,
+                    "reason": f"owner-urgent: starts one worker above the cap ({len(workers) + 1} of {cap})"}
+        reason += f"; it is owner-urgent but cannot start above the cap: {refused}"
+    return {**out, "start": False, "held": "capacity", "reason": reason}
 
 
 def refresh_queue_summary(task_id: str, reason: str) -> bool:
@@ -5750,15 +7037,25 @@ def refresh_queue_summary(task_id: str, reason: str) -> bool:
         return False
 
 
-def release_queued(cfg: dict[str, Any]) -> int:
+def release_queued(cfg: dict[str, Any], began: float | None = None) -> int:
     started, held, superseded = [], [], []
+    freed: dict[str, str] = {}   # live rows parked on the owner that hold no slot this pass (slot_deferred)
+    attempted = False   # at least one launch is tried each pass, however long the lock wait was
     pass_memory: dict[str, Any] | None = None
     at = now()
     # First in line first (queue_rank): the ledger's file order is not creation order once
     # rows are requeued, and owner asks rank before switchboard's own fixes.
     queued = sorted((t for t in ledger.load_payload()["tasks"] if t.get("status") == "queued"),
                     key=lambda t: queue_rank(t, cfg, at))
+    began = time.monotonic() if began is None else began
     for task in queued:
+        # Counted after any launch attempt, not only a successful one: a pass whose launches
+        # all fail slowly against a stalled wmux is exactly the one that must stop (code review).
+        if attempted and time.monotonic() - began >= RELEASE_LAUNCH_BUDGET_SECONDS:
+            # Launches went slowly: the rest wait for the next pass (the next tick, or the
+            # next report), queued and whole, instead of a sweep timeout killing a launch.
+            held.append({"task_id": task["id"], "waiting_on": "next release pass"})
+            continue
         payload = ledger.load_payload()
         heir = continuation_heir(task, payload)
         if heir is not None:   # never launch a queued row whose continuation owns its work
@@ -5790,7 +7087,8 @@ def release_queued(cfg: dict[str, Any]) -> int:
         paused = queue_pause_hold(task)
         if paused is not None:
             held.append({"task_id": task["id"], "waiting_on": paused})
-            refresh_queue_summary(task["id"], f"waiting on the {paused}")
+            refresh_queue_summary(task["id"], f"waiting on the {paused}"
+                                  + ("; it starts when the hold lifts" if paused.startswith("switchboard hold") else ""))
             continue
         dated = launch_hold(task, cfg, at)
         if dated is not None:
@@ -5799,14 +7097,17 @@ def release_queued(cfg: dict[str, Any]) -> int:
             continue
         if pass_memory is None:
             pass_memory = live_memory(cfg) or {}   # one reading (and at most one spawn probe) per pass
-        workers = live_workers(payload)
-        if at_capacity(len(workers), cfg, memory=pass_memory):
-            cap = worker_cap(cfg)
-            memory_hold = "" if cap is not None and len(workers) >= cap else commit_hold_reason(cfg, pass_memory, live=len(workers))
-            held.append({"task_id": task["id"], "waiting_on": "memory" if memory_hold else "capacity"})
-            refresh_queue_summary(task["id"], f"waiting on memory because {memory_hold}" if memory_hold
-                                  else capacity_reason(workers, cfg))
+        verdict = capacity_verdict(task, payload, cfg, pass_memory)
+        for row in verdict["parked"]:
+            freed.setdefault(row["id"], str(row.get("slot_why") or "waiting on the owner"))
+        if not verdict["start"]:
+            held.append({"task_id": task["id"], "waiting_on": verdict["held"]})
+            refresh_queue_summary(task["id"], verdict["reason"]
+                                  + ("; it is first in line for the next free slot" if jumps_queue(task) else ""))
             continue
+        if verdict.get("overflow"):
+            log(f"{task['id']}: {verdict['reason']} ({(task.get('jump_queue') or {}).get('reason')})")
+        attempted = True
         try:
             row = launch(task, cfg)
             if row is None:
@@ -5828,7 +7129,8 @@ def release_queued(cfg: dict[str, Any]) -> int:
             run([sys.executable, str(SCRIPTS / "running-task-state.py"), "update", "--task-id", task["id"], "--status", "failed",
                  "--summary", f"failed: {error}"], timeout=30)
             notify(task["id"], f"failed: {str(error)[:200]}", status="failed")
-    print(json.dumps({"started": started, "held": held, **({"superseded": superseded} if superseded else {})}))
+    print(json.dumps({"started": started, "held": held, **({"superseded": superseded} if superseded else {}),
+                      **({"slots_freed": [{"task_id": k, "why": v} for k, v in freed.items()]} if freed else {})}))
     return 0
 
 
@@ -5844,7 +7146,7 @@ def spawn_skill_sync() -> str:
             or STATE_DIR != REPO_ROOT / "system" / "state" or not script.exists()):
         return "skipped"
     log_path = STATE_DIR / "logs" / "skill-sync.log"
-    child_env = {k: v for k, v in os.environ.items() if not k.startswith("SWITCHBOARD_WORKER")}
+    child_env = tab_neutral_env()
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("ab") as out:
@@ -5910,6 +7212,175 @@ def command_finish(args: argparse.Namespace) -> int:
     elif outcome.get("rebase_conflict") and conflict_grace_seconds(config()) > 0:
         outcome.update(open_conflict_window(args.task_id, outcome, config()))
     print(json.dumps({"task_id": args.task_id, **outcome}))
+    return 0 if outcome.get("landed") or outcome.get("skipped") else 1
+
+
+# --- partial landing: blocked and needs-ruling reports ------------------------------------------
+#
+# A blocked or needs-ruling report used to land nothing. The worker's CONTEXT and note edits
+# stayed in its worktree, and the continuation, made from main, started without them and
+# redid the stranded edits. report-to-cos.sh now runs this before
+# its ledger write for a blocked or deferred report, or any report with --needs-ruling that is
+# not done, failed or cancelled. It lands through finish_branch, so every finish check holds:
+# symlinks, mass deletes, private workstream files, private identifiers, stray main writes, and
+# a rebase conflict that leaves the branch and worktree as they were. What differs from finish:
+#   - the row keeps the status the worker reports; nothing here flips it, and it records
+#     `partial_landing`, never `landed_commit`, so no sweep reads the row as landed and done;
+#   - no rebase-conflict grace window: the blocked report still goes out, with the conflict
+#     named in it, so the owner's question is never held behind a merge;
+#   - scratch stays in the worktree and path locks stay held, since a needs-ruling worker
+#     may carry on after the answer;
+#   - a changed .py or .sh file that does not even parse keeps everything on the branch, because
+#     main's scripts are the ones every worker runs and a stopped worker's code is unfinished;
+#   - a needs-ruling report from a worker still running (turn_wait.py) lands only when it
+#     changed no code or config (is_code_path); its code waits for the done report;
+#   - a worktree mid-rebase or mid-merge, or a row in its rebase-conflict window, lands
+#     nothing, and the landing lock is never waited on (turn_wait.py allows 120 s).
+# Kill switch SWITCHBOARD_LAND_BLOCKED=off.
+
+PARTIAL_LANDING_STATUSES = {"blocked", "deferred"}
+SCRIPT_SUFFIXES = (".py", ".sh", ".ps1", ".ts", ".js", ".mjs", ".swift")
+CODE_SUFFIXES = (".py", ".sh", ".ps1", ".ts", ".js", ".mjs", ".json", ".yaml", ".yml", ".toml", ".swift")
+CODE_DIRS = ("system/", ".claude/", ".agents/", "adapters/", "daemon/", "routines/")
+
+
+def is_code_path(rel: str) -> bool:
+    """Code or config a running switchboard reads: a script or config suffix, or anything under
+    the system, hook, skill, adapter, daemon or routine folders. Inside a workstream only
+    scripts count; its notes, CONTEXT and config.yaml are not code."""
+    rel = rel.replace("\\", "/")
+    if rel.startswith("workstreams/"):
+        return rel.endswith(SCRIPT_SUFFIXES)   # a workstream's config.yaml is a status line, not code
+    return rel.endswith(CODE_SUFFIXES) or rel.startswith(CODE_DIRS)
+
+
+def land_partial_disabled() -> bool:
+    return os.environ.get("SWITCHBOARD_LAND_BLOCKED", "").strip().lower() in {"off", "0", "false", "no"}
+
+
+def partial_landing_applies(status: str, needs_ruling: bool) -> bool:
+    """A blocked or deferred report, or a needs-ruling report that is not itself a done
+    (finish lands those), failed or cancelled one."""
+    if status in PARTIAL_LANDING_STATUSES:
+        return True
+    return needs_ruling and status not in {"done", "failed", "cancelled"}
+
+
+def worktree_changed_paths(path: Path) -> list[str]:
+    """Paths the worktree changes against main: its commits plus anything uncommitted
+    (untracked included), as finish_branch would commit them."""
+    committed = git("diff", "--name-only", "-z", "--no-renames", "main...HEAD", cwd=path, check=False).stdout.split("\0")
+    status = git("status", "--porcelain", "-z", "--untracked-files=all", NO_SUBMODULES, "--", ".",
+                 ":(exclude)system/state", cwd=path, check=False).stdout.split("\0")
+    loose = []
+    skip_next = False
+    for entry in status:
+        if skip_next:
+            skip_next = False
+            continue
+        if len(entry) < 4:
+            continue
+        if entry[0] in "RC":
+            skip_next = True   # -z puts a rename's old path in the next field
+        loose.append(entry[3:])
+    return sorted({p for p in committed + loose if p})
+
+
+def unparseable_scripts(path: Path, changed: list[str]) -> list[str]:
+    """Changed .py and .sh files in the worktree that do not parse: `compile()` for
+    Python, `bash -n` for shell. A deleted file is not checked."""
+    bad = []
+    for rel in changed:
+        target = path / rel
+        if not target.is_file() or winlink.is_link(target):
+            continue
+        if rel.endswith(".py"):
+            try:
+                compile(target.read_bytes(), rel, "exec")
+            except (SyntaxError, ValueError) as error:
+                bad.append(f"{rel} ({type(error).__name__}, line {getattr(error, 'lineno', '?')})")
+        elif rel.endswith(".sh"):
+            probe = run(["bash", "-n", target.as_posix()])
+            if probe.returncode:
+                bad.append(f"{rel} (bash -n failed)")
+    return bad
+
+
+def land_partial(task: dict[str, Any], status: str, needs_ruling: bool = False) -> dict[str, Any]:
+    """Land a stopping worker's edits on main without settling its row. Returns finish_branch's
+    outcome plus `partial: True`, or {landed: False, skipped: True, reason} when it does not apply."""
+    if land_partial_disabled():
+        return {"landed": False, "skipped": True, "partial": True, "reason": "SWITCHBOARD_LAND_BLOCKED is off"}
+    if not partial_landing_applies(status, needs_ruling):
+        return {"landed": False, "skipped": True, "partial": True,
+                "reason": f"a {status} report{' with --needs-ruling' if needs_ruling else ''} does not land partially"}
+    if task.get("status") in ledger.TERMINAL_STATUSES:
+        return {"landed": False, "skipped": True, "partial": True, "reason": f"the row is already {task.get('status')}"}
+    if (task.get("landing") or {}).get("state") == "conflict":
+        # The worker is resolving a done report's rebase conflict: a landing here would let
+        # expire_conflict_windows deliver that done report while the worker still waits.
+        return {"landed": False, "skipped": True, "partial": True, "reason": "the row is in its rebase-conflict window"}
+    path = Path(task.get("worktree") or "")
+    if task.get("branch") and path.is_dir() and (path / ".git").exists():
+        changed = worktree_changed_paths(path)
+        if status not in PARTIAL_LANDING_STATUSES:
+            # A needs-ruling report from a worker that has not stopped (turn_wait.py sends one
+            # at the end of every waiting turn): its notes land, its code waits for the done
+            # report, since main's scripts are the ones every sweep and new worktree run.
+            code = [p for p in changed if is_code_path(p)]
+            if code:
+                return {"landed": False, "skipped": True, "partial": True, "code_paths": code[:10],
+                        "reason": (f"the worker is still running and changed code ({', '.join(code[:3])}"
+                                   f"{'…' if len(code) > 3 else ''}); everything lands with its done report")}
+        broken = unparseable_scripts(path, changed)
+        if broken:
+            return {"landed": False, "partial": True, "unparseable": broken,
+                    "reason": (f"{', '.join(broken[:3])}{'…' if len(broken) > 3 else ''} does not parse, so nothing from "
+                               f"branch {task['branch']} landed; it stays in {path} for the continuation")}
+    with landing_lock(blocking=False) as held:
+        if not held:
+            # Never wait here: turn_wait.py gives the whole report 120 s, and the owner's
+            # question must not sit behind another task's landing. The next report lands it.
+            return {"landed": False, "skipped": True, "partial": True, "reason": "another landing is in progress"}
+        outcome = finish_branch(task, keep_scratch=True)
+    outcome["partial"] = True
+    if outcome.get("landed") and outcome.get("changes"):
+        stamp = {"commit": outcome.get("commit"), "at": ledger.now_iso(), "status": status, "changes": outcome["changes"]}
+
+        def record(payload):
+            row = ledger.find_task(payload, task["id"])
+            if row is not None:
+                row.update(partial_landing=stamp, updated_at=ledger.now_iso())
+        ledger.locked_mutation(record)
+        outcome["skill_sync"] = spawn_skill_sync()
+        log(f"land-partial {task['id']}: {status}{' (needs ruling)' if needs_ruling else ''} report landed "
+            f"{outcome['changes']} change(s) on main as {outcome.get('commit')}; the row keeps its status")
+    elif not outcome.get("landed") and not outcome.get("skipped"):
+        log(f"land-partial {task['id']}: not landed: {outcome.get('reason')}")
+    return outcome
+
+
+def partial_landing_note(outcome: dict[str, Any]) -> str:
+    """The line a blocked report carries when its edits could not land, or ""."""
+    if outcome.get("landed") or outcome.get("skipped") or not outcome:
+        return ""
+    reason = str(outcome.get("reason") or "landing refused")
+    # finish_branch's reasons end "then run dispatch.py finish --task-id X"; on a row that is not
+    # done that would set landed_commit and let a sweep close it as done. The next report lands it.
+    reason = re.sub(r";? *(?:then )?run dispatch\.py finish --task-id \S+", "", reason).rstrip(" ;,.")
+    return f"⚠️ Edits not on main: {reason}. The next report from this task lands them."
+
+
+def command_land_partial(args: argparse.Namespace) -> int:
+    task = ledger.find_task(ledger.load_payload(), args.task_id)
+    if task is None:
+        print(json.dumps({"landed": False, "partial": True, "reason": f"no task {args.task_id}"}))
+        return 2
+    outcome = land_partial(task, str(args.status or ""), bool(getattr(args, "needs_ruling", False)))
+    note = partial_landing_note(outcome)
+    if note:
+        outcome["note"] = note
+    print(json.dumps({"task_id": args.task_id, **outcome}, ensure_ascii=False))
     return 0 if outcome.get("landed") or outcome.get("skipped") else 1
 
 
@@ -6037,13 +7508,13 @@ def conflict_window_paused(task: dict[str, Any]) -> str:
     """What stops a conflict-window worker from resolving right now, or "": the usage
     limit (handle_limits owns the row), a network stop the sweep is resuming, or a
     relaunch on its checkout that has not started yet (requeue_on_checkout at the reset
-    keeps `landing`). A row capped on the limit is the owner's, like a capped network
-    stop, so its window lapses as usual; with the limit kill switch on nothing would
-    ever clear the mark, so it holds nothing."""
+    keeps `landing`). A row past the cap holds too: CoS decides it and the sweep resumes
+    it by default. With the limit kill switch on nothing would ever clear the
+    mark, so it holds nothing."""
     if task.get("status") != "active":
         return "relaunch"
     held = task.get("usage_limit") or {}
-    if held and not held.get("capped") and not limits_disabled():
+    if held and not limits_disabled():
         return "usage limit"
     if network_owned(task):
         return "network stop"
@@ -6080,7 +7551,38 @@ def branch_tip_on_main(task: dict[str, Any]) -> str:
     return git("rev-parse", "--short", branch, check=False).stdout.strip()
 
 
-LANDING_FAILURE = re.compile(r"^failed: .*?\. Worker result (?:stands|was): (?P<result>.+)$", re.S)
+LANDING_FAILURE = re.compile(r"^(?:failed|blocked): .*?\. Worker result (?:stands|was): (?P<result>.+)$", re.S)
+# A landing a held index.lock stopped (report-to-cos.sh writes it blocked, not failed).
+INDEX_LOCK_BLOCKED = "blocked: could not land on main (" + INDEX_LOCK_PREFIX
+
+
+def retry_stale_lock_landings() -> dict[str, Any]:
+    """Land the branches a held main index.lock stopped, once the lock is gone. Each such row is blocked with the
+    worker's result kept; the normal finish lands it and flips it to done, and the loop delivers that done report.
+    A failure on one row never stops the sweep. Kill switch: SWITCHBOARD_STALE_LOCK_RELAND_DISABLED=1."""
+    if os.environ.get("SWITCHBOARD_STALE_LOCK_RELAND_DISABLED") == "1":
+        return {"skipped": "disabled"}
+    rows = [t for t in ledger.load_payload().get("tasks", []) if isinstance(t, dict)
+            and t.get("status") == "blocked" and t.get("branch")
+            and str(t.get("summary") or "").startswith(INDEX_LOCK_BLOCKED)]
+    if not rows:
+        return {"landed": [], "failed": []}
+    if (REPO_ROOT / ".git" / "index.lock").exists():
+        return {"skipped": "main's .git/index.lock is still there", "waiting": [t["id"] for t in rows]}
+    landed, failed = [], []
+    for row in rows:
+        buf = io.StringIO()
+        try:
+            with redirect_stdout(buf):
+                code = command_finish(argparse.Namespace(task_id=row["id"], allow_mass_delete=False,
+                                                         accept_main_edits=False))
+        except Exception as error:  # noqa: BLE001  (one row never stops the sweep)
+            log(f"stale-lock reland {row['id']}: {error}")
+            failed.append(row["id"])
+            continue
+        (landed if code == 0 else failed).append(row["id"])
+        log(f"stale-lock reland {row['id']}: exit {code} {buf.getvalue().strip()[-300:]}")
+    return {"landed": landed, "failed": failed}
 
 
 def landing_failure_result(task: dict[str, Any]) -> str | None:
@@ -6246,6 +7748,40 @@ def reap_close_refusal(task: dict[str, Any], ws: dict[str, Any]) -> str:
     return ""
 
 
+def blocked_tab_release(task: dict[str, Any], payload: dict[str, Any]) -> str:
+    """Why a blocked or deferred row's tab may close now, or "" while it stays open for the owner.
+
+    A blocked result stays open so the owner can read it and answer. Once the owner has
+    answered, nothing is left for that tab: the answer went to a continuation, which owns
+    the work from then on, or it closed the worker's question. Without this, every blocked
+    parent stayed open for good: blocked tabs sat idle for hours after their
+    continuations had started or finished (rt-c5e515d479ce).
+
+    Released when either holds:
+      1. a continuation owns the work (continuation_heir: live, done or blocked; a failed,
+         cancelled or supplemental one owns nothing, and neither does one made before the
+         row's current attempt);
+      2. every worker question on the row is answered, the newest answer after the row
+         stopped, so the blocked report itself was the ask and it has been answered.
+    A blocked row with no question and no continuation keeps its tab: its report is the ask.
+    Kill switch SWITCHBOARD_REAP_ANSWERED_BLOCKED=off."""
+    if os.environ.get("SWITCHBOARD_REAP_ANSWERED_BLOCKED", "").strip().lower() in {"off", "0", "false", "no"}:
+        return ""
+    heir = continuation_heir(task, payload)
+    if heir is not None:
+        return f"continued as {heir.get('id')} ({heir.get('status')})"
+    questions = [q for q in task.get("worker_questions") or [] if isinstance(q, dict)]
+    # Only an answer that reached the worker counts: the inbox sweep, the relay closing a prompt that left the screen,
+    # and an automatic answer close a question without the owner, so the tab stays (code review, rt-c5e515d479ce).
+    if questions and all(q.get("answered") and not q.get("auto_answer") and not q.get("closed_by")
+                         and not str(q.get("answer") or "").startswith("Closed by the inbox sweep") for q in questions):
+        answered = [stamp for stamp in (ledger.parse_iso(q.get("answered_at")) for q in questions) if stamp is not None]
+        stopped = ledger.parse_iso(task.get("finished_at"))
+        if answered and (stopped is None or max(answered) >= stopped):
+            return "its question was answered"
+    return ""
+
+
 def reap_all(cfg: dict[str, Any], only: str | None = None) -> dict[str, Any]:
     keep_open: set[str] = set()
     try:
@@ -6256,7 +7792,8 @@ def reap_all(cfg: dict[str, Any], only: str | None = None) -> dict[str, Any]:
     grace = timedelta(seconds=int(cfg["reap_grace_seconds"]))
     closed, skipped = [], []
     workspaces = cmux_workspaces()
-    for task in ledger.load_payload()["tasks"]:
+    payload = ledger.load_payload()
+    for task in payload["tasks"]:
         if only and task["id"] != only:
             continue
         if task.get("status") not in ledger.TERMINAL_STATUSES:
@@ -6297,8 +7834,12 @@ def reap_all(cfg: dict[str, Any], only: str | None = None) -> dict[str, Any]:
         why = "owner tab ran this task; never reaped" if task.get("owner_tab") and ws is not None else protected(ws, task)
         if why:
             skipped.append({"task_id": task["id"], "reason": why}); continue
+        released = ""
         if ws is not None and task.get("status") in {"blocked", "deferred"} and not only:
-            skipped.append({"task_id": task["id"], "reason": "blocked result stays open for the owner"}); continue
+            # Open until the owner has answered it (blocked_tab_release); every guard below still runs.
+            released = blocked_tab_release(task, payload)
+            if not released:
+                skipped.append({"task_id": task["id"], "reason": "blocked result stays open for the owner"}); continue
         # Close-out order: land, record, then reap.
         # A tab whose branch still holds commits main lacks (a landing that
         # failed) stays open with its worktree until `dispatch.py finish
@@ -6333,6 +7874,9 @@ def reap_all(cfg: dict[str, Any], only: str | None = None) -> dict[str, Any]:
                 skipped.append({"task_id": task["id"], "reason": f"cmux close failed: {error}"}); continue
         release_locks(task["id"])
         entry = {"task_id": task["id"], "workspace_ref": ref, "was_open": ws is not None, "recorded": recorded.get("recorded", False)}
+        if released:
+            entry["released"] = released
+            log(f"{task['id']}: blocked tab {ref} closed: {released}")
         leftovers = kill_task_processes(task) if safe_to_kill_leftovers(task, agents) else {}
         if leftovers.get("matched"):
             entry["leftover_processes_killed"] = leftovers.get("killed", 0)
@@ -6436,6 +7980,103 @@ def settle_checkout(task: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in stamp.items() if k != "reaped_at"}
 
 
+def drop_superseded_checkout(task_id: str, reason: str) -> dict[str, Any]:
+    """Remove a reaped row's preserved checkout once someone has confirmed its uncommitted
+    edits are on main or superseded there, keeping a copy of every edit.
+
+    Reap never deletes uncommitted work (settle_checkout keeps it as worktree_preserved), so
+    a blocked or cancelled worker's checkout stays forever unless someone settles it: once
+    (rt-c5e515d479ce) 32 such checkouts sat in the worktrees folder, some holding
+    a review note main linked to but never got. This is the one way to clear one after that
+    check. The edits are saved first, as `superseded-edits.patch` (tracked changes, staged or
+    not) and `superseded-untracked/` (new files), with a README holding `reason`, in the
+    checkout's own scratch, and drop_worktree then moves that scratch into main's `.amp/in/`.
+    Refused while the row is live, its tab is open, its agent runs, or its branch holds
+    commits main lacks that no landed continuation carried."""
+    payload = ledger.load_payload()
+    task = ledger.find_task(payload, task_id)
+    if task is None:
+        return {"dropped": False, "reason": f"no task {task_id}"}
+    if task.get("status") not in ledger.TERMINAL_STATUSES:
+        return {"dropped": False, "reason": f"row is {task.get('status')}, not finished"}
+    if not str(reason or "").strip():
+        return {"dropped": False, "reason": "say why the edits are superseded (--reason)"}
+    if worker_tab_for(task, cmux_workspaces()) is not None:
+        return {"dropped": False, "reason": "its tab is still open; reap it first"}
+    if task.get("thread_id") and (ledger.live_agents().get(str(task["thread_id"])) or {}).get("state") not in (None, *IDLE_STATES):
+        return {"dropped": False, "reason": "its agent is still running"}
+    path = Path(task.get("worktree") or worktree_path(task["id"]))
+    if not path.is_dir():
+        return {"dropped": False, "reason": f"no checkout at {path.as_posix()}"}
+    if task.get("branch") and "commits" in unlanded_work(task) and landed_heir(task, payload) is None:
+        return {"dropped": False, "reason": f"branch {task['branch']} holds commits main lacks"}
+    # A continuation still running may read this checkout (a forked continuation is told to).
+    heirs = [t.get("id") for t in payload.get("tasks") or [] if isinstance(t, dict)
+             and t.get("continuation_of") == task_id and t.get("status") not in ledger.TERMINAL_STATUSES]
+    if heirs:
+        return {"dropped": False, "reason": f"its continuation {heirs[0]} is still running and may read this checkout"}
+    dirty = worktree_dirty(path)
+    if any(line.startswith("?? (git status failed)") for line in dirty):
+        return {"dropped": False, "reason": "git status failed in the checkout"}
+    saved = path / SCRATCH / task_id
+    saved.mkdir(parents=True, exist_ok=True)
+    # Bytes end to end: a text round trip turns an LF file's patch into CRLF on Windows, and that patch no longer
+    # applies (code review, rt-c5e515d479ce). The saved patch must reverse-apply to the checkout before anything resets.
+    diff = subprocess.run(["git", "diff", "HEAD", "--binary", "--", ".", ":(exclude)system/state"], cwd=path,
+                          capture_output=True, timeout=120)
+    if diff.returncode:
+        return {"dropped": False, "reason": "could not save the edits (git diff failed)"}
+    patch = saved / "superseded-edits.patch"
+    patch.write_bytes(diff.stdout)
+    if diff.stdout and subprocess.run(["git", "apply", "--check", "--reverse", str(patch)], cwd=path,
+                                      capture_output=True, timeout=120).returncode:
+        return {"dropped": False, "reason": "the saved patch does not apply back, so nothing was reset",
+                "saved": saved.as_posix()}
+    untracked = [p for p in git("ls-files", "--others", "--exclude-standard", "-z", cwd=path, check=False).stdout.split("\0")
+                 if p and not _shared_state_link(path, f"?? {p}")]
+    for rel in untracked:
+        src, dest = path / rel, saved / "superseded-untracked" / rel
+        if src.is_file() and not winlink.is_link(src):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dest)
+    (saved / "superseded-README.md").write_text(
+        f"# Superseded edits of {task_id}\n\nSaved {ledger.now_iso()} before its checkout {path.as_posix()} was removed.\n\n"
+        f"Why superseded: {reason.strip()}\n\nFiles: {', '.join(line[3:] for line in dirty) or 'none'}\n\n"
+        "Restore with `git apply superseded-edits.patch` in a checkout of main, and copy superseded-untracked/ back.\n",
+        encoding="utf-8")
+    git("reset", "-q", "--hard", "HEAD", cwd=path, check=False)
+    for rel in untracked:
+        target = path / rel
+        if target.is_file() and not winlink.is_link(target):
+            target.unlink()
+    left = worktree_dirty(path)
+    if left:
+        return {"dropped": False, "reason": f"checkout still not clean after saving: {left[:3]}", "saved": saved.as_posix()}
+    parked = drop_worktree(task)
+    if parked is not None or path.exists():
+        return {"dropped": False, "reason": f"checkout was not removed (parked at {parked})", "saved": saved.as_posix()}
+    kept = (REPO_ROOT / SCRATCH / task_id).as_posix()
+    stamp = {"superseded_edits_saved": kept, "superseded_edits_reason": reason.strip()[:300], "updated_at": ledger.now_iso()}
+
+    def mutate(p: dict[str, Any]) -> None:
+        row = ledger.find_task(p, task_id)
+        if row is None:
+            return
+        row.pop("worktree_preserved", None)
+        row.pop("worktree_holds", None)
+        row.setdefault("reaped_at", stamp["updated_at"])
+        row.update(**stamp)
+    ledger.locked_mutation(mutate)
+    log(f"{task_id}: dropped its superseded checkout {path.as_posix()}; edits saved in {kept}: {reason.strip()[:200]}")
+    return {"dropped": True, "task_id": task_id, "files": [line[3:] for line in dirty], "saved": kept}
+
+
+def command_drop_superseded(args: argparse.Namespace) -> int:
+    out = drop_superseded_checkout(args.task_id, args.reason)
+    print(json.dumps(out))
+    return 0 if out.get("dropped") else 1
+
+
 def command_reap(args: argparse.Namespace) -> int:
     print(json.dumps(reap_all(config(), args.task_id)))
     return 0
@@ -6526,6 +8167,8 @@ def nudge_idle(cfg: dict[str, Any]) -> dict[str, Any]:
             continue   # paused on the usage limit: handle_limits resumes it after the reset
         if network_owned(task):
             continue   # stopped on a network error: handle_network_stops resumes it once the API answers
+        if cap_handled(task):
+            continue   # past a limit cap: CoS decides, and the sweep resumes it by default
         if continuation_heir(task, ledger.load_payload()) is not None:
             continue   # a resume message would set this worker going on work its continuation owns
         agent = agents.get(task.get("thread_id") or "") or {}
@@ -7557,7 +9200,7 @@ def flag_stuck_routes(cfg: dict[str, Any], held: Iterable[str] | None = None) ->
     tenants = {a.get("workspace_id") for a in agents.values() if a.get("workspace_id")}
     stuck = []
     cap = worker_cap(cfg)
-    live_count = len(live_workers(payload)) if cap is not None else 0
+    live_count = len(slot_workers(payload, cfg)[0]) if cap is not None else 0
     memory_held: bool | None = None
     held_ids = set(held or ())
     for task in payload["tasks"]:
@@ -7752,8 +9395,8 @@ def limit_reset_wake(payload: dict[str, Any], cfg: dict[str, Any]) -> list[str]:
     keep_awake.working, so without this the hold released and the machine slept through
     the reset. Holds only when the reset
     (plus the resume grace) is at most keep_awake_limit_window_minutes away, and after
-    it for at most LIMIT_WAKE_AFTER while a paused row still waits. A capped row is the
-    owner's to resume and never holds."""
+    it for at most LIMIT_WAKE_AFTER while a paused row still waits. A capped row holds too:
+    CoS decides it, and the sweep resumes it by default one sweep after the reset."""
     try:
         window = int(cfg.get("keep_awake_limit_window_minutes", DEFAULTS["keep_awake_limit_window_minutes"]))
     except (TypeError, ValueError):
@@ -7769,7 +9412,7 @@ def limit_reset_wake(payload: dict[str, Any], cfg: dict[str, Any]) -> list[str]:
     waiting = []
     for task in payload.get("tasks", []):
         held = task.get("usage_limit") or {}
-        if task.get("status") == "active" and held and not held.get("capped"):
+        if task.get("status") == "active" and held:
             waiting.append(task["id"])
         elif task.get("status") == "queued" and at < due and queue_hold(task, payload, cfg) == "usage limit":
             waiting.append(task["id"])
@@ -7836,7 +9479,190 @@ def _update_row(task_id: str, attempt_id: Any, change: Any) -> dict[str, Any] | 
     return ledger.locked_mutation(mutate)
 
 
+# --- cap decisions ----------------------------------------------------------------------------
+#
+# CoS decides at the cap: on the 3rd hit, CoS resumes it or starts it again with a narrower
+# brief, and tells the owner afterwards. The owner is never asked. Each automatic restart has a cap: two
+# usage-limit resumes in a row (MAX_LIMIT_RESUMES), four network resumes per attempt
+# (MAX_NETWORK_RESUMES), and one context-limit restart (MAX_CONTEXT_RESTARTS). Past it the row
+# used to be left for the owner. Now:
+#   1. The sweep records `limit_cap` on the row (kind, attempt, the stop it is about) and sends
+#      CoS one [ROUTER REPORT] ⚖️ line with the task, its streak, what it was working on, and a
+#      ready command per choice: `dispatch.py cap-decide --task-id <id> resume` (resume in place;
+#      for the context limit, restart once more on the same checkout) or `... narrow --brief
+#      "<brief>"` (land its edits on main, then a continuation with CoS's narrower brief).
+#   2. CoS picks and runs one in the same turn, never asking the owner, then tells the owner in
+#      one line. cap-decide records the choice and runs the handler once, so a resume that is
+#      already due happens at once.
+#   3. If CoS has not decided, the cap falls due (usage: the reset plus the grace; network: the
+#      API answers again; context: at once). The first sweep tick that sees it due records
+#      `due_seen_at`; a later tick resumes in place by default and CoS hears one line to pass on.
+# The next stop asks again, so every hit past the cap is CoS's call. Kill switches unchanged:
+# SWITCHBOARD_LIMIT_RESUME=off (all three) and SWITCHBOARD_NETWORK_RESUME=off (network) stop the sweep, so
+# no cap is asked or defaulted, and cap-decide refuses a resume they would never carry out.
+
+CAP_DEFAULT_MIN_GAP = timedelta(minutes=2)   # the default acts on a later tick than the one that saw the cap due
+
+
+def cap_of(task: dict[str, Any]) -> dict[str, Any]:
+    """The row's cap decision for its current attempt, or {}."""
+    cap = task.get("limit_cap") or {}
+    return cap if cap and cap.get("attempt_id") == task.get("attempt_id") else {}
+
+
+def cap_pending(task: dict[str, Any], kind: str = "") -> dict[str, Any]:
+    """The open cap (no choice yet) of `kind` (any kind when empty), or {}."""
+    cap = cap_of(task)
+    return cap if cap and not cap.get("choice") and (not kind or cap.get("kind") == kind) else {}
+
+
+def cap_handled(task: dict[str, Any]) -> bool:
+    """An open cap whose own handler is on, so the sweep will resume it. With that handler's
+    kill switch on, nothing would, and the row goes back to the idle nudge."""
+    cap = cap_pending(task)
+    if not cap or limits_disabled():
+        return False
+    return not (cap.get("kind") == "network" and network_resume_disabled())
+
+
+def cap_resume_chosen(task: dict[str, Any], kind: str, error_at: str) -> bool:
+    """CoS (or the sweep's default) chose resume for this very stop. Carrying it out ends the
+    stop for usage (the mark is cleared) and context (a new attempt); the network handler also
+    checks last_error_at, and asks again when a stop outlasts its resume."""
+    cap = cap_of(task)
+    return cap.get("kind") == kind and cap.get("error_at") == error_at and cap.get("choice") == "resume"
+
+
+def cap_doing(task: dict[str, Any]) -> str:
+    """What the task was working on, in one line: its brief's first line after any directive."""
+    for line in str(task.get("prompt") or "").splitlines():
+        line = " ".join(line.split())
+        if not line or re.match(r"(?i)^(workstream|browser|task|origin)\s*:", line):
+            continue
+        return line if len(line) <= 200 else line[:197].rstrip() + "…"
+    return "(no brief on the row)"
+
+
+def cap_commands(task_id: str) -> tuple[str, str]:
+    base = f"python3 system/scripts/dispatch.py cap-decide --task-id {task_id}"
+    return f"{base} resume", f'{base} narrow --brief "<the narrower brief>"'
+
+
+def cap_ask_text(task: dict[str, Any], kind: str, what: str, due: str) -> str:
+    lead = task_lead(task["id"], str(task.get("workstream") or ""))
+    resume, narrow = cap_commands(task["id"])
+    resume_means = ("restart it once more on its own checkout" if kind == "context"
+                    else "resume it in place in its own session")
+    return (f"[ROUTER REPORT] ⚖️ Cap decision for CoS: {lead} {what}. It was working on: {cap_doing(task)} "
+            f"Decide now without asking the owner, then tell the owner in one line what you chose and why. "
+            f"(a) Resume: {resume_means}: {resume} "
+            f"(b) Narrower brief: land its edits on main and start a continuation that does less: {narrow} "
+            f"If CoS has not decided {due}, the sweep resumes it in place by default.")
+
+
+def open_cap(task: dict[str, Any], kind: str, error_at: str, what: str, due: str) -> dict[str, Any]:
+    """Record the cap on the row and ask CoS once per stop; a failed send is retried next tick."""
+    cap = cap_of(task)
+    if cap.get("kind") == kind and cap.get("error_at") == error_at:
+        if cap.get("told") or cap.get("choice"):
+            return cap
+    else:
+        cap = {"kind": kind, "attempt_id": task.get("attempt_id"), "error_at": error_at, "asked_at": ledger.now_iso(),
+               "what": what, "told": False}
+    told = tell_cos_direct(cap_ask_text(task, kind, what, due))
+    cap = {**cap, "told": bool(told.get("ok"))}
+    if told.get("ok"):
+        cap["told_at"] = ledger.now_iso()
+    _update_row(task["id"], task.get("attempt_id"), lambda r, c=cap: r.update(limit_cap=dict(c)))
+    task["limit_cap"] = cap
+    log(f"{task['id']}: {kind} cap reached ({what}); CoS decides{'' if cap['told'] else ' (CoS not reached yet)'}")
+    return cap
+
+
+def cap_default_due(task: dict[str, Any], reask: str = "") -> bool:
+    """Call on a tick that finds the cap due. True when the sweep should take the default
+    (resume) now: CoS has not decided and an earlier tick already found it due. The first due
+    tick only records `due_seen_at`, which gives CoS one sweep to act; with `reask` (the due
+    line) it also sends the ask again, because a usage-limit ask usually reached a CoS that was
+    stopped on the same limit."""
+    cap = cap_pending(task)
+    if not cap:
+        return False
+    seen = ledger.parse_iso(cap.get("due_seen_at"))
+    if seen is None:
+        stamp = ledger.now_iso()
+        _update_row(task["id"], task.get("attempt_id"),
+                    lambda r, s=stamp: r.update(limit_cap={**cap_of(r), "due_seen_at": s}) if cap_of(r) else None)
+        task["limit_cap"] = {**cap, "due_seen_at": stamp}
+        asked = ledger.parse_iso(cap.get("told_at"))
+        if reask and (asked is None or now() - asked >= CAP_DEFAULT_MIN_GAP):   # never twice in one tick
+            tell_cos_direct(cap_ask_text(task, str(cap.get("kind") or ""), str(cap.get("what") or "stopped past its cap"),
+                                         reask))
+        return False
+    return now() - seen >= CAP_DEFAULT_MIN_GAP
+
+
+def settle_cap(task: dict[str, Any], choice: str = "", by: str = "", **extra: Any) -> None:
+    """Record the first choice on the row's cap (a later one never overwrites it), plus any extra fields."""
+    stamp = ledger.now_iso()
+
+    def merge(cap: dict[str, Any]) -> dict[str, Any]:
+        out = dict(cap)
+        if choice and not cap.get("choice"):
+            out.update(choice=choice, decided_by=by, decided_at=stamp)
+        out.update(extra)
+        return out
+
+    def apply(row):
+        if cap_of(row):
+            row["limit_cap"] = merge(cap_of(row))
+    _update_row(task["id"], task.get("attempt_id"), apply)
+    if cap_of(task):
+        task["limit_cap"] = merge(cap_of(task))
+
+
+def tell_cap_defaults(rows: list[dict[str, Any]], what: str) -> bool:
+    """One CoS line for the rows the sweep resumed by default this tick."""
+    if not rows:
+        return False
+    leads = ", ".join(task_lead(t["id"], str(t.get("workstream") or "")) for t in rows)
+    told = tell_cos_direct(f"[ROUTER REPORT] ⚖️ No cap decision came from CoS within one sweep, so the sweep {what}: {leads}. "
+                           f"Tell the owner in one line; nothing for them to do.")
+    return bool(told.get("ok"))
+
+
+@contextmanager
+def limits_lock() -> Iterator[None]:
+    """One limit handler at a time: the sweep's two steps and a CoS cap-decide never send
+    the same resume twice, or narrow a row the sweep is restarting. Reentrant within one
+    process, because cap-decide resume runs a handler while it holds the lock."""
+    if _LIMITS_LOCK_DEPTH[0]:
+        _LIMITS_LOCK_DEPTH[0] += 1
+        try:
+            yield
+        finally:
+            _LIMITS_LOCK_DEPTH[0] -= 1
+        return
+    LOCKS.mkdir(parents=True, exist_ok=True)
+    with (LOCKS / "limit-resume.lock").open("w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        _LIMITS_LOCK_DEPTH[0] = 1
+        try:
+            yield
+        finally:
+            _LIMITS_LOCK_DEPTH[0] = 0
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+_LIMITS_LOCK_DEPTH = [0]
+
+
 def handle_limits(cfg: dict[str, Any]) -> dict[str, Any]:
+    with limits_lock():
+        return _handle_limits(cfg)
+
+
+def _handle_limits(cfg: dict[str, Any]) -> dict[str, Any]:
     if limits_disabled():
         return {"skipped": "SWITCHBOARD_LIMIT_RESUME=off"}
     agents = ledger.live_agents()
@@ -7846,7 +9672,8 @@ def handle_limits(cfg: dict[str, Any]) -> dict[str, Any]:
         return {"skipped": agentless_skip("limits", listing_empty=not listing)}
     stamp = usage_limit_stamp()
     out: dict[str, Any] = {"paused": [], "resumed": [], "relaunched": [], "waiting": [], "retry": [],
-                           "cleared": [], "capped": [], "context_restarted": [], "context_told": []}
+                           "cleared": [], "capped": [], "context_restarted": [], "context_told": [], "cap_default": []}
+    defaults: list[tuple[str, dict[str, Any]]] = []   # (what the sweep did, row) for the cap defaults this tick
 
     def extend(resets: datetime) -> None:
         """Push the window's reset later. A reset no later than the current one changes
@@ -7865,8 +9692,10 @@ def handle_limits(cfg: dict[str, Any]) -> dict[str, Any]:
         found = session_limit(session)
         held = task.get("usage_limit") or {}
         if found is None:
-            if held:   # the session moved on (someone typed into it): nothing left to resume
+            if held or cap_pending(task, "context"):   # the session moved on (someone typed into it): nothing left to resume
                 _update_row(task["id"], task.get("attempt_id"), lambda r: (r.pop("usage_limit", None), r.pop("paused", None),
+                                                                            r.pop("limit_cap", None)
+                                                                            if cap_pending(r).get("kind") in {"usage", "context"} else None,
                                                                             r.update(usage_limit_cleared_at=ledger.now_iso())))
                 out["cleared"].append(task["id"])
             if task.get("usage_streak"):
@@ -7879,11 +9708,20 @@ def handle_limits(cfg: dict[str, Any]) -> dict[str, Any]:
             if error_at and error_at in {held.get("error_at"), task.get("usage_limit_resumed_from")}:
                 if held:
                     extend(ledger.parse_iso(held.get("resets_at")) or found["resets_at"])
+                    cap = cap_of(task)
+                    if held.get("capped") and not cap.get("told") and not cap.get("choice"):
+                        # The ask did not reach CoS last tick, or the row was capped before CoS decided caps.
+                        row_resets = ledger.parse_iso(held.get("resets_at")) or found["resets_at"]
+                        open_cap(task, "usage", str(held.get("error_at") or error_at),
+                                 f"stopped on the Claude usage limit again right after {int(task.get('usage_streak') or 0)} "
+                                 f"automatic resumes in a row",
+                                 f"by one sweep after the limit resets at {usage_limits.pacific(row_resets)}")
                 continue
             resets = found["resets_at"]
             streak = int(task.get("usage_streak") or 0)
             capped = streak >= MAX_LIMIT_RESUMES
-            label = (f"paused: usage limit, left for the owner after {streak} automatic resumes" if capped
+            label = (f"paused: usage limit, CoS decides after {streak} automatic resumes (resumes in place one sweep "
+                     f"after {usage_limits.pacific(resets)} by default)" if capped
                      else f"paused: usage limit, resumes at {usage_limits.pacific(resets)}")
 
             def pause(row, resets=resets, error_at=error_at, label=label, kind=found.get("limit_type") or "", capped=capped):
@@ -7898,21 +9736,29 @@ def handle_limits(cfg: dict[str, Any]) -> dict[str, Any]:
                     stamp["paused"].append(task["id"])
                 log(f"{task['id']}: {label}")
                 if capped:
-                    lead = task_lead(task["id"], str(task.get("workstream") or ""))
-                    told = tell_cos_direct(f"{lead} worker stopped on the usage limit again right after {streak} automatic "
-                                           f"resumes, so the sweep leaves it paused. Type into its tab to resume it by hand.")
-                    out["capped"].append({"task_id": task["id"], "origin_told": bool(told.get("ok"))})
+                    cap = open_cap(task, "usage", error_at,
+                                   f"stopped on the Claude usage limit again right after {streak} automatic resumes in a row",
+                                   f"by one sweep after the limit resets at {usage_limits.pacific(resets)}")
+                    out["capped"].append({"task_id": task["id"], "origin_told": bool(cap.get("told"))})
                 else:
                     out["paused"].append({"task_id": task["id"], "resets_at": resets.isoformat(timespec="seconds")})
             continue
-        # Context limit: the session cannot go on. Restart once on the same checkout.
-        if task.get("context_limit_told") == error_at:
-            continue
+        # Context limit: the session cannot go on. Restart once on the same checkout; past that, CoS decides.
+        if task.get("context_limit_told") == error_at and not (task.get("prompt") and task.get("worktree")):
+            continue   # told once that nothing can restart it (a row told before caps went to CoS is asked now)
         if str((agents.get(session) or {}).get("state") or "") not in IDLE_STATES \
                 or (found.get("at") and now() - found["at"] < CONTEXT_SETTLE):
             continue   # still compacting, retrying, or someone is typing /compact: look again next tick
         lead = task_lead(task["id"], str(task.get("workstream") or ""))
-        if int(task.get("context_restarts") or 0) < MAX_CONTEXT_RESTARTS and task.get("prompt") and task.get("worktree"):
+        restarts = int(task.get("context_restarts") or 0)
+        if not (task.get("prompt") and task.get("worktree")):
+            # No brief or checkout to restart on: nothing the sweep or a cap decision could carry out.
+            told = tell_cos_direct(f"{lead} worker stopped at the context limit and its row has no brief or checkout to "
+                                   f"restart on; re-dispatch it with a narrower brief.")
+            _update_row(task["id"], task.get("attempt_id"), lambda r, e=error_at: r.update(context_limit_told=e))
+            out["context_told"].append({"task_id": task["id"], "origin_told": bool(told.get("ok"))})
+            continue
+        if restarts < MAX_CONTEXT_RESTARTS:
             summary = (f"re-queued by sweep: attempt {task.get('attempt_id')} stopped at the context limit; "
                        f"the next attempt carries on in {task.get('worktree')}")
             if requeue_on_checkout(task, "context", summary, listing, agents, context_restarts=1):
@@ -7921,11 +9767,24 @@ def handle_limits(cfg: dict[str, Any]) -> dict[str, Any]:
                                        f"which keeps its work; the new attempt reads what the old one left.")
                 out["context_restarted"].append({"task_id": task["id"], "origin_told": bool(told.get("ok"))})
             continue
-        told = tell_cos_direct(f"{lead} worker stopped at the context limit again after its one automatic restart. "
-                               f"Its checkout {task.get('worktree')} keeps the work; land it with dispatch.py finish "
-                               f"--task-id {task['id']}, or re-dispatch with a narrower brief.")
-        _update_row(task["id"], task.get("attempt_id"), lambda r, e=error_at: r.update(context_limit_told=e))
-        out["context_told"].append({"task_id": task["id"], "origin_told": bool(told.get("ok"))})
+        cap = open_cap(task, "context", error_at,
+                       f"stopped at the context limit again after {restarts} automatic restart{'s' if restarts != 1 else ''} "
+                       f"on its checkout {task.get('worktree')}", "by the next sweep")
+        chosen = cap_resume_chosen(task, "context", error_at)
+        by_default = not chosen and cap_default_due(task)
+        if not (chosen or by_default):
+            out["capped"].append({"task_id": task["id"], "kind": "context", "origin_told": bool(cap.get("told"))})
+            continue
+        if by_default:
+            settle_cap(task, "resume", "sweep default")
+        how = "CoS chose a restart" if chosen else "no CoS decision within one sweep, so a restart by default"
+        summary = (f"re-queued by sweep: attempt {task.get('attempt_id')} stopped at the context limit again; {how}; "
+                   f"the next attempt carries on in {task.get('worktree')}")
+        if requeue_on_checkout(task, "context", summary, listing, agents, context_restarts=1):
+            log(f"{task['id']}: {summary}")
+            out["context_restarted"].append({"task_id": task["id"], "by": "cos" if chosen else "default"})
+            if by_default:
+                defaults.append(("restarted on its checkout", task))
 
     # CoS's own session: read the same way, resumed in step 3.
     cos = owner_tabs.cos_tab(listing, owner_tabs.agents_by_workspace(agents)) if listing else {}
@@ -7952,12 +9811,11 @@ def handle_limits(cfg: dict[str, Any]) -> dict[str, Any]:
 
     # 2. Resume after the reset.
     quiet_waiting: list[str] = []
+    cap_waiting: list[str] = []   # capped rows past the reset that wait one sweep for CoS's decision
     if resets is not None and now() >= resets + LIMIT_RESUME_GRACE:
         payload = ledger.load_payload()
         live = live_workers(payload)
         for task in [t for t in _limit_rows() if t.get("usage_limit")]:
-            if task["usage_limit"].get("capped"):
-                continue   # left for the owner
             if continuation_heir(task, payload) is not None:
                 continue   # its continuation owns the work; a resume would put two workers on one job
             others = [t for t in live if t["id"] != task["id"] and t.get("status") in {"routing", "active"}]
@@ -7976,6 +9834,14 @@ def handle_limits(cfg: dict[str, Any]) -> dict[str, Any]:
             row_reset = ledger.parse_iso(held.get("resets_at")) or resets
             if now() < row_reset + LIMIT_RESUME_GRACE:
                 continue
+            by_default = False
+            if held.get("capped") and not cap_resume_chosen(task, "usage", str(held.get("error_at") or "")):
+                # Past the cap: CoS decides. The tick after the one that first sees the reset takes the default.
+                if not cap_default_due(task, reask=f"by the next sweep (the limit reset at {usage_limits.pacific(row_reset)})"):
+                    cap_waiting.append(task["id"])
+                    continue
+                settle_cap(task, "resume", "sweep default")
+                by_default = True
             session = str(task.get("session_id") or task.get("thread_id") or "")
             ws = resolve_live_tab(task, listing, agents)
             if ws is not None and session in agents:
@@ -7990,8 +9856,11 @@ def handle_limits(cfg: dict[str, Any]) -> dict[str, Any]:
                     for seen in live:   # the next row's quiet check must see this one as running
                         if seen["id"] == task["id"]:
                             seen.pop("usage_limit", None)
-                    log(f"{task['id']}: resumed in place after the usage limit ({ws.get('ref')})")
+                    log(f"{task['id']}: resumed in place after the usage limit ({ws.get('ref')})"
+                        + (" by default: no cap decision from CoS" if by_default else ""))
                     out["resumed"].append(task["id"])
+                    if by_default:
+                        defaults.append(("resumed in place", task))
                 else:
                     out["retry"].append(task["id"])   # busy or a draft in the box: next tick
                 continue
@@ -8000,6 +9869,8 @@ def handle_limits(cfg: dict[str, Any]) -> dict[str, Any]:
             if requeue_on_checkout(task, "usage", summary, listing, agents, usage_resumes=1, usage_streak=1):
                 log(f"{task['id']}: {summary}")
                 out["relaunched"].append(task["id"])
+                if by_default:
+                    defaults.append(("relaunched on its checkout", task))
 
         for tid in quiet_waiting:
             if tid not in (stamp.get("quiet_told") or []):
@@ -8023,6 +9894,9 @@ def handle_limits(cfg: dict[str, Any]) -> dict[str, Any]:
             parts.append(f"relaunched on their checkouts: {names(stamp['relaunched'])}")
         if out["waiting"]:
             parts.append(f"waiting for a quiet window: {names([w['task_id'] for w in out['waiting']])}")
+        if cap_waiting:
+            parts.append(f"waiting on your cap decision (run its cap-decide command now; the next sweep resumes it in "
+                         f"place if you have not): {names(cap_waiting)}")
         workers = ("Workers " + "; ".join(parts) + ".") if parts else "No worker was paused."
         cos_held = stamp.get("cos") or {}
         if cos_held.get("error_at") and not cos_held.get("resumed_at"):
@@ -8048,7 +9922,146 @@ def handle_limits(cfg: dict[str, Any]) -> dict[str, Any]:
     if stamp or quiet_waiting:
         stamp["quiet_waiting"] = quiet_waiting   # release_queued holds Claude launches while this is non-empty
         write_usage_limit_stamp(stamp)
+    out["cap_default"] = [{"task_id": t["id"], "did": did} for did, t in defaults]
+    for did in dict.fromkeys(did for did, _ in defaults):
+        out["cap_default_told"] = tell_cap_defaults([t for d, t in defaults if d == did], did) or out.get("cap_default_told", False)
     return {k: v for k, v in out.items() if v}
+
+
+CAP_LAND_RETRIES, CAP_LAND_RETRY_SECONDS = 3, 10
+
+
+def cap_narrow(task: dict[str, Any], brief: str, origin: str) -> dict[str, Any]:
+    """CoS's narrower brief past a cap: close the stopped worker's tab, land its edits on main
+    (land_partial, with every check a blocked report gets), dispatch a continuation with the
+    brief, and retire the row as superseded. The tab closes first so nothing types after the
+    landing; the landing comes before the dispatch so the continuation's checkout has it."""
+    cap = cap_of(task)
+    kind = str(cap.get("kind") or "")
+    listing, agents = cmux_workspaces(), ledger.live_agents()
+    ws = resolve_live_tab(task, listing, agents) if listing else None
+    if ws is not None and protected(ws, task):
+        return {"ok": False, "reason": f"its tab {ws.get('ref')} is {protected(ws, task)}, which never closes for a narrow; "
+                                       f"resume it instead"}
+    if ws is not None and not cmux_close(str(ws.get("ref") or ""), str(ws.get("id") or ""), f"cap-decide narrow {task['id']}"):
+        return {"ok": False, "reason": f"its tab {ws.get('ref')} would not close, so nothing landed or started; try again"}
+    landing = land_partial(task, "blocked")
+    for _ in range(CAP_LAND_RETRIES):   # land_partial never waits on the landing lock; CoS can wait a little
+        if "another landing is in progress" not in str(landing.get("reason") or ""):
+            break
+        time.sleep(CAP_LAND_RETRY_SECONDS)
+        landing = land_partial(task, "blocked")
+    worktree = str(task.get("worktree") or "")
+    if landing.get("landed") and landing.get("changes"):
+        landed = f"Its edits landed on main as {landing.get('commit')}, so your checkout starts with them."
+    elif landing.get("landed"):
+        landed = "It had no edits to land."
+    else:
+        landed = (f"Its edits did not land on main ({landing.get('reason') or 'landing refused'}); read them in {worktree} "
+                  f"first and carry over what still applies.")
+    slug = str(task.get("workstream") or "")
+    prompt = (f"Workstream: {slug}\n"
+              f"Continues {task['id']}, which stopped at the {kind} cap ({cap.get('what') or 'past its automatic restarts'}). "
+              f"CoS narrowed the brief. {landed} Read the parent row with "
+              f"python3 system/scripts/running-task-state.py show --task-id {task['id']} for what it already did, "
+              f"and do not redo finished work.\n\n{brief}")
+    ns = argparse.Namespace(prompt=[prompt], origin=origin, workstream=None, task_id=None, request_id=None,
+                            delivery=None, depends_on=[], continuation_of=task["id"], force_redispatch=False,
+                            retire_parent_ask=True, supplemental=False, steer_resume=None)
+    code, result = run_captured(command_dispatch, ns)
+    new_id = str(result.get("task_id") or "")
+    if code or not new_id or result.get("status") == "failed":
+        return {"ok": False, "landing": landing, "dispatch": result,
+                "reason": f"the continuation did not start ({result.get('reason') or result.get('message') or code}); "
+                          f"the row stays, and the sweep relaunches it on its checkout"}
+    summary = (f"Stopped at the {kind} cap; CoS re-dispatched it with a narrower brief as {new_id}, which owns this work. "
+               + (f"Its edits landed on main as {landing.get('commit')}." if landing.get("landed") and landing.get("changes") else ""))
+
+    def retire(payload, tid=task["id"], attempt_id=task.get("attempt_id")):
+        row = ledger.find_task(payload, tid)
+        if row is None or row.get("status") in ledger.TERMINAL_STATUSES or row.get("attempt_id") != attempt_id:
+            return None
+        stamp = ledger.now_iso()
+        held = cap_of(row)
+        if held:
+            row["limit_cap"] = {**held, "choice": "narrow", "decided_by": "cos", "decided_at": stamp, "continuation": new_id}
+        row.update(status="cancelled", summary=summary.strip(), superseded_by=new_id, finished_at=stamp, updated_at=stamp,
+                   report_delivered=True, report_delivered_at=stamp,
+                   note="settled without send: CoS re-dispatched it with a narrower brief past a cap")
+        for key in ("usage_limit", "paused", "network_stop", "launching_at"):
+            row.pop(key, None)
+        return dict(row)
+    if not ledger.locked_mutation(retire):
+        log(f"{task['id']}: continuation {new_id} started, but the row had changed and was not retired")
+        return {"ok": False, "continuation": new_id, "landing": landing,
+                "reason": f"the continuation {new_id} started, but {task['id']} changed meanwhile and was not retired; "
+                          f"check both rows with running-task-state.py show"}
+    log(f"{task['id']}: {summary.strip()}")
+    return {"ok": True, "continuation": new_id, "landing": {k: landing.get(k) for k in ("landed", "commit", "changes", "reason")
+                                                            if landing.get(k) is not None},
+            "dispatch_message": result.get("message")}
+
+
+def command_cap_decide(args: argparse.Namespace) -> int:
+    """CoS's answer to a ⚖️ cap decision report: resume, or narrow --brief.
+    The whole decision runs under limits_lock and reads the row inside it, so a sweep tick
+    taking the default at the same moment cannot also restart the row."""
+    with limits_lock():
+        return _cap_decide(args)
+
+
+def _cap_decide(args: argparse.Namespace) -> int:
+    def reply(body: dict[str, Any], code: int) -> int:
+        print(json.dumps({"task_id": args.task_id, "choice": args.choice, **body}, ensure_ascii=False))
+        return code
+
+    task = ledger.find_task(ledger.load_payload(), args.task_id)
+    if task is None:
+        return reply({"ok": False, "reason": f"no task {args.task_id}"}, 2)
+    lead = task_lead(task["id"], str(task.get("workstream") or ""))
+    cap = cap_of(task)
+    if task.get("status") != "active" or not cap:
+        return reply({"ok": False, "reason": f"{lead} has no open cap decision (status {task.get('status')}); nothing to do"}, 1)
+    if cap.get("choice"):
+        when = owner_time.label_iso(str(cap.get("decided_at") or "")) or cap.get("decided_at")
+        return reply({"ok": False, "reason": f"{lead} was already decided: {cap['choice']} by {cap.get('decided_by')} at {when}"}, 1)
+    kind = str(cap.get("kind") or "")
+    if args.choice == "narrow":
+        brief = str(args.brief or "").strip()
+        if len(brief) < 20 or "<the narrower brief>" in brief:
+            return reply({"ok": False, "reason": "give the narrower brief itself with --brief: what the continuation does, "
+                                                 "and what it leaves out"}, 2)
+        out = cap_narrow(task, brief, str(args.origin or "cos"))
+        if out.get("ok"):
+            out["message"] = (f"{lead} past its {kind} cap: re-dispatched with a narrower brief as {out['continuation']}. "
+                              f"Tell the owner in one line.")
+        return reply(out, 0 if out.get("ok") else 1)
+    if limits_disabled() or (kind == "network" and network_resume_disabled()):
+        switch = "SWITCHBOARD_LIMIT_RESUME" if limits_disabled() else "SWITCHBOARD_NETWORK_RESUME"
+        return reply({"ok": False, "reason": f"{switch} is off, so the sweep resumes nothing; type continue into its tab "
+                                             f"({task.get('workspace_ref') or 'no worker tab'}) or use narrow"}, 1)
+    settle_cap(task, "resume", f"cos:{args.origin or 'cos'}")
+    cfg = config()
+    acted = handle_network_stops(cfg) if kind == "network" else handle_limits(cfg)
+    tid = task["id"]
+    done_now = (tid in (acted.get("resumed") or []) or tid in (acted.get("relaunched") or [])
+                or any(r.get("task_id") == tid for r in acted.get("context_restarted") or []))
+    if done_now:
+        how = "restarted on its checkout" if kind == "context" else "resumed"
+        message = f"{lead} past its {kind} cap: {how} now. Tell the owner in one line."
+    elif kind == "usage":
+        resets = ledger.parse_iso((task.get("usage_limit") or {}).get("resets_at"))
+        message = (f"{lead} past its usage cap: resume recorded; the sweep resumes it in place after the limit resets"
+                   + (f" at {usage_limits.pacific(resets)}" if resets else "") + ". Tell the owner in one line.")
+    elif kind == "network":
+        message = (f"{lead} past its network cap: resume recorded; the sweep sends its continue line once the API answers. "
+                   f"Tell the owner in one line.")
+    else:
+        message = (f"{lead} past its context cap: restart recorded; the next sweep restarts it on its checkout once its "
+                   f"session is idle. Tell the owner in one line.")
+    return reply({"ok": True, "acted_now": done_now, "message": message,
+                  "handler": {k: v for k, v in acted.items() if k in ("resumed", "relaunched", "context_restarted", "skipped",
+                                                                      "retry", "waiting_api", "waiting")}}, 0)
 
 
 # --- network stops ------------------------------------------------------------------------------
@@ -8162,18 +10175,19 @@ def network_resumes_of(task: dict[str, Any]) -> dict[str, Any]:
 
 def network_owned(task: dict[str, Any]) -> bool:
     """handle_network_stops owns this row, so the idle nudge and the wedge flag leave it
-    alone: it is marked, the step is on, and either resumes remain or the step has not
-    yet told CoS it reached the cap (so the 4th resume never gets an idle nudge right
-    behind it in the same sweep). With the kill switch on, nobody would clear the mark,
-    so the row goes back to the nudge and the wedge flag."""
+    alone: it is marked and the step is on. Past the cap it still owns it, because CoS
+    decides and the sweep resumes it by default. With the kill switch on,
+    nobody would clear the mark, so the row goes back to the nudge and the wedge flag."""
     stop = task.get("network_stop") or {}
-    if not stop or network_resume_disabled():
-        return False
-    resumes = network_resumes_of(task)
-    return int(resumes.get("count") or 0) < MAX_NETWORK_RESUMES or resumes.get("capped_told") != stop.get("error_at")
+    return bool(stop) and not network_resume_disabled()
 
 
 def handle_network_stops(cfg: dict[str, Any], probe: Any = None) -> dict[str, Any]:
+    with limits_lock():
+        return _handle_network_stops(cfg, probe)
+
+
+def _handle_network_stops(cfg: dict[str, Any], probe: Any = None) -> dict[str, Any]:
     if network_resume_disabled():
         return {"skipped": "SWITCHBOARD_NETWORK_RESUME=off or SWITCHBOARD_LIMIT_RESUME=off"}
     agents = ledger.live_agents()
@@ -8190,6 +10204,7 @@ def handle_network_stops(cfg: dict[str, Any], probe: Any = None) -> dict[str, An
 
     out: dict[str, Any] = {"detected": [], "resumed": [], "waiting_api": [], "backoff": [], "retry": [],
                            "capped": [], "cleared": []}
+    cap_defaults: list[dict[str, Any]] = []   # rows resumed past the cap by default this tick
     codes: list[str] = []
     for task in _limit_rows():
         if task.get("usage_limit"):
@@ -8202,7 +10217,8 @@ def handle_network_stops(cfg: dict[str, Any], probe: Any = None) -> dict[str, An
         if stop is None:
             if held:   # the session moved on: a resume landed, or someone typed into it
                 _update_row(task["id"], task.get("attempt_id"),
-                            lambda r: (r.pop("network_stop", None), r.update(network_stop_cleared_at=ledger.now_iso())))
+                            lambda r: (r.pop("network_stop", None), r.update(network_stop_cleared_at=ledger.now_iso()),
+                                       r.pop("limit_cap", None) if cap_pending(r, "network") else None))
                 out["cleared"].append(task["id"])
             continue
         if stop["at"] is not None and now() - stop["at"] < NETWORK_SETTLE:
@@ -8216,20 +10232,38 @@ def handle_network_stops(cfg: dict[str, Any], probe: Any = None) -> dict[str, An
                 out["detected"].append(task["id"])
         resumes = network_resumes_of(task)
         count = int(resumes.get("count") or 0)
-        lead = task_lead(task["id"], str(task.get("workstream") or ""))
+        decided = by_default = False
         if count >= MAX_NETWORK_RESUMES:
-            if resumes.get("capped_told") != stop["error_at"]:
-                told = tell_cos_direct(f"{lead} worker stopped on a network error again after {count} automatic resumes "
-                                       f"this attempt ({stop['text'][:120]}). The sweep leaves it for the owner: type "
-                                       f"continue into its tab ({task.get('workspace_ref') or 'no worker tab'}) once the "
-                                       f"network is steady.")
-                if told.get("ok"):
-                    _update_row(task["id"], task.get("attempt_id"),
-                                lambda r, e=stop["error_at"]: r.update(network_resumes={**network_resumes_of(r), "capped_told": e}))
-                out["capped"].append({"task_id": task["id"], "origin_told": bool(told.get("ok"))})
-            continue
+            # Past the cap: CoS decides; the tick after the API first answers again takes the default.
+            held_cap = cap_of(task)
+            if held_cap.get("choice") and held_cap.get("error_at") == stop["error_at"] \
+                    and resumes.get("last_error_at") == stop["error_at"]:
+                # The decided resume went out and this stop outlasted it: wait out the longest
+                # backoff, then ask CoS again rather than resend on the old decision.
+                last_sent = ledger.parse_iso(resumes.get("last_at"))
+                if last_sent and now() - last_sent < NETWORK_BACKOFF[-1]:
+                    out["backoff"].append(task["id"])
+                    continue
+                _update_row(task["id"], task.get("attempt_id"), lambda r: r.pop("limit_cap", None))
+                task.pop("limit_cap", None)
+            cap = open_cap(task, "network", stop["error_at"],
+                           f"stopped on a network error again after {count} automatic resumes this attempt "
+                           f"({stop['text'][:120]})", "by one sweep after the API answers again")
+            decided = (cap_resume_chosen(task, "network", stop["error_at"])
+                       and resumes.get("last_error_at") != stop["error_at"])
+            if not decided:
+                if not reachable():
+                    out["waiting_api"].append(task["id"])
+                    continue
+                if not cap_default_due(task, reask="by the next sweep (the API answers again)"):
+                    out["capped"].append({"task_id": task["id"], "origin_told": bool(cap.get("told"))})
+                    continue
+                settle_cap(task, "resume", "sweep default")
+                by_default = True
         last = ledger.parse_iso(resumes.get("last_at"))
-        if count and last and now() - last < NETWORK_BACKOFF[min(count, len(NETWORK_BACKOFF)) - 1]:
+        # A decision past the cap skips the backoff once; a stop that outlasts it is asked again above.
+        if not (decided or by_default) and count and last \
+                and now() - last < NETWORK_BACKOFF[min(count, len(NETWORK_BACKOFF)) - 1]:
             out["backoff"].append(task["id"])
             continue
         if not reachable():
@@ -8254,8 +10288,11 @@ def handle_network_stops(cfg: dict[str, Any], probe: Any = None) -> dict[str, An
                 for key in ("wedged_at", "wedged", "recovery_action"):
                     row.pop(key, None)
         _update_row(task["id"], task.get("attempt_id"), resumed)
-        log(f"{task['id']}: resumed after a network error ({ws.get('ref')}, resume {count + 1}/{MAX_NETWORK_RESUMES})")
+        log(f"{task['id']}: resumed after a network error ({ws.get('ref')}, resume {count + 1}/{MAX_NETWORK_RESUMES}"
+            + (", past the cap by " + ("default" if by_default else "CoS's decision") if decided or by_default else "") + ")")
         out["resumed"].append(task["id"])
+        if by_default:
+            cap_defaults.append(task)
         if stop["code"] and stop["code"] not in codes:
             codes.append(stop["code"])
 
@@ -8284,49 +10321,99 @@ def handle_network_stops(cfg: dict[str, Any], probe: Any = None) -> dict[str, An
         told = tell_cos_direct(f"🌐 The Claude API answers again after {why} ended {len(out['resumed'])} worker turn(s). "
                                f"{workers}")
         out["origin_told"] = bool(told.get("ok"))
+    if cap_defaults:
+        out["cap_default"] = [t["id"] for t in cap_defaults]
+        out["cap_default_told"] = tell_cap_defaults(cap_defaults, "resumed past the network-error cap with one continue line")
     return {k: v for k, v in out.items() if v}
+
+
+SWEEP_SLOW_STEP_SECONDS = float(os.environ.get("SWITCHBOARD_SWEEP_SLOW_STEP_SECONDS") or 60)
+
+
+def sweep_step(name: str, fn: Any, default: Any = None) -> Any:
+    """Run one sweep step so its failure is logged and the rest of the sweep still runs.
+    Once `release` timed out after 600 s and the TimeoutExpired ended that sweep
+    before reap, so two finished worker tabs stayed open and no later step ran
+    (rt-14078b3b29aa). A step slower than SWEEP_SLOW_STEP_SECONDS logs its time, so the
+    next slow tick names its step."""
+    began = time.monotonic()
+    try:
+        return fn()
+    except Exception as error:  # noqa: BLE001  (one step never stops the sweep)
+        log(f"sweep step {name} failed: {type(error).__name__}: {str(error)[:300]}")
+        return {"error": f"{type(error).__name__}: {str(error)[:300]}"} if default is None else default
+    finally:
+        took = time.monotonic() - began
+        if took >= SWEEP_SLOW_STEP_SECONDS:
+            log(f"sweep step {name} took {took:.0f}s")
+
+
+def _json_or_none(text: str) -> Any:
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
+# The sweep's release waits only briefly for the lock: a release already holding it owns the
+# queue and makes one more pass for the sweep's mark. The step timeout sits above the release's
+# own bound (lock wait + launch budget + one last launch, about 200 s in a measured pass, and its
+# notice, up to 180 s), so it is a backstop that never ends a launch halfway, and the whole
+# sweep stays well inside the tick watchdog (CC_TICK_MAX_SECONDS, 25 minutes).
+SWEEP_RELEASE_LOCK_WAIT_SECONDS = 5
+RELEASE_STEP_TIMEOUT_SECONDS = SWEEP_RELEASE_LOCK_WAIT_SECONDS + RELEASE_LAUNCH_BUDGET_SECONDS + 420
+
+
+def run_release_step() -> str:
+    """`dispatch.py release` in its own process (its lock and its launches), bounded."""
+    env = {**tab_neutral_env(), "SWITCHBOARD_RELEASE_LOCK_WAIT_SECONDS": str(SWEEP_RELEASE_LOCK_WAIT_SECONDS)}
+    return run([sys.executable, str(SCRIPTS / "dispatch.py"), "release"], env=env,
+               timeout=RELEASE_STEP_TIMEOUT_SECONDS).stdout.strip()
 
 
 def command_sweep(args: argparse.Namespace) -> int:
     cfg = config()
-    run([sys.executable, str(SCRIPTS / "running-task-state.py"), "expire-leases"], timeout=60)
-    requeued = requeue_orphaned_routes()
-    retypes = retype_stalled_launches()    # a tab back at a shell gets its launch command again before liveness is judged
-    refs_healed = heal_live_refs(cmux_workspaces(), ledger.live_agents())   # before liveness: a stale ref is not a dead worker
-    try:   # before release (which holds Claude launches during a usage limit) and before nudge/wedge (which skip paused rows)
-        limits = handle_limits(cfg)
-    except Exception as error:  # noqa: BLE001  (a transcript read must never stop the sweep)
-        log(f"limit handling failed: {error}")
-        limits = {"error": str(error)}
-    try:   # before nudge/wedge, which leave a row this step marked to it
-        network = handle_network_stops(cfg)
-    except Exception as error:  # noqa: BLE001  (a transcript read or probe must never stop the sweep)
-        log(f"network stop handling failed: {error}")
-        network = {"error": str(error)}
-    abandoned = fail_abandoned_rows(cfg)   # before release: a relaunched row is queued for this very pass, and frees its slot
-    reports_superseded = settle_superseded_reports()
-    prerequisites_followed = follow_replaced_prerequisites()   # before release: a row put back is queued for this very pass
-    release = run([sys.executable, str(SCRIPTS / "dispatch.py"), "release"], timeout=600).stdout.strip()
-    # after release: a queued row it could launch is launching, and one it held is waiting, not stuck
-    stuck = flag_stuck_routes(cfg, held=released_held_ids(release))
-    holds_told = report_launch_holds(cfg)
-    settled = settle_unknown_reports()
-    conflict_windows = expire_conflict_windows(cfg)   # before reap: a lapsed window's row is terminal for this very pass
-    reaped = reap_all(cfg)
-    pruned = prune_orphan_worktrees()
-    receipts = reconcile_receipts(ledger.load_payload())
-    permission_prompts = relay_permission_prompts()   # before nudge_idle: a relayed prompt needs no generic line
-    nudged = nudge_idle(cfg)
-    try:   # after nudge_idle: an idle worker is nudged, a busy-looking silent one is flagged
-        wedged = flag_wedged_workers(cfg)
-    except Exception as error:  # noqa: BLE001  (a transcript read must never stop the sweep)
-        log(f"wedge check failed: {error}")
-        wedged = {"wedged": [], "error": str(error)}
-    strays = flag_stray_writes()
-    idle_owners = close_idle_owners(cfg)
-    steers = deliver_queued_steers(cfg=cfg)   # backstop for the ack/heartbeat spawn; reports overdue queued steers
-    capacity = capacity_tick(cfg)   # report only; nothing above waited on it
-    relinked = winlink.heal_shared_links(REPO_ROOT)   # Windows: hard links a non-relinking writer left stale
+    sweep_step("expire-leases", lambda: run([sys.executable, str(SCRIPTS / "running-task-state.py"), "expire-leases"], timeout=60))
+    requeued = sweep_step("requeue-orphaned-routes", requeue_orphaned_routes, [])
+    retypes = sweep_step("retype-stalled-launches", retype_stalled_launches)   # a tab back at a shell gets its launch command again before liveness is judged
+    refs_healed = sweep_step("heal-live-refs", lambda: heal_live_refs(cmux_workspaces(), ledger.live_agents()), [])   # before liveness: a stale ref is not a dead worker
+    # before release (which holds Claude launches during a usage limit) and before nudge/wedge (which skip paused rows)
+    limits = sweep_step("limits", lambda: handle_limits(cfg))
+    network = sweep_step("network-stops", lambda: handle_network_stops(cfg))   # before nudge/wedge, which leave a row this step marked to it
+    abandoned = sweep_step("abandoned", lambda: fail_abandoned_rows(cfg))   # before release: a relaunched row is queued for this very pass, and frees its slot
+    reports_superseded = sweep_step("reports-superseded", settle_superseded_reports, [])
+    prerequisites_followed = sweep_step("prerequisites", follow_replaced_prerequisites, [])   # before release: a row put back is queued for this very pass
+    release = sweep_step("release", run_release_step, "")
+    # after release, so a slow notice never delays a launch: say once which idle row gave up its slot
+    # first end waits the owner answered, so a row parked anew (stale since) is told in its own words this same pass
+    slot_unparks = sweep_step("slot-unparks", end_answered_slot_parks, [])
+    slot_parks = sweep_step("slot-parks", lambda: announce_slot_parks(cfg), [])
+    release_json = next((d for d in (_json_or_none(line) for line in reversed((release or "").splitlines()))
+                         if isinstance(d, dict)), None)
+    # after release: a queued row it could launch is launching, and one it held is waiting, not stuck.
+    # A release that failed or timed out held nothing on record, so no queued row is called stuck this pass.
+    # A release that left the queue to another one (lock busy) held nothing on record either.
+    if release_json is None or release_json.get("skipped"):
+        release_json = release_json or {"error": "release failed or timed out; queued rows wait for the next pass"}
+        stuck = {"skipped": "release did not finish"}
+    else:
+        stuck = sweep_step("stuck", lambda: flag_stuck_routes(cfg, held=released_held_ids(release)))
+    holds_told = sweep_step("launch-holds", lambda: report_launch_holds(cfg))
+    settled = sweep_step("unknown-reports", settle_unknown_reports, [])
+    conflict_windows = sweep_step("conflict-windows", lambda: expire_conflict_windows(cfg))   # before reap: a lapsed window's row is terminal for this very pass
+    relanded = sweep_step("stale-lock-landings", retry_stale_lock_landings, {})   # before reap: a row it lands is done this pass
+    reaped = sweep_step("reap", lambda: reap_all(cfg))
+    pruned = sweep_step("prune-worktrees", prune_orphan_worktrees, {"removed": [], "parked": []})
+    receipts = sweep_step("receipts", lambda: reconcile_receipts(ledger.load_payload()))
+    permission_prompts = sweep_step("permission-prompts", relay_permission_prompts)   # before nudge_idle: a relayed prompt needs no generic line
+    nudged = sweep_step("nudge-idle", lambda: nudge_idle(cfg))
+    # after nudge_idle: an idle worker is nudged, a busy-looking silent one is flagged
+    wedged = sweep_step("wedged", lambda: flag_wedged_workers(cfg), {"wedged": [], "error": "wedge check failed"})
+    strays = sweep_step("stray-writes", flag_stray_writes)
+    idle_owners = sweep_step("idle-owner-close", lambda: close_idle_owners(cfg))
+    steers = sweep_step("queued-steers", lambda: deliver_queued_steers(cfg=cfg))   # backstop for the ack/heartbeat spawn; reports overdue queued steers
+    capacity = sweep_step("capacity", lambda: capacity_tick(cfg))   # report only; nothing above waited on it
+    relinked = sweep_step("shared-links", lambda: winlink.heal_shared_links(REPO_ROOT))   # Windows: hard links a non-relinking writer left stale
     # Last: after reap and release, so a worker that just ended no longer counts
     # and one that just launched does. Releases the hold once nothing is live.
     # Only workers that are working hold it: one parked on the owner, or idle in its
@@ -8338,13 +10425,14 @@ def command_sweep(args: argparse.Namespace) -> int:
     except Exception as error:  # noqa: BLE001  (a keep-awake fault never stops a sweep)
         log(f"limit reset wake failed: {error}")
         waiting_on_reset = []
-    awake = keep_awake.sync_rows(live_workers(payload), tail=ledger.claude_tail, extra=waiting_on_reset)
+    awake = sweep_step("keep-awake", lambda: keep_awake.sync_rows(live_workers(payload), tail=ledger.claude_tail, extra=waiting_on_reset))
     print(json.dumps({"requeued": requeued, "launch_retypes": retypes, "refs_healed": refs_healed, "limits": limits,
                       "network_stops": network, "launch_holds_told": holds_told, "abandoned": abandoned, "reports_superseded": reports_superseded,
-                      "prerequisites_followed": prerequisites_followed, "release": json.loads(release or "{}"),
-                      "stuck": stuck, "reports_settled": settled, "conflict_windows": conflict_windows, "reap": reaped,
-                      "orphan_worktrees_pruned": pruned["removed"],
-                      "orphan_worktrees_parked": pruned["parked"], "receipts_reconciled": receipts, "idle": nudged,
+                      "prerequisites_followed": prerequisites_followed, "slot_parks": slot_parks, "slot_unparks": slot_unparks, "release": release_json,
+                      "stuck": stuck, "reports_settled": settled, "conflict_windows": conflict_windows,
+                      "stale_lock_landings": relanded, "reap": reaped,
+                      "orphan_worktrees_pruned": pruned.get("removed", []) if isinstance(pruned, dict) else [],
+                      "orphan_worktrees_parked": pruned.get("parked", []) if isinstance(pruned, dict) else [], "receipts_reconciled": receipts, "idle": nudged,
                       "wedged": wedged, "permission_prompts": permission_prompts, "stray_writes": strays, "idle_owner_close": idle_owners, "queued_steers": steers,
                       "capacity": capacity, "shared_links_relinked": relinked, "keep_awake": awake}))
     return 0
@@ -8533,7 +10621,7 @@ def cos_alert(task_prefix: str, text: str, status: str) -> bool:
     stamp = now().strftime("%Y%m%d-%H%M")
     cmd = ["bash", str(SCRIPTS / "report-to-cos.sh"), "--task-id", f"{task_prefix}-{stamp}", "--origin", "cos",
            "--workstream", "switchboard-maintenance", "--status", status, "--urgent", "--create-if-missing", text]
-    env = {k: v for k, v in os.environ.items() if not k.startswith("SWITCHBOARD_WORKER")}
+    env = tab_neutral_env()
     env["REPORT_TO_COS_NO_HOOKS"] = "1"
     try:
         result = run(cmd, env=env, timeout=180)
@@ -8548,7 +10636,7 @@ def cos_digest_line(task_prefix: str, text: str) -> bool:
     stamp = now().strftime("%Y%m%d-%H%M")
     cmd = ["bash", str(SCRIPTS / "report-to-cos.sh"), "--task-id", f"{task_prefix}-{stamp}", "--origin", "cos",
            "--workstream", "switchboard-maintenance", "--status", "done", "--delivery", "digest", "--create-if-missing", text]
-    env = {k: v for k, v in os.environ.items() if not k.startswith("SWITCHBOARD_WORKER")}
+    env = tab_neutral_env()
     env["REPORT_TO_COS_NO_HOOKS"] = "1"
     try:
         result = run(cmd, env=env, timeout=180)
@@ -8934,13 +11022,27 @@ def _now_iso_us() -> str:
     return now().isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
+def _timeout_stamp() -> str:
+    """A timeout always sorts after the last tick's window start. Python 3.12 on Windows reads
+    the clock in steps of about 15 ms, so a note made just after a quiet tick can carry
+    the very stamp that tick wrote, and the window (strictly after it) would drop it."""
+    at = now()
+    try:
+        through = ledger.parse_iso(capacity_stamp().get("timeouts_through"))
+    except Exception:   # a note never fails over the stamp file
+        through = None
+    if through is not None and at <= through:
+        at = through + timedelta(microseconds=1)
+    return at.isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
 def note_cmux_timeout(task_id: str, call: str, seconds: float) -> None:
     """Record one cmux RPC that gave no answer inside its budget on the launch
     path; capacity_tick reports it on the next sweep. Never raises."""
     try:
         CMUX_TIMEOUT_LOG.parent.mkdir(parents=True, exist_ok=True)
         with CMUX_TIMEOUT_LOG.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"at": _now_iso_us(), "task_id": task_id, "call": call, "seconds": seconds}) + "\n")
+            handle.write(json.dumps({"at": _timeout_stamp(), "task_id": task_id, "call": call, "seconds": seconds}) + "\n")
     except OSError:
         pass
 
@@ -9088,7 +11190,9 @@ def capacity_snapshot(cfg: dict[str, Any], since: datetime | None = None,
     if zombie_alert > 0 and memory.get("zombie_processes") is not None and memory["zombie_processes"] >= zombie_alert:
         reasons.append(f"{int(memory['zombie_processes']):,} zombie processes from a kernel driver leak; "
                        f"a reboot frees them")
-    return {"at": _now_iso_us(), "workers": len(live_workers(ledger.load_payload())),
+    counted, parked = slot_workers(ledger.load_payload(), cfg)
+    # workers = every live process (the memory floor reads it); parked = those waiting on the owner with no slot.
+    return {"at": _now_iso_us(), "workers": len(counted) + len(parked), "parked": len(parked),
             "worker_cap": worker_cap(cfg), **memory, "cmux_timeouts": len(timeouts), "reasons": reasons}
 
 
@@ -9280,10 +11384,12 @@ def command_scorecard(args: argparse.Namespace) -> int:
     def pct(values, q):
         return fmt_seconds(values[min(len(values) - 1, int(q * len(values)))]) if values else "-"
 
+    # Built outside the f-string: a nested f-string that reuses the outer quote parses on Python 3.12+ only.
+    max_attempts = f" (max {max(r['attempts'] for r in rows)})" if rows else ""
     print(f"\n{len(rows)} tasks since {since.date()}: pickup median {pct(pick, .5)} p75 {pct(pick, .75)} p90 {pct(pick, .9)} "
           f"max {fmt_seconds(pick[-1] if pick else None)}; completion median {pct(comp, .5)} p90 {pct(comp, .9)}; "
           f"{sum(r['attempts'] > 1 for r in rows)} needed >1 attempt"
-          f"{'' if not rows else f' (max {max(r['attempts'] for r in rows)})'}; "
+          f"{max_attempts}; "
           f"{sum(r['status'] in {'blocked', 'failed'} for r in rows)} blocked/failed.")
     return 0
 
@@ -9338,6 +11444,15 @@ def main() -> int:
     d.add_argument("--force-redispatch", action="store_true")
     d.add_argument("--parallel-worker", action="store_true",
                    help="open a separate worker even when the owner has an open tab (only when the owner asks for a parallel worker)")
+    d.add_argument("--jump-queue", action="store_true",
+                   help="first in line for the next free worker slot (never past the cap or a hold): a switchboard breakage "
+                        "fix, or an owner ask of any workstream with --jump-reason (the owner said urgent or is waiting)")
+    d.add_argument("--jump-reason", default="",
+                   help="with --jump-queue: why, in plain words; required for any workstream but switchboard-maintenance")
+    d.add_argument("--jump-by", default="", help="with --jump-queue: who marked it (default the origin surface)")
+    d.add_argument("--through-hold", action="store_true",
+                   help="launch even while the switchboard hold is on (dispatch.py hold): only the repair the hold exists for, "
+                        "or a task the owner names")
     d.add_argument("--sync", action="store_true",
                    help="launch the worker inline and return after the tab is open (default: write the "
                         "row, spawn `dispatch.py launch` detached, return at once; router.yaml dispatch.async_launch)")
@@ -9382,6 +11497,21 @@ def main() -> int:
                         "written after the task started; without it such edits are refused as probable stray writes")
     f.set_defaults(func=command_finish)
 
+    lp = sub.add_parser("land-partial", help="land a blocked, deferred or needs-ruling worker's edits on main; the row keeps its status")
+    lp.add_argument("--task-id", required=True)
+    lp.add_argument("--status", required=True, help="the status the worker is reporting (blocked, deferred, or a needs-ruling report's)")
+    lp.add_argument("--needs-ruling", action="store_true")
+    lp.set_defaults(func=command_land_partial)
+
+    cd = sub.add_parser("cap-decide", help="CoS's answer to a cap decision report: resume the row in "
+                        "place (a context row restarts on its checkout), or narrow: land its edits and start a continuation "
+                        "with --brief; CoS runs it without asking the owner, then tells the owner in one line")
+    cd.add_argument("--task-id", required=True)
+    cd.add_argument("--origin", default="cos")
+    cd.add_argument("--brief", default="", help="with narrow: the narrower brief for the continuation")
+    cd.add_argument("choice", choices=["resume", "narrow"])
+    cd.set_defaults(func=command_cap_decide)
+
     lk = sub.add_parser("lock")
     lk.add_argument("--task-id", required=True)
     lk.add_argument("--path", required=True)
@@ -9395,9 +11525,38 @@ def main() -> int:
     ul.set_defaults(func=command_unlock)
 
     sub.add_parser("release").set_defaults(func=command_release)
+    ho = sub.add_parser("hold", help="the one switchboard launch hold (state in system/state/dispatch-hold.json, never "
+                        "router.yaml): on holds every new worker launch, off lifts it, starts the queue and notifies the "
+                        "workers told about it; status prints who set it, when and why (rt-5173ebc3e043)")
+    hsub = ho.add_subparsers(dest="hold_action", required=True)
+    hon = hsub.add_parser("on", help="hold new worker launches; running workers keep going")
+    hon.add_argument("--by", required=True, help="who asked for the hold (the owner's first name, or CoS)")
+    hon.add_argument("--reason", required=True, help="why, in plain words; shown on the status line and in CoS")
+    hon.add_argument("--tell-running", action="store_true",
+                     help="send every running worker a switchboard notice that the hold is on (they keep working) and another when "
+                          "it lifts")
+    hoff = hsub.add_parser("off", help="lift the hold (only on the owner's word), start the queue, notify told workers")
+    hoff.add_argument("--by", required=True, help="who lifted it")
+    hoff.add_argument("--no-release", action="store_true", help="lift without starting a release pass now")
+    hsub.add_parser("status", help="who set the hold, when and why; queued rows waiting on it; running workers")
+    htell = hsub.add_parser("tell", help="record a running worker told about the hold some other way, so hold off notifies it")
+    htell.add_argument("--task-id", action="append", required=True)
+    ho.set_defaults(func=command_hold)
+    jq = sub.add_parser("jump-queue", help="move a waiting switchboard fix, or an owner ask the owner called urgent, to the "
+                                           "front of the queue")
+    jq.add_argument("--task-id", required=True)
+    jq.add_argument("--origin", default="cos")
+    jq.add_argument("--reason", default="", help="why, in plain words; required for any workstream but switchboard-maintenance")
+    jq.add_argument("--by", default="", help="who marked it (default the origin surface)")
+    jq.set_defaults(func=command_jump_queue)
     rp = sub.add_parser("reap")
     rp.add_argument("--task-id")
     rp.set_defaults(func=command_reap)
+    dsu = sub.add_parser("drop-superseded", help="remove a finished row's preserved checkout whose edits are on main or "
+                                                 "superseded; the edits are saved to .amp/in/<task-id>/ first")
+    dsu.add_argument("--task-id", required=True)
+    dsu.add_argument("--reason", required=True, help="why the edits are superseded (kept with the saved copy)")
+    dsu.set_defaults(func=command_drop_superseded)
     sub.add_parser("sweep").set_defaults(func=command_sweep)
     sub.add_parser("auto-push", help="hourly gate: push main to origin when strictly ahead and no landing is in flight "
                    "; run by command-center-loop.sh").set_defaults(func=command_auto_push)

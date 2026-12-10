@@ -23,7 +23,8 @@ One run, always against the main checkout, never a worktree's copy:
      reads; elsewhere it moves old unmarked repo copies there to the Recycle Bin (or the
      macOS Trash), because Amp reads ~/.agents/skills first and a stale copy masks the
      current one. `todo` always stays there;
-  4. with --notify, sends CoS one deduped line for an edited copy it saved, an unmanaged
+  4. with --notify, sends CoS one deduped line for an edited copy it saved (whether the saved
+     edits differ from the restored source, and which task made them), an unmanaged
      folder in ~/.claude/skills, a refused prune, or three failed runs in a row.
 
 Skips, exit 0: another sync running, a landing or rebase in flight, SWITCHBOARD_TEST_SANDBOX=1,
@@ -52,7 +53,7 @@ except ImportError:  # Windows: flock() over msvcrt
 FAILURE_ALERT_AFTER = 3
 KEEP_IN_AGENTS = {"todo"}
 TRASH_CAP = 20
-STANDING_KINDS = {"unmanaged", "prune-refused"}
+STANDING_KINDS = {"unmanaged", "prune-refused", "settings-unreadable"}
 
 
 def _os_replace(src, dst):

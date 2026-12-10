@@ -12,6 +12,7 @@ import contextlib
 import importlib.util
 import io
 import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -441,6 +442,110 @@ class Protection(LocalBase):
         self.assertIn("hand edit", (saved[0] / "SKILL.md").read_text(encoding="utf-8"))
         self.assertEqual([n["kind"] for n in installer.NOTICES], ["edit-backup"])
 
+    # The sync callback (rt-a16bfe0c2e4e): two skills lost real
+    # fixes and the CoS line said only "saved them to ... and restored the source version", so CoS
+    # had to diff by hand and guess who made them. Wrong impls: a line that never says whether the
+    # saved edits differ from the restored source, one that names a task that only read the copy,
+    # one that names no task when the session log proves who wrote it, one that asks for a
+    # follow-up when nothing was lost.
+
+    def ledger(self, *rows: dict) -> None:
+        path = self.repo / "system" / "state" / "running-tasks.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(installer.json.dumps({"tasks": list(rows)}), encoding="utf-8")
+
+    def session_log(self, task: str, *calls: tuple[str, dict]) -> None:
+        folder = self.home / ".claude" / "projects" / f"C--x-worktrees-{task}-workstreams-topic"
+        folder.mkdir(parents=True, exist_ok=True)
+        lines = [installer.json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": name, "input": data}]}}) for name, data in calls]
+        (folder / "s-1.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def running(self, task: str, workstream: str) -> dict:
+        now = installer.time.time()
+        return {"id": task, "workstream": workstream, "status": "active",
+                "started_at": installer.time.strftime("%Y-%m-%dT%H:%M:%SZ", installer.time.gmtime(now - 120))}
+
+    def edit_backup(self) -> dict:
+        notices = [n for n in installer.NOTICES if n["kind"] == "edit-backup"]
+        self.assertEqual(len(notices), 1, installer.NOTICES)
+        return notices[0]
+
+    def test_the_callback_says_the_saved_edits_differ_and_names_the_task_from_its_session_log(self) -> None:
+        copy = self.installed("tagged")
+        self.ledger(self.running("rt-aaa111", "topic-x"), self.running("rt-bbb222", "reader"))
+        self.session_log("rt-aaa111", ("Edit", {"file_path": str(copy / "SKILL.md").replace("/", "\\")}))
+        self.session_log("rt-bbb222", ("Bash", {"command": f"sed -n 1,20p {copy.as_posix()}/SKILL.md"}))
+        (copy / "SKILL.md").write_text("---\nname: tagged\n---\nhand fix\n", encoding="utf-8")
+        with mock.patch.dict(installer.os.environ, {"RUNNING_TASKS_FILE": ""}):
+            code, out = self.run_local("win32")
+        self.assertEqual(code, 0, out)
+        item = self.edit_backup()
+        self.assertTrue(item["differs"])
+        self.assertEqual(item["files"], ["SKILL.md"])
+        self.assertEqual([r["id"] for r in item["made_by"]], ["rt-aaa111"])
+        self.assertIn("differs from the restored source in 1 file(s): SKILL.md", item["text"])
+        self.assertIn("Made by topic-x (rt-aaa111), per its session log", item["text"])
+        self.assertIn("Follow-up: CoS dispatches the port of these edits into the source", item["text"])
+        self.assertIn("to the topic-x workstream", item["text"])
+        self.assertNotIn("rt-bbb222", item["text"])
+
+    def test_the_callback_says_nothing_was_lost_when_the_source_already_has_the_edits(self) -> None:
+        copy = self.installed("same-fix")
+        body = "---\nname: same-fix\n---\nthe fix\n"
+        (copy / "SKILL.md").write_text(body, encoding="utf-8")
+        (self.repo / "local" / "skills" / "same-fix" / "SKILL.md").write_text(body, encoding="utf-8")
+        code, out = self.run_local("win32")
+        self.assertEqual(code, 0, out)
+        item = self.edit_backup()
+        self.assertFalse(item["differs"])
+        self.assertIn("match the restored source, so nothing was lost", item["text"])
+        self.assertNotIn("Follow-up", item["text"])
+
+    def test_the_callback_lists_running_tasks_when_no_session_log_names_the_copy(self) -> None:
+        copy = self.installed("orphan-edit")
+        self.ledger(self.running("rt-ccc333", "topic-y"), {"id": "skill-sync-1", "started_at": "2026-12-05T00:00:00Z"})
+        (copy / "extra.md").write_text("added\n", encoding="utf-8")
+        with mock.patch.dict(installer.os.environ, {"RUNNING_TASKS_FILE": ""}):
+            self.assertEqual(self.run_local("win32")[0], 0)
+        item = self.edit_backup()
+        self.assertEqual(item["files"], ["extra.md (only in the saved copy)"])
+        self.assertIn("No session log names the copy; tasks running when they were made", item["text"])
+        self.assertIn("topic-y (rt-ccc333)", item["text"])
+        self.assertNotIn("skill-sync-1", item["text"])
+
+    def test_the_callback_says_when_no_task_was_running(self) -> None:
+        copy = self.installed("owner-edit")
+        self.ledger()
+        (copy / "SKILL.md").write_text("---\nname: owner-edit\n---\nby hand\n", encoding="utf-8")
+        with mock.patch.dict(installer.os.environ, {"RUNNING_TASKS_FILE": ""}):
+            self.assertEqual(self.run_local("win32")[0], 0)
+        self.assertIn("No task was running when they were made", self.edit_backup()["text"])
+
+    def test_shell_writes_into_reads_targets_not_mentions(self) -> None:
+        needles = ("c:/users/x/.claude/skills/foo", ".claude/skills/foo")
+        writes = [
+            "sed -i 's/a/b/' /c/Users/x/.claude/skills/foo/SKILL.md",
+            "echo x > ~/.claude/skills/foo/SKILL.md",
+            "cp /tmp/a.py ~/.claude/skills/foo/scripts/a.py",
+            'Set-Content -Path "$env:USERPROFILE\\.claude\\skills\\foo\\SKILL.md" -Value x',
+            'Copy-Item C:\\tmp\\a.py -Destination "$env:USERPROFILE\\.claude\\skills\\foo\\a.py"',
+            "python3 - <<'PY'\nPath(r'C:\\Users\\x\\.claude\\skills\\foo\\SKILL.md').write_text('x')\nPY",
+        ]
+        reads = [
+            "sed -n 1,20p ~/.claude/skills/foo/SKILL.md",
+            "diff -rq local/skills/foo ~/.claude/skills/foo 2>&1",
+            "cp ~/.claude/skills/foo/SKILL.md local/skills/foo/SKILL.md",
+            'python "$env:USERPROFILE\\.claude\\skills\\foo\\scripts\\organize.py" --manifest-out plan.json',
+            "python3 dispatch.py lock --path $HOME/.claude/skills/foo",
+            "python3 - <<'PY'\nsys.path.insert(0, r'C:\\Users\\x\\.claude\\skills\\foo')\nopen('out.json', 'w')\nPY",
+        ]
+        reads.append("echo x > ~/.claude/skills/foobar/SKILL.md")  # another skill whose name starts the same
+        for command in writes:
+            self.assertTrue(installer.shell_writes_into(command, needles), command)
+        for command in reads:
+            self.assertFalse(installer.shell_writes_into(command, needles), command)
+
     def test_an_edit_with_an_unchanged_source_is_also_restored_and_saved(self) -> None:
         copy = self.installed("edited-two")
         (copy / "extra.md").write_text("added by hand\n", encoding="utf-8")
@@ -636,6 +741,214 @@ class Protection(LocalBase):
         self.assertNotIn("private-one", out)
 
 
+def installer_patch(name: str, value):
+    """Patch an installer function that a default argument does not capture."""
+    return mock.patch.object(installer, name, value)
+
+
+class DenyRules(Base):
+    """claude_permissions.deny reaches ~/.claude/settings.json for every session, worker tabs included (rt-b4c4b86b4728)."""
+
+    RULES = "claude_permissions:\n  deny:\n    - Read(~/.switchboard/secrets/**)\n    - Edit(~/.switchboard/secrets/**)\n"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.settings = self.home / ".claude" / "settings.json"
+        self.settings.parent.mkdir(parents=True, exist_ok=True)
+        self.state = self.config / "settings.hash"
+        self.path = self.manifest()
+        self.path.write_text(self.path.read_text(encoding="utf-8") + self.RULES, encoding="utf-8")
+
+    def run_sync(self, *args: str) -> tuple[int, str]:
+        return self.run_installer("win32", "--settings-state", str(self.state), *args, manifest=self.path)
+
+    def deny(self) -> list[str]:
+        return installer.json.loads(self.settings.read_text(encoding="utf-8"))["permissions"]["deny"]
+
+    def test_rules_are_added_and_the_owner_rules_and_other_keys_stay(self) -> None:
+        self.settings.write_text('{"permissions": {"defaultMode": "bypassPermissions", "deny": ["Bash(rm:*)"]}}\n',
+                                 encoding="utf-8")
+        code, out = self.run_sync()
+        self.assertEqual(code, 0, out)
+        self.assertIn("permissions.deny: added Read(~/.switchboard/secrets/**)", out)
+        self.assertEqual(self.deny(), ["Bash(rm:*)", "Read(~/.switchboard/secrets/**)", "Edit(~/.switchboard/secrets/**)"])
+        data = installer.json.loads(self.settings.read_text(encoding="utf-8"))
+        self.assertEqual(data["permissions"]["defaultMode"], "bypassPermissions")
+
+    def test_a_second_run_adds_nothing_twice(self) -> None:
+        self.settings.write_text("{}\n", encoding="utf-8")
+        self.run_sync()
+        code, out = self.run_sync()
+        self.assertEqual(code, 0, out)
+        self.assertIn("settings.json left alone", out)
+        self.assertEqual(len(self.deny()), 2)
+
+    def test_a_removed_rule_comes_back_even_when_the_listing_is_unchanged(self) -> None:
+        self.settings.write_text("{}\n", encoding="utf-8")
+        self.run_sync()
+        data = installer.json.loads(self.settings.read_text(encoding="utf-8"))
+        data["permissions"]["deny"] = ["Read(~/.switchboard/secrets/**)"]
+        self.settings.write_text(installer.json.dumps(data), encoding="utf-8")
+        code, out = self.run_sync()
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("left alone", out)
+        self.assertEqual(self.deny(), ["Read(~/.switchboard/secrets/**)", "Edit(~/.switchboard/secrets/**)"])
+
+    def test_dry_run_writes_nothing(self) -> None:
+        self.settings.write_text("{}\n", encoding="utf-8")
+        code, out = self.run_installer("win32", "--dry-run", manifest=self.path)
+        self.assertEqual(code, 0, out)
+        self.assertIn("would set permissions.deny: added Edit(~/.switchboard/secrets/**)", out)
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), "{}\n")
+
+    def test_a_malformed_rule_list_stops_the_run(self) -> None:
+        self.path.write_text(self.path.read_text(encoding="utf-8").replace("    - Edit(~/.switchboard/secrets/**)", "    - 7"),
+                             encoding="utf-8")
+        code, out = self.run_sync()
+        self.assertEqual(code, 1, out)
+        self.assertIn("claude_permissions must be a map whose deny is a list of rule strings", out)
+
+    def test_the_real_manifest_denies_the_secrets_folder(self) -> None:
+        data = installer.yaml.safe_load((HERE.parent / "config" / "claude-skills-manifest.yaml").read_text(encoding="utf-8"))
+        for rule in ("Read(~/.switchboard/secrets/**)", "Edit(~/.switchboard/secrets/**)"):
+            self.assertIn(rule, installer.wanted_deny_rules(data))
+
+    def test_every_worker_tab_loads_the_same_rules(self) -> None:
+        # dispatch.py passes this file with --settings, so a worker has the rules even before a sync.
+        tab = installer.json.loads((HERE.parent / "config" / "claude-tab-settings.json").read_text(encoding="utf-8"))
+        for rule in ("Read(~/.switchboard/secrets/**)", "Edit(~/.switchboard/secrets/**)", "Read(~/switchboard~1/secrets/**)"):
+            self.assertIn(rule, tab["permissions"]["deny"])
+
+    def test_a_settings_file_with_a_byte_order_mark_is_merged(self) -> None:
+        self.settings.write_bytes(b"\xef\xbb\xbf" + b'{"permissions": {"deny": [{"odd": 1}, "Bash(rm:*)"]}}')
+        code, out = self.run_sync()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.deny()[-2:], ["Read(~/.switchboard/secrets/**)", "Edit(~/.switchboard/secrets/**)"])
+
+    def test_an_unreadable_settings_file_is_a_reported_failure_and_left_alone(self) -> None:
+        notices = self.config / "notices.json"
+        for text in ('{"a": 1,}', "[]", '{"permissions": []}', '{"permissions": {"deny": "Read(x)"}}'):
+            with self.subTest(text=text):
+                self.settings.write_text(text, encoding="utf-8")
+                self.state.write_text("stale\n", encoding="utf-8")
+                code, out = self.run_sync("--notices-json", str(notices))
+                self.assertEqual(code, 1, out)
+                self.assertIn("✗ settings:", out)
+                self.assertEqual(self.settings.read_text(encoding="utf-8"), text, "the owner's file is never replaced")
+                self.assertEqual(self.state.read_text(encoding="utf-8"), "stale\n", "a failed sync stores no fingerprint")
+                kinds = [n["kind"] for n in installer.json.loads(notices.read_text(encoding="utf-8"))]
+                self.assertIn("settings-unreadable", kinds)
+
+    def test_a_malformed_block_stops_the_run_before_any_install(self) -> None:
+        self.path.write_text(self.path.read_text(encoding="utf-8").split("claude_permissions:")[0]
+                             + "claude_permissions:\n  - Read(x)\n", encoding="utf-8")
+        code, out = self.run_sync()
+        self.assertEqual(code, 1, out)
+        self.assertIn("claude_permissions must be a map", out)
+        self.assertFalse((self.home / ".claude" / "skills" / "present").exists())
+
+    def test_short_name_spellings_get_their_own_rule(self) -> None:
+        # Claude Code matches spellings: a deny on ~/.switchboard/secrets/** let C:/Users/x/switchboard~1/secrets/... through.
+        (self.home / ".switchboard" / "secrets").mkdir(parents=True)
+        long_home = str(self.home)
+
+        def shorten(path: Path) -> str:
+            return str(path).replace(".switchboard", "switchboard~1") if str(path) != long_home else long_home
+
+        self.assertEqual(installer.short_name_aliases("Read(~/.switchboard/secrets/**)", self.home, shorten),
+                         ["Read(~/switchboard~1/secrets/**)"])
+        self.assertEqual(installer.short_name_aliases("Read(~/.switchboard/secrets/**)", self.home, lambda p: str(p)), [])
+        self.assertEqual(installer.short_name_aliases("Read(~/missing/**)", self.home, shorten), [])
+        self.assertEqual(installer.short_name_aliases("Bash(rm:*)", self.home, shorten), [])
+        with installer_patch("windows_short_path", shorten):
+            self.settings.write_text("{}\n", encoding="utf-8")
+            code, out = self.run_sync()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.deny(), ["Read(~/.switchboard/secrets/**)", "Edit(~/.switchboard/secrets/**)",
+                                       "Read(~/switchboard~1/secrets/**)", "Edit(~/switchboard~1/secrets/**)"])
+
+
+class HookWiring(DenyRules):
+    """claude_hooks reaches ~/.claude/settings.json, so the guardrail hook runs in every session, worker tabs included
+    (rt-e53e98e5b7be: worker tabs start in workstreams/<slug> and never load the repo .claude/settings.json, so the guardrail rules
+    held on neither shell tool there)."""
+
+    HOOKS = ("claude_hooks:\n  - event: PreToolUse\n    matcher: Bash|PowerShell\n"
+             "    script: .claude/hooks/switchboard-guardrails.py\n    args: [--with-plugin]\n    timeout: 10\n")
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.path.write_text(self.path.read_text(encoding="utf-8") + self.HOOKS, encoding="utf-8")
+        # Main's copy, even when the installer runs from a task worktree (code review, rt-e53e98e5b7be).
+        self.command = f'python3 "{(installer.main_checkout() / ".claude/hooks/switchboard-guardrails.py").as_posix()}" --with-plugin'
+
+    def hooks(self) -> list:
+        return installer.json.loads(self.settings.read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
+
+    def test_the_hook_runs_mains_copy_never_a_worktrees(self) -> None:
+        # Wrong impl: the installer's own folder. A worktree path vanishes at reap, and Python's exit 2 for the
+        # missing file would then refuse every shell call in every session; a worker could also edit its own copy.
+        with tempfile.TemporaryDirectory() as tmp:
+            main = Path(tmp) / "main"
+            subprocess.run(["git", "init", "-q", str(main)], check=True)
+            subprocess.run(["git", "-C", str(main), "-c", "user.email=t@example.com", "-c", "user.name=t",
+                            "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+            tree = Path(tmp) / "wt"
+            subprocess.run(["git", "-C", str(main), "worktree", "add", "-q", str(tree)], check=True,
+                           capture_output=True)
+            self.assertEqual(installer.main_checkout(tree).resolve(), main.resolve())
+            self.assertEqual(installer.main_checkout(main).resolve(), main.resolve())
+
+    def test_the_hook_is_added_beside_the_owner_hooks(self) -> None:
+        # Wrong impl: overwrite the hooks key, so wmux's own PreToolUse hook disappears.
+        owner = {"hooks": [{"type": "command", "command": "node wmux-hook.js --event PreToolUse", "async": True}]}
+        self.settings.write_text(installer.json.dumps({"hooks": {"PreToolUse": [owner], "Stop": [owner]}}), encoding="utf-8")
+        code, out = self.run_sync()
+        self.assertEqual(code, 0, out)
+        self.assertIn("hooks.PreToolUse: added .claude/hooks/switchboard-guardrails.py", out)
+        self.assertEqual(self.hooks(), [owner, {"matcher": "Bash|PowerShell", "hooks": [
+            {"type": "command", "command": self.command, "timeout": 10}]}])
+        self.assertEqual(installer.json.loads(self.settings.read_text(encoding="utf-8"))["hooks"]["Stop"], [owner])
+        self.assertEqual(installer.hook_problems(installer.load_manifest(self.path, home=self.home), self.home), [])
+
+    def test_a_second_run_changes_nothing_and_a_stale_copy_is_replaced(self) -> None:
+        self.run_sync()
+        code, out = self.run_sync()
+        self.assertNotIn("hooks.", out)
+        self.assertEqual(len(self.hooks()), 1)
+        # A Bash-only matcher, an old path, or a missing flag: the gap this task closes must not come back quietly.
+        stale = {"matcher": "Bash", "hooks": [{"type": "command", "command": 'python3 "/old/switchboard/.claude/hooks/switchboard-guardrails.py"'}]}
+        self.settings.write_text(installer.json.dumps({"hooks": {"PreToolUse": [stale]}}), encoding="utf-8")
+        data = installer.load_manifest(self.path, home=self.home)
+        self.assertTrue(installer.hook_problems(data, self.home))
+        self.assertTrue(installer.settings_missing_hooks(data, self.home))
+        code, out = self.run_sync()
+        self.assertIn("hooks.PreToolUse: replaced", out)
+        self.assertEqual(self.hooks(), [{"matcher": "Bash|PowerShell", "hooks": [
+            {"type": "command", "command": self.command, "timeout": 10}]}])
+
+    def test_check_reports_a_missing_hook(self) -> None:
+        code, out = self.run_installer("win32", "--check", manifest=self.path)
+        self.assertIn("✗ hooks: PreToolUse hook .claude/hooks/switchboard-guardrails.py is not in ~/.claude/settings.json", out)
+        self.assertEqual(code, 1)
+
+    def test_a_bad_entry_is_refused_before_anything_is_written(self) -> None:
+        for bad in ("claude_hooks:\n  - event: PreToolUse\n    script: /abs/hook.py\n",
+                    "claude_hooks:\n  - event: Nope\n    script: x.py\n",
+                    "claude_hooks:\n  - event: PreToolUse\n    script: x.py\n    args: ['; rm -rf ~']\n"):
+            with self.subTest(bad=bad):
+                self.path.write_text(self.manifest().read_text(encoding="utf-8") + bad, encoding="utf-8")
+                code, out = self.run_sync()
+                self.assertEqual(code, 1)
+                self.assertIn("claude_hooks entry", out)
+
+    def test_the_real_manifest_wires_the_guardrail_on_both_shells(self) -> None:
+        data = installer.load_manifest(installer.MANIFEST, home=self.home)
+        self.assertIn({"event": "PreToolUse", "matcher": "Bash|PowerShell", "script": ".claude/hooks/switchboard-guardrails.py",
+                       "args": ["--with-plugin"], "timeout": 10}, installer.hook_specs(data))
+        self.assertTrue((installer.ROOT / ".claude/hooks/switchboard-guardrails.py").exists())
+
+
 class PatternsKeepMachineRules(Base):
     def test_a_pattern_cannot_bring_back_a_skill_only_on_leaves_out(self) -> None:
         for name in ("mine-only", "shared-one"):
@@ -769,6 +1082,82 @@ class MacKitV8RetriedSwap(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 installer._os_replace("a", "b")
         self.assertEqual(replaced.call_count, 50)
+
+
+class AllowRules(Base):
+    """claude_permissions.allow: routine CoS commands never prompt (rt-7ba64c748b09)."""
+
+    RULES = ("claude_permissions:\n  allow:\n    - Bash(bash system/scripts/router-dispatch.sh:*)\n"
+             "    - Edit(**/local/cos-pending-after-restart.md)\n  deny:\n    - Read(~/.switchboard/secrets/**)\n")
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.settings = self.home / ".claude" / "settings.json"
+        self.settings.parent.mkdir(parents=True, exist_ok=True)
+        self.state = self.config / "settings.hash"
+        self.path = self.manifest()
+        self.path.write_text(self.path.read_text(encoding="utf-8") + self.RULES, encoding="utf-8")
+
+    def run_sync(self, *args: str) -> tuple[int, str]:
+        return self.run_installer("win32", "--settings-state", str(self.state), *args, manifest=self.path)
+
+    def perms(self) -> dict:
+        return installer.json.loads(self.settings.read_text(encoding="utf-8"))["permissions"]
+
+    def test_allow_rules_are_added_and_owner_rules_stay(self) -> None:
+        self.settings.write_text('{"permissions": {"defaultMode": "bypassPermissions", "allow": ["Bash(ls:*)"]}}\n',
+                                 encoding="utf-8")
+        code, out = self.run_sync()
+        self.assertEqual(code, 0, out)
+        self.assertIn("permissions.allow: added Bash(bash system/scripts/router-dispatch.sh:*)", out)
+        perms = self.perms()
+        self.assertEqual(perms["allow"], ["Bash(ls:*)", "Bash(bash system/scripts/router-dispatch.sh:*)",
+                                          "Edit(**/local/cos-pending-after-restart.md)"])
+        self.assertEqual(perms["deny"], ["Read(~/.switchboard/secrets/**)"])
+        self.assertEqual(perms["defaultMode"], "bypassPermissions")
+
+    def test_a_second_run_adds_nothing_twice(self) -> None:
+        self.settings.write_text("{}\n", encoding="utf-8")
+        self.run_sync()
+        code, out = self.run_sync()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.perms()["allow"]), 2)
+
+    def test_a_removed_allow_rule_comes_back(self) -> None:
+        self.settings.write_text("{}\n", encoding="utf-8")
+        self.run_sync()
+        data = installer.json.loads(self.settings.read_text(encoding="utf-8"))
+        data["permissions"]["allow"] = []
+        self.settings.write_text(installer.json.dumps(data), encoding="utf-8")
+        code, out = self.run_sync()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.perms()["allow"]), 2)
+
+    def test_a_whole_tool_allow_is_refused(self) -> None:
+        for rule in ("Bash", "Bash(*)", "Edit(**)", "Bash(:*)"):
+            with self.subTest(rule=rule), self.assertRaises(SystemExit):
+                installer.parse_allow_rules({"allow": [rule]})
+
+    def test_an_allow_list_of_the_wrong_type_leaves_the_file_alone(self) -> None:
+        text = '{"permissions": {"allow": "Bash(ls:*)"}}'
+        self.settings.write_text(text, encoding="utf-8")
+        code, out = self.run_sync()
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), text)
+
+    def test_the_real_manifest_allows_the_routine_cos_commands_and_still_denies_secrets(self) -> None:
+        data = installer.yaml.safe_load((HERE.parent / "config" / "claude-skills-manifest.yaml").read_text(encoding="utf-8"))
+        allow = installer.wanted_allow_rules(data)
+        for needle in ("router-dispatch.sh", "cos-ack.sh", "dispatch.py release", "running-task-state.py", "inbox.py",
+                       "image_compare.py", "review_surface.py", ".switchboard/messages", "local/cos-pending-after-restart.md"):
+            self.assertTrue(any(needle in r for r in allow), needle)
+        self.assertFalse(any("secrets" in r for r in allow))
+        self.assertIn("Read(~/.switchboard/secrets/**)", installer.wanted_deny_rules(data))
+
+    def test_the_repo_settings_carry_the_same_allow_rules(self) -> None:
+        data = installer.yaml.safe_load((HERE.parent / "config" / "claude-skills-manifest.yaml").read_text(encoding="utf-8"))
+        repo = installer.json.loads((HERE.parent.parent / ".claude" / "settings.json").read_text(encoding="utf-8"))
+        self.assertEqual(repo["permissions"]["allow"], installer.wanted_allow_rules(data))
 
 
 if __name__ == "__main__":

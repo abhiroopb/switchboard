@@ -1,9 +1,9 @@
 {
  "counts": {
-  "adapter": 159,
-  "amp-only": 103,
+  "adapter": 162,
+  "amp-only": 113,
   "cmux-only": 77,
-  "portable": 914
+  "portable": 959
  },
  "files": {
   ".agents/skills/asd-ste100/LICENSE": {
@@ -348,6 +348,10 @@
   },
   "AGENTS.md": {
    "class": "portable",
+   "reason": "mentions Amp or cmux in prose; the harness adapter supplies the equivalent"
+  },
+  "CHANGES.md": {
+   "class": "adapter",
    "reason": "mentions Amp or cmux in prose; the harness adapter supplies the equivalent"
   },
   "CLAUDE.md": {
@@ -810,6 +814,14 @@
    "class": "amp-only",
    "reason": "Amp plugin bundle"
   },
+  "system/amp-plugins/switchboard/claude-bridge-powershell.test.ts": {
+   "class": "amp-only",
+   "reason": "Amp plugin bundle"
+  },
+  "system/amp-plugins/switchboard/claude-bridge-prompt-deadline.test.ts": {
+   "class": "amp-only",
+   "reason": "Amp plugin bundle"
+  },
   "system/amp-plugins/switchboard/claude-bridge-rm-trash.test.ts": {
    "class": "amp-only",
    "reason": "Amp plugin bundle"
@@ -827,6 +839,14 @@
    "reason": "Amp plugin bundle"
   },
   "system/amp-plugins/switchboard/cmux-lifecycle-reconcile.test.ts": {
+   "class": "amp-only",
+   "reason": "Amp plugin bundle"
+  },
+  "system/amp-plugins/switchboard/cos-gate-quoting.test.ts": {
+   "class": "amp-only",
+   "reason": "Amp plugin bundle"
+  },
+  "system/amp-plugins/switchboard/cos-gate-stall.test.ts": {
    "class": "amp-only",
    "reason": "Amp plugin bundle"
   },
@@ -855,6 +875,14 @@
    "reason": "Amp plugin bundle"
   },
   "system/amp-plugins/switchboard/ephemeral-close.ts": {
+   "class": "amp-only",
+   "reason": "Amp plugin bundle"
+  },
+  "system/amp-plugins/switchboard/force-push.test.ts": {
+   "class": "amp-only",
+   "reason": "Amp plugin bundle"
+  },
+  "system/amp-plugins/switchboard/force-push.ts": {
    "class": "amp-only",
    "reason": "Amp plugin bundle"
   },
@@ -934,11 +962,27 @@
    "class": "amp-only",
    "reason": "Amp plugin bundle"
   },
+  "system/amp-plugins/switchboard/secrets-amp.ts": {
+   "class": "amp-only",
+   "reason": "Amp plugin bundle"
+  },
+  "system/amp-plugins/switchboard/secrets-gate-amp.test.ts": {
+   "class": "amp-only",
+   "reason": "Amp plugin bundle"
+  },
+  "system/amp-plugins/switchboard/secrets-gate.test.ts": {
+   "class": "amp-only",
+   "reason": "Amp plugin bundle"
+  },
   "system/amp-plugins/switchboard/sensitive-reads.test.ts": {
    "class": "amp-only",
    "reason": "Amp plugin bundle"
   },
   "system/amp-plugins/switchboard/sensitive-reads.ts": {
+   "class": "amp-only",
+   "reason": "Amp plugin bundle"
+  },
+  "system/amp-plugins/switchboard/skill-copy-gate.test.ts": {
    "class": "amp-only",
    "reason": "Amp plugin bundle"
   },
@@ -1270,6 +1314,14 @@
    "class": "adapter",
    "reason": "Claude Code plugin: hooks, slash commands and reviewer agents"
   },
+  "system/claude-marketplace/plugins/switchboard/hooks/secrets-gate.ts": {
+   "class": "adapter",
+   "reason": "Claude Code plugin: hooks, slash commands and reviewer agents"
+  },
+  "system/claude-marketplace/plugins/switchboard/hooks/skill-copy-gate.ts": {
+   "class": "adapter",
+   "reason": "Claude Code plugin: hooks, slash commands and reviewer agents"
+  },
   "system/claude-marketplace/plugins/switchboard/hooks/surface-context.py": {
    "class": "adapter",
    "reason": "Claude Code plugin: hooks, slash commands and reviewer agents"
@@ -1295,6 +1347,14 @@
    "reason": "no harness dependency found"
   },
   "system/config/claude-tab-settings.json": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/config/gemini-budget.json": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/config/gemini-worker-policy.toml": {
    "class": "portable",
    "reason": "no harness dependency found"
   },
@@ -1456,6 +1516,10 @@
   },
   "system/scripts/amp-obsidian-editor.sh": {
    "class": "adapter",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/app_push.py": {
+   "class": "portable",
    "reason": "no harness dependency found"
   },
   "system/scripts/apply-profile.py": {
@@ -1658,15 +1722,27 @@
    "class": "cmux-only",
    "reason": "drives cmux or wmux workspaces"
   },
+  "system/scripts/cos_stuck_watch.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/dispatch.py": {
    "class": "cmux-only",
    "reason": "uses the Amp plugin API, amp-mem or the amp CLI"
+  },
+  "system/scripts/dispatch_hold.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
   },
   "system/scripts/downloads_handoff.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },
   "system/scripts/draft_pr_check.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/dropbox_drift.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },
@@ -1698,6 +1774,14 @@
    "class": "adapter",
    "reason": "no harness dependency found"
   },
+  "system/scripts/fixtures/inbox-demo-feed.json": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/fixtures/inbox-demo-ledger.json": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/fixtures/permission_relay_tall_command.json": {
    "class": "adapter",
    "reason": "no harness dependency found"
@@ -1707,6 +1791,18 @@
    "reason": "no harness dependency found"
   },
   "system/scripts/flock_compat.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/force_push_grant.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/gemini-run.sh": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/gemini_budget.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },
@@ -1741,6 +1837,18 @@
   "system/scripts/image_compare.py": {
    "class": "cmux-only",
    "reason": "drives cmux or wmux workspaces"
+  },
+  "system/scripts/inbox.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/inbox_closure.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/inbox_server.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
   },
   "system/scripts/install-all.sh": {
    "class": "portable",
@@ -1854,6 +1962,10 @@
    "class": "portable",
    "reason": "no harness dependency found"
   },
+  "system/scripts/low_risk_secrets.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/machine_role.py": {
    "class": "portable",
    "reason": "no harness dependency found"
@@ -1930,11 +2042,19 @@
    "class": "cmux-only",
    "reason": "no harness dependency found"
   },
+  "system/scripts/owner_time.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/pending-calendar-invites.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },
   "system/scripts/pending-handoff-state.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/people_maintenance.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },
@@ -1945,6 +2065,10 @@
   "system/scripts/permission_relay.py": {
    "class": "cmux-only",
    "reason": "drives cmux or wmux workspaces"
+  },
+  "system/scripts/phone_console.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
   },
   "system/scripts/pick-workstream-emoji.py": {
    "class": "portable",
@@ -1984,6 +2108,10 @@
   },
   "system/scripts/publish-workspace-status.sh": {
    "class": "amp-only",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/py_floor_check.py": {
+   "class": "portable",
    "reason": "no harness dependency found"
   },
   "system/scripts/query-knowledge.py": {
@@ -2254,6 +2382,10 @@
    "class": "amp-only",
    "reason": "uses the Amp plugin API, amp-mem or the amp CLI"
   },
+  "system/scripts/test_app_push.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/test_archived_context_writes.py": {
    "class": "portable",
    "reason": "no harness dependency found"
@@ -2318,6 +2450,10 @@
    "class": "portable",
    "reason": "no harness dependency found"
   },
+  "system/scripts/test_command_center_watchdog.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/test_comms_triage_setting.py": {
    "class": "portable",
    "reason": "no harness dependency found"
@@ -2350,6 +2486,14 @@
    "class": "portable",
    "reason": "no harness dependency found"
   },
+  "system/scripts/test_cos_stuck_watch.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_credential_write_guard.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/test_digest_stale_alarm.py": {
    "class": "portable",
    "reason": "no harness dependency found"
@@ -2357,6 +2501,10 @@
   "system/scripts/test_dispatch.py": {
    "class": "cmux-only",
    "reason": "drives cmux or wmux workspaces"
+  },
+  "system/scripts/test_dispatch_hold.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
   },
   "system/scripts/test_dispatch_lock_unlink.py": {
    "class": "portable",
@@ -2367,6 +2515,10 @@
    "reason": "no harness dependency found"
   },
   "system/scripts/test_draft_pr_check.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_dropbox_drift.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },
@@ -2386,12 +2538,44 @@
    "class": "portable",
    "reason": "no harness dependency found"
   },
+  "system/scripts/test_force_push_guard.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_gemini_budget.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_gemini_key_guard.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_gemini_run.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/test_gmail_send_guard.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_guardrail_live_probe.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_headless_agent_stdin.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },
   "system/scripts/test_image_compare.py": {
    "class": "cmux-only",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_inbox.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_inject_guard_labelled_rule.py": {
+   "class": "portable",
    "reason": "no harness dependency found"
   },
   "system/scripts/test_inject_guard_own_paste.py": {
@@ -2426,11 +2610,19 @@
    "class": "portable",
    "reason": "no harness dependency found"
   },
+  "system/scripts/test_live_note_links.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/test_local_backup.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },
   "system/scripts/test_lock_helper_no_root.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_low_risk_secrets.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },
@@ -2478,7 +2670,15 @@
    "class": "portable",
    "reason": "no harness dependency found"
   },
+  "system/scripts/test_owner_answer_guard.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/test_owner_browser.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_owner_tabs_cos_session.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },
@@ -2486,8 +2686,16 @@
    "class": "portable",
    "reason": "no harness dependency found"
   },
+  "system/scripts/test_owner_time.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/test_permission_relay.py": {
    "class": "cmux-only",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_phone_console.py": {
+   "class": "portable",
    "reason": "no harness dependency found"
   },
   "system/scripts/test_portable_date.py": {
@@ -2498,11 +2706,19 @@
    "class": "portable",
    "reason": "no harness dependency found"
   },
+  "system/scripts/test_powershell_guard_parity.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/test_private_identifiers.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },
   "system/scripts/test_process_starts.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_py_floor_check.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },
@@ -2534,7 +2750,15 @@
    "class": "portable",
    "reason": "no harness dependency found"
   },
+  "system/scripts/test_report_rerun_success.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/test_report_settlement.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_report_tab_binding.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },
@@ -2615,6 +2839,10 @@
    "reason": "no harness dependency found"
   },
   "system/scripts/test_task_leftovers.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_task_run.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },
@@ -4899,6 +5127,10 @@
    "reason": "Windows install and scheduled tasks"
   },
   "system/windows/switchboard-env.sh": {
+   "class": "portable",
+   "reason": "Windows install and scheduled tasks"
+  },
+  "system/windows/task-run.sh": {
    "class": "portable",
    "reason": "Windows install and scheduled tasks"
   },

@@ -257,8 +257,12 @@ class DownloadsReadsAllowed(unittest.TestCase):
         self.assertNotIn("downloadsToolViolation", plugin)
 
     def test_the_hook_is_wired_to_the_shell_tools_only(self) -> None:
-        settings = json.loads(SETTINGS.read_text(encoding="utf-8"))
-        matchers = "|".join(h["matcher"] for h in settings["hooks"]["PreToolUse"]).split("|")
+        # Wired for every session from the manifest into ~/.claude/settings.json (rt-e53e98e5b7be), and no longer in
+        # the repo .claude/settings.json, which a worker tab never loads.
+        import yaml
+        self.assertNotIn("hooks", json.loads(SETTINGS.read_text(encoding="utf-8")))
+        hooks = yaml.safe_load((SETTINGS.parents[1] / "system/config/claude-skills-manifest.yaml").read_text(encoding="utf-8"))
+        matchers = "|".join(h["matcher"] for h in hooks["claude_hooks"] if h["event"] == "PreToolUse").split("|")
         for tool in ("Bash", "PowerShell"):
             self.assertIn(tool, matchers)
         for tool in ("Read", "Grep"):

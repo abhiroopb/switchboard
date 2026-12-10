@@ -17,6 +17,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "system" / "scripts" / "running-task-state.py"
@@ -131,6 +132,21 @@ class TestLifecycle(LedgerHarness):
         beat = self.run_cli("heartbeat", "--task-id", TASK, "--thread-id", "T-w")
         self.assertNotIn("_fenced_executor", beat)
         self.assertTrue(beat["heartbeat_at"])
+
+    def test_show_gives_every_time_in_pt_beside_utc(self) -> None:
+        # A bare 17:56 read as Pacific is eight hours off; it is 9:56 AM PT.
+        self.start()
+        ledger = json.loads(self.ledger.read_text(encoding="utf-8"))
+        row = ledger["tasks"][0]
+        row["launched_at"] = "2026-11-30T17:56:20Z"
+        row["worker_questions"] = [{"id": "q1", "asked_at": "2026-11-30T17:57:10Z", "question": "?"}]
+        self.ledger.write_text(json.dumps(ledger), encoding="utf-8")
+        with patch.dict(os.environ, {"SWITCHBOARD_TZ": ""}):
+            shown = self.run_cli("show", "--task-id", TASK)
+        self.assertEqual(shown["launched_at"], "2026-11-30T17:56:20Z", "the stored UTC value is unchanged")
+        self.assertEqual(shown["_times"]["launched_at"], "Mon 2026-11-30 9:56 AM PT (17:56 UTC)")
+        self.assertEqual(shown["_times"]["q1.asked_at"], "Mon 2026-11-30 9:57 AM PT (17:57 UTC)")
+        self.assertIn("created_at", shown["_times"])
 
     def test_stale_attempt_id_is_flagged_and_does_not_bind(self) -> None:
         self.start()
@@ -434,6 +450,74 @@ class TestLandedMidTask(LedgerHarness):
         self.run_cli("expire-leases")
         row = self.show()
         self.assertEqual((row["status"], row["summary"]), ("done", "Full report text."))
+
+
+class TestSettleOnRuling(LedgerHarness):
+    """`settle`: the owner's ruling closes a blocked row that `update` keeps immutable
+    (for example, a dozen stale blocked rows the owner asks to close)."""
+
+    def blocked(self, task_id: str = TASK, delivered: bool = True) -> None:
+        self.start(task_id)
+        self.run_cli("ack", "--task-id", task_id, "--thread-id", "T-w", "--workspace-ref", "workspace:20")
+        self.run_cli("update", "--task-id", task_id, "--status", "blocked", "--summary", "push held for low memory")
+        if delivered:
+            self.run_cli("report-delivered", "--task-id", task_id)
+
+    def test_update_cannot_close_a_blocked_row_but_settle_can(self) -> None:
+        self.blocked()
+        self.patch_row(worktree="/wt/rt-000000000001", worktree_preserved="/wt/rt-000000000001",
+                       worktree_holds="uncommitted edits", reaped_at="2026-11-22T00:00:00Z")
+        finished = self.show()["finished_at"]
+        dup = self.run_cli("update", "--task-id", TASK, "--status", "cancelled", "--summary", "close it")
+        self.assertTrue(dup["_duplicate_terminal"])
+        self.assertEqual(self.show()["status"], "blocked")
+
+        self.start("rt-000000000002")
+        row = self.run_cli("settle", "--task-id", TASK, "--ruling", "close them",
+                           "--superseded-by", "rt-000000000002", "--by", "cos")
+        self.assertEqual(row["status"], "cancelled")
+        self.assertEqual((row["settled_from"], row["settled_by"]), ("blocked", "cos"))
+        self.assertEqual(row["prior_summary"], "push held for low memory")
+        self.assertIn("close them", row["summary"])
+        self.assertEqual(row["superseded_by"], "rt-000000000002")
+        self.assertIn("decision: settled: close them", row["evidence"])
+        self.assertEqual(row["decisions"][-1]["text"], "settled: close them")
+        # History and the checkout stay as they were: retention order, delivery, worktree record.
+        self.assertEqual(row["finished_at"], finished)
+        self.assertIs(row["report_delivered"], True)
+        self.assertEqual((row["worktree_preserved"], row["worktree_holds"]), ("/wt/rt-000000000001", "uncommitted edits"))
+
+        again = self.run_cli("settle", "--task-id", TASK, "--ruling", "close them")
+        self.assertTrue(again["_already_settled"])
+        self.assertEqual(len(self.show()["decisions"]), 1)
+
+    def test_settle_refuses_live_done_and_undelivered_rows(self) -> None:
+        self.start()
+        live = self.run_cli("settle", "--task-id", TASK, "--ruling", "close", expect=3)
+        self.assertIn("live row", live["_refused"])
+        self.assertEqual(self.show()["status"], "routing")
+
+        self.blocked("rt-000000000003", delivered=False)
+        unseen = self.run_cli("settle", "--task-id", "rt-000000000003", "--ruling", "close", expect=3)
+        self.assertIn("not reached the origin", unseen["_refused"])
+        self.assertEqual(self.show("rt-000000000003")["status"], "blocked")
+
+        self.start("rt-000000000004")
+        self.run_cli("update", "--task-id", "rt-000000000004", "--status", "done", "--summary", "shipped")
+        self.run_cli("report-delivered", "--task-id", "rt-000000000004")
+        done = self.run_cli("settle", "--task-id", "rt-000000000004", "--ruling", "close", expect=3)
+        self.assertIn("not blocked", done["_refused"])
+        self.assertEqual(self.show("rt-000000000004")["status"], "done")
+
+    def test_settle_refuses_an_unknown_heir_and_an_empty_ruling(self) -> None:
+        self.blocked()
+        bad = self.run_cli("settle", "--task-id", TASK, "--ruling", "close", "--superseded-by", "rt-00000000dead", expect=3)
+        self.assertIn("not in the ledger", bad["_refused"])
+        own = self.run_cli("settle", "--task-id", TASK, "--ruling", "close", "--superseded-by", TASK, expect=3)
+        self.assertIn("the row itself", own["_refused"])
+        self.run_cli("settle", "--task-id", TASK, "--ruling", "   ", expect=2)
+        self.run_cli("settle", "--task-id", "rt-0000000000ff", "--ruling", "close", expect=2)
+        self.assertEqual(self.show()["status"], "blocked")
 
 
 class TestReportDelivery(LedgerHarness):

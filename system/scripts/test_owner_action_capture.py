@@ -708,6 +708,18 @@ class NoiseStaysOff(Base):
             capture.sync_task(TASK)
             self.assertEqual(open_items() == [], closes, child["id"])
 
+    def test_the_owners_settle_ruling_closes_the_ruling_it_answers(self) -> None:
+        """Wrong impl: running-task-state.py settle cancels the blocked row, and its ruling stays on the list."""
+        self.report("Rerun stopped. Options: (a) rerun now; (b) wait. Lean: a because it is free.", status="blocked")
+        raised = open_items()[0]["created_at"]
+        # A cancel with no ruling (a sweep, a drop) leaves it; a ruling before the ask was raised does too.
+        for row, closes in (({"status": "cancelled"}, False),
+                            ({"status": "cancelled", "settled_at": "2026-01-01T00:00:00Z"}, False),
+                            ({"status": "cancelled", "settled_at": "2999-01-01T00:00:00Z"}, True)):
+            self.write_rows({"id": TASK, "workstream": SLUG, "origin": "cos", **row})
+            capture.sync_task(TASK)
+            self.assertEqual(open_items() == [], closes, (row, raised))
+
     def test_a_continuation_leaves_the_owners_own_followup_open(self) -> None:
         self.report("Follow-up: the owner signs the invented form.")
         self.write_rows({"id": TASK, "status": "done", "workstream": SLUG},

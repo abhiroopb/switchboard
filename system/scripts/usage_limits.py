@@ -272,6 +272,42 @@ def screen_evidence(screen: str | None, width: int = 140) -> str:
     return f'"{body[-1][:width]}"' if body else "an empty prompt"
 
 
+# Claude Code 2.1.340+ "grace allowance": the turn ends normally and the limit shows only as a system
+# notice, "Usage limit reached · set to continue automatically at 11pm", then later "Usage limit reset ·
+# Continuing automatically". No API-error record is written, so the sweep missed three workers and freed
+# their slots (rt-7ba64c748b09).
+GRACE_REACHED = re.compile(r"usage limit reached", re.I)
+GRACE_RESET = re.compile(r"usage limit reset", re.I)
+GRACE_AT = re.compile(r"(?:continue automatically|resets?)\s+at\s+(?P<hour>\d{1,2})(?::(?P<min>\d{2}))?\s*(?P<half>[ap]m)\b", re.I)
+
+
+def grace_notice(record: dict[str, Any]) -> str | None:
+    """'reached' or 'reset' for a Claude Code usage-limit system notice, else None."""
+    if record.get("type") != "system" or record.get("isSidechain"):
+        return None
+    text = str(record.get("content") or "")
+    if GRACE_RESET.search(text):
+        return "reset"
+    if GRACE_REACHED.search(text):
+        return "reached"
+    return None
+
+
+def classify_grace(record: dict[str, Any], fallback_at: datetime | None = None) -> dict[str, Any] | None:
+    """The usage limit a 'Usage limit reached · set to continue automatically at 11pm' notice names."""
+    if grace_notice(record) != "reached":
+        return None
+    text = str(record.get("content") or "")
+    at = parse_iso(record.get("timestamp")) or fallback_at
+    match = GRACE_AT.search(text)
+    resets = None
+    if match:
+        resets = reset_time({}, f"resets {match.group('hour')}:{match.group('min') or '00'}{match.group('half')}", at)
+    if resets is None or (at is not None and resets <= at):
+        resets = (at or datetime.now(timezone.utc)) + FALLBACK_WAIT
+    return {"kind": "usage", "at": at, "resets_at": resets, "text": text[:200], "limit_type": "grace"}
+
+
 def last_turn_record(path: Path) -> dict[str, Any] | None:
     """The last main-thread user or assistant record of a JSONL transcript, or None."""
     last = None
@@ -285,7 +321,8 @@ def last_turn_record(path: Path) -> dict[str, Any] | None:
                     record = json.loads(line)
                 except ValueError:
                     continue
-                if record.get("type") in {"user", "assistant"} and not record.get("isSidechain"):
+                if (record.get("type") in {"user", "assistant"} and not record.get("isSidechain")) \
+                        or grace_notice(record):
                     last = record
     except OSError:
         return None
@@ -303,6 +340,8 @@ def classify_transcript(path: Path | None) -> dict[str, Any] | None:
         mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).replace(microsecond=0)
     except OSError:
         mtime = None
+    if grace_notice(record):
+        return classify_grace(record, mtime)
     return classify_record(record, mtime)
 
 

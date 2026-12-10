@@ -5,8 +5,11 @@ Scheduled Jobs source the routine and CoS read) and
 ``scheduled-job-dispatch.py`` (the command-center tick that dispatches
 ``dispatch: router`` jobs). Contract: ``routines/scheduled-jobs/CONTEXT.md``.
 
-Schedules: ``daily``, ``weekly-<day>`` (due on that weekday, catch-up on every
-later day until the job runs), ``biweekly-monday`` (anchored 2026-01-05).
+Schedules: ``daily``, ``weekdays`` (Monday to Friday; on a weekend the latest
+due date is Friday, so a missed Friday run is a catch-up, never a weekend run of
+its own), ``weekly-<day>`` (due on that weekday,
+catch-up on every later day until the job runs), ``biweekly-monday`` (anchored
+2026-01-05).
 
 Optional per-job time gate, Pacific Time:
 
@@ -71,6 +74,8 @@ def latest_due_date(schedule: str, today: date) -> date | None:
     """The most recent date on or before ``today`` when ``schedule`` falls due."""
     if schedule == "daily":
         return today
+    if schedule == "weekdays":
+        return today - timedelta(days=max(0, today.weekday() - 4))
     if schedule.startswith("weekly-"):
         target = WEEKDAYS.get(schedule.split("weekly-", 1)[1])
         if target is None:
@@ -88,6 +93,8 @@ def latest_due_date(schedule: str, today: date) -> date | None:
 def previous_due_date(schedule: str, due: date) -> date | None:
     if schedule == "daily":
         return due - timedelta(days=1)
+    if schedule == "weekdays":
+        return due - timedelta(days=3 if due.weekday() == 0 else 1)
     if schedule.startswith("weekly-"):
         return due - timedelta(days=7)
     if schedule == "biweekly-monday":

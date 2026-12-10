@@ -203,12 +203,12 @@ const REPO_FILE = 'C:/Users/someone/Development/switchboard/projects/x/draft.md'
 // Under this machine's real temp folder, which the gate allowlists.
 const SCRATCH = join(tmpdir(), 'claude', 'abc', 'scratchpad', 'brief.txt').replaceAll('\\', '/')
 
-test('bridge: the CoS delivery gate asks on a CoS pane write outside orchestration paths', async () => {
+test('bridge: the CoS delivery gate refuses (no dialog) a CoS pane write outside orchestration paths', async () => {
   const write = await bridge(COS_SURFACE, 'Write', { file_path: REPO_FILE, content: 'draft' })
-  expect(write.decision).toBe('ask')
+  expect(write.decision).toBe('deny')
   expect(write.ms).toBeLessThan(5_000)
-  expect((await bridge(COS_SURFACE, 'Edit', { file_path: REPO_FILE, old_string: 'a', new_string: 'b' })).decision).toBe('ask')
-  expect((await bridge(COS_SURFACE, 'Bash', { command: 'echo hi > projects/x/out.txt', description: 't' })).decision).toBe('ask')
+  expect((await bridge(COS_SURFACE, 'Edit', { file_path: REPO_FILE, old_string: 'a', new_string: 'b' })).decision).toBe('deny')
+  expect((await bridge(COS_SURFACE, 'Bash', { command: 'echo hi > projects/x/out.txt', description: 't' })).decision).toBe('deny')
 }, 60_000)
 
 test('bridge: the CoS pane still writes scratch freely, and the wait guard blocks a long sleep', async () => {

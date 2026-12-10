@@ -37,6 +37,16 @@ if (( $# == 0 )) || [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
     echo "                     ask names a known workstream, its path, or a note in it. An unknown slug is created as a"
     echo "                     proposed new workstream"
     echo "  --parallel-worker  open a separate worker even when the owner has an idle open tab (the owner's explicit ask only)"
+    echo "  --jump-queue       first in line for the next free worker slot, ahead of older queued asks; never past the"
+    echo "                     worker cap or a memory, usage-limit or dated hold. For an urgent switchboard breakage fix"
+    echo "                     (switchboard-maintenance, no reason needed) or an owner ask of any workstream when the owner"
+    echo "                     says it is urgent or is waiting at the laptop (needs --jump-reason; refused and queued"
+    echo "                     normally without one). A row already queued, steer continuations included, moves up with"
+    echo "                     dispatch.py jump-queue --task-id rt-... --reason '...' (rt-14078b3b29aa, rt-b2ae5dc60d26)"
+    echo "  --jump-reason txt  with --jump-queue: why, in plain words, recorded on the row (\"owner said urgent\")"
+    echo "  --through-hold     launch even while the switchboard hold is on (dispatch.py hold on|off|status): only the repair"
+    echo "                     the hold exists for (for example a restore after a sync-client reinstall) or a task the owner"
+    echo "                     names. Every other dispatch queues until the hold lifts (rt-5173ebc3e043)"
     echo "  --task-id          re-dispatch an existing ledger task as its next bounded attempt"
     echo "  --max-attempts N   accepted for compatibility; dispatch.py bounds attempts itself"
     echo "  --request-id       upstream source-event id; if a non-terminal task already carries it, print that task (deduplicated:true) and exit 0 without dispatching"
@@ -62,6 +72,9 @@ STEER_NO_FALLBACK=""
 STEER_RECORD_ONLY=""
 WORKSTREAM="${SWITCHBOARD_DISPATCH_WORKSTREAM:-}"
 PARALLEL_WORKER=""
+JUMP_QUEUE=""
+JUMP_REASON=""
+THROUGH_HOLD=""
 while (( $# > 0 )); do
     case "$1" in
         --origin) ORIGIN="${2:-}"; shift 2 ;;
@@ -70,6 +83,9 @@ while (( $# > 0 )); do
             [[ "$WORKSTREAM" =~ ^[a-z0-9][a-z0-9-]*$ ]] || { echo "error: --workstream needs a kebab-case slug: $WORKSTREAM" >&2; exit 2; }
             shift 2 ;;
         --parallel-worker) PARALLEL_WORKER=1; shift ;;
+        --jump-queue) JUMP_QUEUE=1; shift ;;
+        --jump-reason) JUMP_REASON="${2:-}"; JUMP_QUEUE=1; shift 2 ;;
+        --through-hold) THROUGH_HOLD=1; shift ;;
         --steer)
             STEER_TASK_ID="${2:-}"
             [[ "$STEER_TASK_ID" =~ ^rt-[0-9a-f]{12}$ ]] || { echo "error: --steer needs a ledger task id (rt-xxxxxxxxxxxx)" >&2; exit 2; }
@@ -272,6 +288,9 @@ dispatch_args=(dispatch --origin "$ORIGIN")
 for _d in ${DEPENDS_ON[@]+"${DEPENDS_ON[@]}"}; do dispatch_args+=(--depends-on "$_d"); done
 [[ -n "$WORKSTREAM" ]] && dispatch_args+=(--workstream "$WORKSTREAM")
 [[ -n "$PARALLEL_WORKER" ]] && dispatch_args+=(--parallel-worker)
+[[ -n "$JUMP_QUEUE" ]] && dispatch_args+=(--jump-queue)
+[[ -n "$JUMP_REASON" ]] && dispatch_args+=(--jump-reason "$JUMP_REASON")
+[[ -n "$THROUGH_HOLD" ]] && dispatch_args+=(--through-hold)
 
 rc=0
 result="$(python3 "$REPO_ROOT/system/scripts/dispatch.py" "${dispatch_args[@]}" -- "$PROMPT")" || rc=$?

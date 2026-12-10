@@ -279,6 +279,63 @@ def _git_paths(root: Path, rels: list[str], *args: str) -> subprocess.CompletedP
                           encoding="utf-8", errors="replace")
 
 
+def _head_tree(root: Path, scope: list[str] | None) -> dict[str, str]:
+    """{path: blob id} for every file HEAD holds under `scope`. Empty on any git error."""
+    if not scope:
+        return {}
+    tree = _git(root, "ls-tree", "-r", "-z", "HEAD", "--", *scope)
+    if tree.returncode:
+        return {}
+    out: dict[str, str] = {}
+    for entry in tree.stdout.split("\0"):
+        meta, sep, path = entry.partition("\t")
+        fields = meta.split()
+        if sep and len(fields) == 3 and fields[1] == "blob":
+            out[path] = fields[2]
+    return out
+
+
+def _already_in_head(root: Path, on_disk: list[str], scope: list[str] | None,
+                     tree: dict[str, str] | None = None) -> set[str]:
+    """Files in `on_disk` whose exact bytes HEAD already holds under `scope` (a moved or
+    unchanged file). Committing them adds nothing to history, so they skip the
+    private-identifier pass. One archive moved 280,000 lines of
+    message ids, about 4 ms a line through the PBKDF2 matcher, so the owner's done close
+    hung for many minutes after the move. Blob ids come from git itself (filters applied the
+    way `git add` would), so an edited file never matches. Any git error matches nothing:
+    every file is scanned as before. Trade-off, on purpose: a value listed after its file was
+    committed moves into _archive/ unchanged instead of being withheld at the new path. It is
+    in history already, and auto-push's guard reads a move as added lines and still refuses it."""
+    head_blobs = set((_head_tree(root, scope) if tree is None else tree).values())
+    if not on_disk or not head_blobs:
+        return set()
+    hashed = subprocess.run(["git", "-C", str(root), "hash-object", "--stdin-paths"], input="\n".join(on_disk) + "\n",
+                            capture_output=True, text=True, encoding="utf-8", errors="replace")
+    ids = hashed.stdout.split()
+    if hashed.returncode or len(ids) != len(on_disk):
+        return set()
+    return {rel for rel, blob in zip(on_disk, ids) if blob in head_blobs}
+
+
+def _head_lines(root: Path, rels: list[str], scope: list[str] | None, tree: dict[str, str]) -> dict[str, set[bytes]]:
+    """{rel: lines its HEAD copy holds}, for edited files. The HEAD copy is the same path,
+    else the same path under another scope folder (workstreams/<slug>/CONTEXT.md for
+    _archive/<slug>/CONTEXT.md). Those lines are already in history, so only new lines
+    need the private-identifier check: a 234 KB CONTEXT.md is about 30 s of matching."""
+    out: dict[str, set[bytes]] = {}
+    folders = [f.rstrip("/") + "/" for f in scope or []]
+    for rel in rels:
+        suffix = next((rel[len(f):] for f in folders if rel.startswith(f)), None)
+        candidates = [rel] + ([f + suffix for f in folders] if suffix else [])
+        blob = next((tree[c] for c in candidates if c in tree), None)
+        if blob is None:
+            continue
+        shown = subprocess.run(["git", "-C", str(root), "cat-file", "blob", blob], capture_output=True)
+        if shown.returncode == 0:
+            out[rel] = set(shown.stdout.split(b"\n"))
+    return out
+
+
 def commit_paths(root: Path, rels: list[str], message: str, scope: list[str] | None = None,
                  lock: bool = True) -> dict:
     """Commit exactly `rels` on the main checkout as the switchboard worker: new files added by
@@ -308,7 +365,11 @@ def commit_paths(root: Path, rels: list[str], message: str, scope: list[str] | N
         return {"committed": False, "reason": "a landing held the lock for 60s; left for the next archive run"}
     try:
         on_disk = [r for r in rels if (root / r).is_file()]
-        redacted = private_identifiers.redact_files(root, on_disk)
+        head_scope = [*scope, README_REL] if scope else None
+        tree = _head_tree(root, head_scope)
+        unchanged = _already_in_head(root, on_disk, head_scope, tree)
+        scan = [r for r in on_disk if r not in unchanged]
+        redacted = private_identifiers.redact_files(root, scan, _head_lines(root, scan, scope, tree))
         if redacted["status"] == "error":
             owner_tabs.note_own_write(root, on_disk)
             return {"committed": False, "reason": f"private identifier list unreadable; not committed "

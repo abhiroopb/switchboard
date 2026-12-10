@@ -26,6 +26,7 @@ The decision record is `docs/install-decisions.md`.
 |---|---|
 | `install.ps1` | One-shot installer: prerequisites, user env, `~/.switchboard/env` merge, Git Bash `~/.bashrc` hook, Task Scheduler, sidebar seed. `-Runtime wsl` keeps the WSL path. |
 | `register-scheduled-tasks.ps1` | Task Scheduler counterpart of `system/launchd/*.plist` and `install-launchd.sh`. Native: `bash.exe -c` under `conhost --headless` (no login shell, which costs about 58 processes per run). WSL: `wsl.exe -- bash -lc`. |
+| `task-run.sh` | The run step every `\switchboard\` task sources: output to the task log, a timestamped `[switchboard task] exit <code>` line, and two retries of exit 127 (a run started in a momentary standby wake can die at the real wake with a Windows status Git Bash reports as a silent 127). Tests: `../scripts/test_task_run.py`. |
 | `apply-hook-profile.py` | Removes Claude Code hooks that do nothing on this machine (the heartbeat under wmux hooks, hookify with no rules). `--check`, `--undo`. A plugin reinstall undoes it, so `install-claude-code.sh` reapplies it. |
 | `../scripts/windows_process_rate.py` | Process rate (`rate`), exact count for one command (`count`), who started what this boot (`census`). |
 | `../scripts/windows_leak_trace.py` | Run-time object reference tracing and dump analysis for the process leak. Dormant while no leak shows; a driver update can fix or bring it back. |

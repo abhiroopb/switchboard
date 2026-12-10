@@ -43,10 +43,12 @@ import json
 import os
 import re
 import subprocess
+import time
 import sys
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from zoneinfo import ZoneInfo
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -275,6 +277,30 @@ def read_registration() -> dict[str, Any]:
         return {}
 
 
+# A registered CoS session whose transcript changed within this window still runs in the CoS tab.
+REGISTERED_SESSION_FRESH_S = 12 * 3600
+CLAUDE_SESSION_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def registered_cos_session(reg: dict[str, Any], now: float | None = None) -> str:
+    """The registration's Claude session id when its transcript changed in the last 12 hours, else "".
+
+    The CoS Claude Code is started by hand in a wmux pane, so the session store binds no session to its
+    tab and cos_tab returned thread_id "". The sweep then never checked CoS for a usage limit (CoS once hit
+    one and nothing noticed, rt-7ba64c748b09). The registration still names the
+    live session after wmux renumbers the tab, so a fresh transcript for it is the CoS session."""
+    sid = str(reg.get("session_id") or reg.get("thread_id") or "")
+    if str(reg.get("agent") or "claude") != "claude" or not CLAUDE_SESSION_RE.match(sid):
+        return ""
+    projects = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
+    try:
+        found = next((f / f"{sid}.jsonl" for f in projects.iterdir() if (f / f"{sid}.jsonl").is_file()), None)
+        age = (now if now is not None else time.time()) - found.stat().st_mtime if found else None
+    except OSError:
+        return ""
+    return sid if age is not None and age <= REGISTERED_SESSION_FRESH_S else ""
+
+
 def cos_tab(workspaces: list[dict[str, Any]], by_ws: dict[str, dict[str, Any]],
             want_agent: str = "") -> dict[str, Any]:
     """The live CoS tab: the registered workspace when it is still open, else a
@@ -285,6 +311,11 @@ def cos_tab(workspaces: list[dict[str, Any]], by_ws: dict[str, dict[str, Any]],
         agent = with_screen_agent(str(ws.get("ref") or ""), tab_agent(ws, by_ws))
         out = {"ref": str(ws.get("ref") or ""), "workspace_id": str(ws.get("id") or ""), "title": tab_title(ws),
                "agent": agent["agent"], "thread_id": agent["thread_id"], "reason": reason, "warning": ""}
+        if not out["thread_id"] and agent["agent"] in ("claude", ""):
+            sid = registered_cos_session(reg)
+            if sid:
+                out["thread_id"] = sid
+                out["thread_source"] = "registration"
         if want_agent and agent["agent"] and agent["agent"] != want_agent:
             out["warning"] = (f"the CoS tab {out['title']!r} ({out['ref']}) runs {agent['agent']} while router.yaml agent is "
                               f"{want_agent}; run `python3 system/scripts/owner_tabs.py claim-cos` in the live CoS tab")
@@ -354,6 +385,18 @@ def claim_cos(workspaces: list[dict[str, Any]], by_ws: dict[str, dict[str, Any]]
             renamed.append({"ref": str(ws["ref"]), "from": tab_title(ws), "to": COS_TITLE})
         _run_ok(["workspace-action", "--workspace", str(ws["ref"]), "--action", "pin"])
     return {"claimed": True, "registration": str(COS_REGISTRATION), **record, "renamed": renamed}
+
+
+def own_tab_target(workspaces: list[dict[str, Any]], env_id: str) -> str:
+    """The tab a `claim-cos` run from inside CoS means. CMUX_WORKSPACE_ID is fixed when the process starts, and wmux
+    gives a restored tab a new id, so a long-lived CoS can carry an id no open tab has (CoS held one id, its
+    tab had another, and claim-cos said "no open tab"). Then the one open tab titled
+    "🧭 CoS" is the one; with none or several, the stale id stays and the claim fails as before."""
+    if any(env_id in {w.get("ref"), w.get("id")} or str(w.get("id") or "").upper() == env_id.upper()
+           for w in workspaces):
+        return env_id
+    titled = [w for w in workspaces if tab_title(w) == COS_TITLE]
+    return str(titled[0].get("ref") or env_id) if len(titled) == 1 else env_id
 
 
 # --- cmux agent message ------------------------------------------------------------------
@@ -754,8 +797,16 @@ def commit_written_paths(root: Path, rels: list[str], message: str) -> dict[str,
     # Close-out lines and result cards quote report text, and these commits never pass the
     # guard finish runs, so a listed value in a CONTEXT.md would block auto-push. Lines naming a listed private identifier are withheld first.
     import private_identifiers
+    # Registered as switchboard's own write before anything slow runs: a record-only steer's
+    # ruling line can sit uncommitted on main between its write and this commit, and a worker's
+    # finish that runs in that gap would read the line as its own stray write and refuse to land. A landing that slips
+    # into the gap now commits these bytes with attribution instead (finish_branch's
+    # overlap path); the commit below then finds nothing left and says so.
+    note_own_write(root, rels, {rel: _digest(root / rel) for rel in rels})
     redacted = private_identifiers.redact_files(root, rels)
     written = {rel: _digest(root / rel) for rel in rels}   # before any git call (see note_own_write)
+    if redacted["status"] == "redacted":
+        note_own_write(root, rels, written)   # the withheld lines changed the bytes registered above
     if redacted["status"] == "error":
         note_own_write(root, rels, written)
         return {"committed": False, "reason": f"private identifier list unreadable; not committed ({redacted.get('reason', '')})"[:200]}
@@ -771,6 +822,12 @@ def commit_written_paths(root: Path, rels: list[str], message: str) -> dict[str,
     if commit.returncode:
         if new:
             g("reset", "-q", "--", *new)
+        if all(not _dirty(root, rel) and _digest(root / rel) == written[rel] for rel in rels):
+            # Someone else committed exactly these bytes meanwhile (a landing's overlap
+            # commit, see above): the line is on main, so nothing is left to remember.
+            forget_own_write(root, rels)
+            return {"committed": True, "already_committed": True,
+                    "commit": g("rev-parse", "--short", "HEAD").stdout.strip()}
         # Left dirty by switchboard alone (an index.lock held by a concurrent landing, say):
         # remembered, so the next close-out or card commits it instead of leaving
         # its own line uncommitted behind this one.
@@ -779,6 +836,57 @@ def commit_written_paths(root: Path, rels: list[str], message: str) -> dict[str,
     forget_own_write(root, rels)
     return {"committed": True, "commit": g("rev-parse", "--short", "HEAD").stdout.strip(), **({"added": new} if new else {}),
             **({"withheld": redacted["kinds"]} if redacted["status"] == "redacted" else {})}
+
+
+MAIN_WRITE_LOCK_WAIT = 30.0
+
+
+@contextmanager
+def landing_lock(root: Path, wait_seconds: float | None = None) -> Iterator[bool]:
+    """dispatch.py's landing lock (LOCKS / landing.lock), held while switchboard writes a
+    line into a CONTEXT.md on main and commits it, so no `finish` runs between the
+    write and the commit. Waits up to wait_seconds (default
+    SWITCHBOARD_MAIN_WRITE_LOCK_WAIT or 30) and yields True when held, False when a
+    landing or auto-push kept it that long: the caller writes anyway, and
+    commit_written_paths' own-write registration covers the gap. Never nest it
+    inside dispatch's own landing_lock in one process (msvcrt locks are per handle)."""
+    import time
+    try:
+        import fcntl  # type: ignore[import-not-found]
+    except ImportError:
+        import flock_compat as fcntl  # type: ignore[no-redef]
+    if wait_seconds is None:
+        try:
+            wait_seconds = float(os.environ.get("SWITCHBOARD_MAIN_WRITE_LOCK_WAIT") or MAIN_WRITE_LOCK_WAIT)
+        except ValueError:
+            wait_seconds = MAIN_WRITE_LOCK_WAIT
+    path = Path(os.environ.get("SWITCHBOARD_LOCKS_DIR") or root / ".amp" / "locks") / "landing.lock"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = path.open("a+")
+    except OSError:
+        yield False
+        return
+    held = False
+    deadline = time.monotonic() + max(0.0, wait_seconds)
+    try:
+        while True:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held = True
+                break
+            except (BlockingIOError, OSError):
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.25)
+        yield held
+    finally:
+        if held:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        handle.close()
 
 
 def _commit_context(root: Path, slug: str, task_id: str, was_dirty: bool) -> dict[str, Any]:
@@ -928,7 +1036,10 @@ def main() -> int:
         # This session's id belongs in the record only when it claims its own tab.
         own = not args.workspace_ref or args.workspace_ref == os.environ.get("CMUX_WORKSPACE_ID", "")
         session = args.session_id or (os.environ.get("CLAUDE_CODE_SESSION_ID", "") if own else "")
-        out = claim_cos(cmux_workspaces(), agents_by_workspace(), target, rename=not args.no_rename,
+        workspaces = cmux_workspaces()
+        if own and not args.workspace_ref:
+            target = own_tab_target(workspaces, target)
+        out = claim_cos(workspaces, agents_by_workspace(), target, rename=not args.no_rename,
                         session_id=session)
         print(json.dumps(out))
         return 0 if out.get("claimed") else 1

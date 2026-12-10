@@ -1,0 +1,99 @@
+{
+  "version": 2,
+  "tasks": [
+    {
+      "id": "rt-aaaaaaaaaaa1",
+      "attempt_id": "rt-aaaaaaaaaaa1.a1.000001",
+      "status": "active",
+      "workstream": "trip-planning",
+      "tab_title": "🧳 Trip Planning 1",
+      "updated_at": "2026-12-09T02:30:00Z",
+      "worker_questions": [
+        {
+          "id": "q1",
+          "asked_at": "2026-12-09T02:31:00Z",
+          "answered": false,
+          "question": "Which hotel should the worker hold for the Lisbon nights, Dec 18 to 21? Both have free cancellation until Dec 15.",
+          "summary": "which Lisbon hotel to hold for Dec 18 to 21",
+          "options": [
+            "Alfama guesthouse: the cheaper one, a 10-minute walk to the tram, quiet street.",
+            "Chiado hotel: 40 dollars more a night, next to the metro, has a late check-in desk."
+          ],
+          "default": "(a) Alfama guesthouse: the cheaper one, a 10-minute walk to the tram, quiet street."
+        }
+      ]
+    },
+    {
+      "id": "rt-aaaaaaaaaaa2",
+      "attempt_id": "rt-aaaaaaaaaaa2.a1.000001",
+      "status": "blocked",
+      "workstream": "home-server",
+      "tab_title": "🛰️ Home Server 2",
+      "updated_at": "2026-12-09T01:40:00Z",
+      "worker_questions": [
+        {
+          "id": "q2",
+          "asked_at": "2026-12-09T01:39:00Z",
+          "answered": false,
+          "question": "The home server update restarts the server and takes the shared folders offline for about 4 minutes. When should it run?",
+          "options": [
+            "Tonight at 2 AM: nobody is online then; the worker checks it came back at 2:10.",
+            "Now: you are home to restart it by hand if it does not come back.",
+            "Drop it: stay on the current version for now."
+          ],
+          "default": "(a) Tonight at 2 AM: nobody is online then; the worker checks it came back at 2:10."
+        }
+      ]
+    },
+    {
+      "id": "rt-aaaaaaaaaaa9",
+      "status": "done",
+      "workstream": "old-task",
+      "updated_at": "2026-12-01T00:00:00Z",
+      "worker_questions": [
+        {
+          "id": "q1",
+          "asked_at": "2026-12-01T00:00:00Z",
+          "answered": false,
+          "question": "Old?",
+          "options": []
+        }
+      ]
+    },
+    {
+      "id": "rt-aaaaaaaaaaa3",
+      "status": "done",
+      "workstream": "phone-alerts",
+      "updated_at": "2026-12-09T02:05:00Z",
+      "worker_questions": []
+    },
+    {
+      "id": "rt-aaaaaaaaaaa4",
+      "status": "failed",
+      "workstream": "photo-backup",
+      "updated_at": "2026-12-09T02:20:00Z",
+      "worker_questions": []
+    },
+    {
+      "id": "rt-aaaaaaaaaaa5",
+      "status": "done",
+      "workstream": "recipe-app",
+      "updated_at": "2026-12-09T01:00:00Z",
+      "worker_questions": []
+    },
+    {
+      "id": "rt-aaaaaaaaaaa6",
+      "status": "queued",
+      "workstream": "x",
+      "updated_at": "2026-12-09T00:00:00Z",
+      "worker_questions": []
+    },
+    {
+      "id": "rt-aaaaaaaaaaa7",
+      "status": "done",
+      "workstream": "y",
+      "updated_at": "2026-11-20T00:00:00Z",
+      "worker_questions": []
+    }
+  ]
+}

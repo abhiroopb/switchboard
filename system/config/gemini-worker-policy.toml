@@ -1,0 +1,39 @@
+# Admin-tier Gemini CLI policy for switchboard calls (system/scripts/gemini-run.sh passes it with --admin-policy).
+# rt-f326dcd62574. The owner's user policies may allow every tool, which suits interactive use. A headless switchboard call is a review or a question: it reads
+# what it is given and answers. Admin rules outrank user rules, so these denials hold whatever the user
+# tier allows. Reading files inside the workspace stays allowed (screenshots, notes, code under review).
+
+# No shell: a shell could read the key file or the environment and run anything.
+[[rule]]
+toolName = "run_shell_command"
+decision = "deny"
+priority = 999
+
+# No writes: a review never edits the worktree it reviews.
+[[rule]]
+toolName = "write_file"
+decision = "deny"
+priority = 999
+
+[[rule]]
+toolName = "replace"
+decision = "deny"
+priority = 999
+
+[[rule]]
+toolName = "save_memory"
+decision = "deny"
+priority = 999
+
+# No Google Search grounding: it bills per request, outside the token counts the budget prices.
+[[rule]]
+toolName = "google_web_search"
+decision = "deny"
+priority = 999
+
+# No MCP servers: the owner's Gemini setup may have mail and workspace servers signed in to real accounts.
+[[rule]]
+toolName = "*"
+mcpName = "*"
+decision = "deny"
+priority = 999

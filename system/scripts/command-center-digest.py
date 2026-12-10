@@ -58,6 +58,7 @@ from knowledge_snapshot import load_snapshot
 import comms_triage_setting
 import named_refs
 import review_surface
+import dispatch_hold
 from lib.mux import runnable as _runnable  # Windows: the extensionless mux/cmux wrapper runs via Python
 
 REPO_ROOT = Path(os.environ.get("CC_REPO_ROOT") or Path(__file__).resolve().parents[2])
@@ -1356,6 +1357,18 @@ def inventory_health_line() -> str | None:
     return f"_📦 state inventory ok: {' · '.join(counts)}_"
 
 
+def hold_line() -> str | None:
+    """The switchboard hold (dispatch.py hold on|off, rt-5173ebc3e043): who set it, when and why,
+    while it is on. Fail-soft: a read error never breaks the digest."""
+    try:
+        hold = dispatch_hold.current()   # main's hold, whichever checkout renders
+    except Exception:  # noqa: BLE001
+        return None
+    if hold is None:
+        return None
+    return f"_⏸️ New workers are {dispatch_hold.describe(hold)} · lift only on the owner's word: `dispatch.py hold off`_"
+
+
 def render_markdown(rows: list[dict], hidden_pinned: int = 0,
                     agents_running: int = 0) -> str:
     now = datetime.now().astimezone()
@@ -1374,6 +1387,9 @@ def render_markdown(rows: list[dict], hidden_pinned: int = 0,
         f"_{agent_bit}🔴 {len(act)} act now · 🟠 {len(important)} important · "
         f"⚪ {len(background)} background · 📌 {hidden_pinned} pinned hidden_"
     )
+    hold = hold_line()
+    if hold:
+        out.append(hold)
     health = knowledge_health_line()
     if health:
         out.append(health)

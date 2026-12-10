@@ -60,6 +60,18 @@ class RouterDeliveryPolicy(unittest.TestCase):
         argv = json.loads(self.args_log.read_text(encoding="utf-8").splitlines()[-1])
         return argv[argv.index("--delivery") + 1] if "--delivery" in argv else None
 
+    def dispatched_argv(self, *args: str) -> list[str]:
+        out = subprocess.run(["bash", str(ROUTER), "--origin", "cos", *args], env=self.env,
+                             capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr + out.stdout)
+        return json.loads(self.args_log.read_text(encoding="utf-8").splitlines()[-1])
+
+    def test_jump_queue_reaches_dispatch_only_when_asked(self) -> None:
+        # rt-14078b3b29aa: an urgent switchboard fix waited behind 8 tasks with no
+        # sanctioned way to move up. Wrong impls: drop the flag, or pass it on every dispatch.
+        self.assertIn("--jump-queue", self.dispatched_argv("--jump-queue", "Workstream: switchboard-maintenance\nfix the sweep"))
+        self.assertNotIn("--jump-queue", self.dispatched_argv("Workstream: switchboard-maintenance\nfix the sweep"))
+
     def test_owner_typed_start_of_day_goes_direct(self) -> None:
         # Wrong impl: the old regex stored digest for a bare "start of day" (and its aliases),
         # so the owner's start-of-day result reached CoS only with the next digest.

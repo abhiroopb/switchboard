@@ -48,6 +48,7 @@ import json
 import os
 import sys
 import tempfile
+from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -56,6 +57,10 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 import cos_review_feed as feed_mod  # noqa: E402
 from repo_paths import shared_state_file  # noqa: E402
+try:
+    import fcntl
+except ImportError:  # Windows: flock() over msvcrt, system/scripts/flock_compat.py
+    import flock_compat as fcntl  # noqa: E402
 
 ACTIONS_VERSION = 2
 ACTIONS = ("complete", "skip", "snooze", "read")
@@ -83,6 +88,21 @@ def _os_replace(src, dst):
 
 class ActionError(ValueError):
     pass
+
+
+@contextmanager
+def locked(path: Path):
+    """One writer at a time from load to write (code review, rt-0e76a278cda6): the inbox sweep, a steer's
+    retire and an app click each load, change and rewrite the whole file, so without this one could drop
+    another's record."""
+    target = shared_state_file(path) if path.exists() else path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.with_name(target.name + ".lock").open("a") as handle:   # "a": never truncate a held lock
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 def load_actions(path: Path) -> dict[str, Any]:
@@ -306,51 +326,56 @@ def main(argv: list[str] | None = None) -> int:
 
     root = feed_mod.repo_root()
     path = feed_mod.actions_path(root)
-    data = load_actions(path)
-    now = datetime.now(timezone.utc)
-    result: dict[str, Any] = {"command": args.command, "file": str(path)}
-    try:
-        if args.command == "list":
-            result.update(items=data["items"], pins=data["pins"], drafts=data["drafts"], replies=data["replies"])
-            print(json.dumps(result, indent=1, ensure_ascii=False))
-            return 0
-        scope = "item"
-        if args.command in ACTIONS + ("undo", "pin", "unpin"):
-            item_id, scope = resolve_target(args.item_id or args.item_id_opt, args.task_id)
-        else:
-            item_id = check_item_id(args.item_id)
-        result["item_id"] = item_id
-        if args.command == "undo":
-            removed = undo(data, item_id)
-            result["removed"] = removed
-            if removed is None:
-                result["note"] = "no action recorded for that item"
-        elif args.command in ("pin", "unpin"):
-            result["pinned"] = set_pin(data, item_id, args.command == "pin")
-        elif args.command == "draft":
-            if args.text is None and args.text_file is None:
-                raise ActionError("draft needs --text or --text-file")
-            result["draft"] = save_draft(data, item_id, read_text(args), now)
-        elif args.command == "reply-log":
-            result["reply"] = log_reply(data, item_id, args.text, args.state, args.via, args.detail, now,
-                                        {"mode": args.mode, "thread_id": args.thread_id,
-                                         "continuation_task_id": args.continuation_task_id,
-                                         "permalink": args.permalink, "workspace_ref": args.workspace_ref})
-        else:
-            until = parse_until(args.until, now.astimezone(feed_mod.PT).date()) if args.command == "snooze" else None
-            result["recorded"] = record(data, item_id, args.command, until, now, by=args.by, reason=args.reason, scope=scope)
-            if args.command == "complete" and not args.keep_draft:
-                # Complete drops the draft as well. Written after the actions
-                # record so a ledger failure still leaves the click recorded; the result says what happened.
-                if item_id.startswith("draft:"):
-                    result["ledger"] = dismiss_ledger_draft(item_id, now, args.by)
-                elif item_id.startswith("task:"):
-                    task_id = args.task_id or item_id.split(":", 2)[1]
-                    result["task_draft"] = drop_task_draft(root, task_id, args.by)
-    except (ActionError, OSError) as exc:
-        print(json.dumps({"error": str(exc), **result}), file=sys.stderr)
-        return 2
-    result["file"] = str(write_actions(data, path))
+    after: tuple[str, Any] | None = None
+    with locked(path):
+        data = load_actions(path)
+        now = datetime.now(timezone.utc)
+        result: dict[str, Any] = {"command": args.command, "file": str(path)}
+        try:
+            if args.command == "list":
+                result.update(items=data["items"], pins=data["pins"], drafts=data["drafts"], replies=data["replies"])
+                print(json.dumps(result, indent=1, ensure_ascii=False))
+                return 0
+            scope = "item"
+            if args.command in ACTIONS + ("undo", "pin", "unpin"):
+                item_id, scope = resolve_target(args.item_id or args.item_id_opt, args.task_id)
+            else:
+                item_id = check_item_id(args.item_id)
+            result["item_id"] = item_id
+            if args.command == "undo":
+                removed = undo(data, item_id)
+                result["removed"] = removed
+                if removed is None:
+                    result["note"] = "no action recorded for that item"
+            elif args.command in ("pin", "unpin"):
+                result["pinned"] = set_pin(data, item_id, args.command == "pin")
+            elif args.command == "draft":
+                if args.text is None and args.text_file is None:
+                    raise ActionError("draft needs --text or --text-file")
+                result["draft"] = save_draft(data, item_id, read_text(args), now)
+            elif args.command == "reply-log":
+                result["reply"] = log_reply(data, item_id, args.text, args.state, args.via, args.detail, now,
+                                            {"mode": args.mode, "thread_id": args.thread_id,
+                                             "continuation_task_id": args.continuation_task_id,
+                                             "permalink": args.permalink, "workspace_ref": args.workspace_ref})
+            else:
+                until = parse_until(args.until, now.astimezone(feed_mod.PT).date()) if args.command == "snooze" else None
+                result["recorded"] = record(data, item_id, args.command, until, now, by=args.by, reason=args.reason, scope=scope)
+                if args.command == "complete" and not args.keep_draft:
+                    # Complete drops the draft as well, after the actions record is written and the lock is
+                    # released (dispatch.py decide can call back into this script), so a ledger failure still
+                    # leaves the click recorded; the result says what happened.
+                    if item_id.startswith("draft:"):
+                        after = ("ledger", lambda: dismiss_ledger_draft(item_id, now, args.by))
+                    elif item_id.startswith("task:"):
+                        task_id = args.task_id or item_id.split(":", 2)[1]
+                        after = ("task_draft", lambda: drop_task_draft(root, task_id, args.by))
+        except (ActionError, OSError) as exc:
+            print(json.dumps({"error": str(exc), **result}), file=sys.stderr)
+            return 2
+        result["file"] = str(write_actions(data, path))
+    if after:
+        result[after[0]] = after[1]()
     if not args.no_feed:
         result["feed"] = rebuild_feed(root)
     print(json.dumps(result, indent=1, ensure_ascii=False))

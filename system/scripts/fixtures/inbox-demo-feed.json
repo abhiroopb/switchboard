@@ -1,0 +1,102 @@
+{
+  "generated_at": "2026-12-09T02:40:00Z",
+  "needs_you": [
+    {
+      "id": "task:rt-aaaaaaaaaaa3",
+      "task_id": "rt-aaaaaaaaaaa3",
+      "kind": "ruling",
+      "status": "done",
+      "workstream": "phone-alerts",
+      "workstream_name": "Phone Alerts",
+      "updated_at": "2026-12-09T02:05:00Z",
+      "summary": "Alert setup is ready.",
+      "report_markdown": "Alert setup is ready and tested. Alerts can show the task name only once the alert channel is private. Options: (a) a private paid alert channel with a token, then add the task name to each alert; (b) host the alert service on the laptop; (c) keep alerts generic and read details on the inbox page. Lean: a because it is one account step and no new server.",
+      "meaning": "Alerts stay generic until the channel is private. Pick how to make it private.",
+      "options": [
+        {
+          "label": "(a) a private paid alert channel with a token, then add the task name to each alert (lean)",
+          "reply": "rt-aaaaaaaaaaa3: go with (a)"
+        },
+        {
+          "label": "(b) host the alert service on the laptop",
+          "reply": "rt-aaaaaaaaaaa3: go with (b)"
+        },
+        {
+          "label": "(c) keep alerts generic and read details on the inbox page",
+          "reply": "rt-aaaaaaaaaaa3: go with (c)"
+        }
+      ],
+      "lean": {
+        "letter": "a",
+        "reason": "one account step"
+      }
+    },
+    {
+      "id": "task:rt-aaaaaaaaaaa4",
+      "task_id": "rt-aaaaaaaaaaa4",
+      "kind": "failed",
+      "status": "failed",
+      "workstream": "photo-backup",
+      "workstream_name": "Photo Backup",
+      "updated_at": "2026-12-09T02:20:00Z",
+      "summary": "Failed: the backup drive was not plugged in.",
+      "meaning": "The nightly photo copy found no backup drive.",
+      "options": [
+        {
+          "label": "Retry",
+          "reply": "rt-aaaaaaaaaaa4: retry"
+        },
+        {
+          "label": "Drop it",
+          "reply": "rt-aaaaaaaaaaa4: drop it"
+        }
+      ]
+    },
+    {
+      "id": "task:rt-aaaaaaaaaaa5:1",
+      "task_id": "rt-aaaaaaaaaaa5",
+      "kind": "followup",
+      "status": "done",
+      "waits_on": "owner",
+      "workstream": "recipe-app",
+      "workstream_name": "Recipe App",
+      "updated_at": "2026-12-09T01:00:00Z",
+      "summary": "The owner opens the pairing link on the tablet and cooks one real recipe.",
+      "options": [
+        {
+          "label": "Dispatch the follow-up",
+          "reply": "rt-aaaaaaaaaaa5: dispatch the follow-up"
+        },
+        {
+          "label": "Drop it",
+          "reply": "rt-aaaaaaaaaaa5: drop the follow-up"
+        }
+      ]
+    },
+    {
+      "id": "task:rt-aaaaaaaaaaa6",
+      "task_id": "rt-aaaaaaaaaaa6",
+      "kind": "stalled",
+      "status": "queued",
+      "workstream": "x",
+      "updated_at": "2026-12-09T01:00:00Z",
+      "summary": "stuck",
+      "options": []
+    },
+    {
+      "id": "task:rt-aaaaaaaaaaa7",
+      "task_id": "rt-aaaaaaaaaaa7",
+      "kind": "ruling",
+      "status": "done",
+      "workstream": "y",
+      "updated_at": "2026-11-20T01:00:00Z",
+      "summary": "old",
+      "options": [
+        {
+          "label": "(a) x",
+          "reply": "rt-aaaaaaaaaaa7: go with (a)"
+        }
+      ]
+    }
+  ]
+}

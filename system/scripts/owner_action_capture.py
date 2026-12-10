@@ -727,6 +727,12 @@ def close_reason(item: dict[str, Any], kind: str, key: str, row: dict[str, Any] 
             return "answered in CoS"
     if kind in {"ruling", "waiting"} and row.get("_continued"):
         return "CoS dispatched a continuation, which carries the answer"
+    if kind in {"ruling", "waiting"} and status == "cancelled" and row.get("settled_at"):
+        # running-task-state.py settle: the owner's ruling closed this blocked row, which
+        # answers the ask its report raised.
+        settled, raised = parse_when(row.get("settled_at")), parse_when(item.get("created_at"))
+        if settled and raised and settled >= raised:
+            return "the owner closed the task"
     if kind in {"ruling", "waiting"} and row.get("owner_wait_ended_at") and not row.get("needs_ruling") \
             and row.get("owner_wait_ended_by") in {"steer", "report"}:
         # running-task-state.end_owner_wait: a steer reached the worker, or the worker's own

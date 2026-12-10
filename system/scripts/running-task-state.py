@@ -16,7 +16,9 @@ One row per task, about a dozen fields:
 
 Subcommands: start, queue, ack, heartbeat, update, show, list, find-request,
 report-delivered, report-unknown, report-attempted, report-not-delivered, report-unproven, report-alerted, summary, expire-leases,
-register-native, migrate, drop-queued. `phase` is derived on output, never stored.
+register-native, migrate, drop-queued, settle (the owner's ruling closes a blocked,
+deferred or failed row; `update` never changes a settled row). `phase` is derived on
+output, never stored.
 
 Retention: every write keeps all active rows, every terminal row whose report
 is not yet delivered, and the RETAINED_DELIVERED_ROWS most recently finished
@@ -44,6 +46,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from repo_paths import main_checkout, shared_state_file  # noqa: E402
+import owner_time  # noqa: E402
 
 # One ledger, in the main checkout, even when a worker runs its worktree's copy
 # of this file.
@@ -283,11 +286,12 @@ ATTEMPT_SCOPED = (
     # and the sweep's per-attempt bookkeeping (resume / launch claims).
     "thread_id", "worker_id", "worker_thread_id", "workspace_ref", "worktree", "branch", "mode", "started_at",
     "finished_at", "heartbeat_at", "report_delivered", "report_delivery_unknown", "report_attempted_at",
-    "stale_since", "recovery_action", "launching_at", "launched_at", "resume_sent_at", "resume_escalated_at", "landed_commit",
+    "stale_since", "recovery_action", "launching_at", "launched_at", "resume_sent_at", "resume_escalated_at", "landed_commit", "partial_landing",
     "tab_title", "stuck_at", "wedged_at", "wedged", "workspace_ref_healed_from", "report_no_destination_at",
     "resume_worktree", "resume_branch", "resume_from_attempt", "resume_session", "resume_reason", "session_fork_from",
     "usage_limit", "paused", "usage_limit_resumed_from", "network_stop", "network_resumes",
     "launch_holds", "launch_hold_since", "launch_hold_reason", "launch_hold_told_at", "owner_answered_at",
+    "slot_parked_key", "slot_parked_at", "slot_parked_why",
 )
 
 
@@ -527,6 +531,16 @@ def command_register_native(args: argparse.Namespace) -> int:
     return out(task, **flags)
 
 
+def rerun_success_supersedes(task: dict[str, Any], status: str) -> bool:
+    """True when a done report from a rerun of an automation job replaces that job's failed row.
+
+    Only report-to-cos.sh --create-if-missing with no attempt id asks for this (update --rerun-success), as the
+    backup digests keyed by their date do. A worker row is never moved: it has a thread or a branch, and its
+    retries start a new attempt. Done stays done, and a failure never replaces a success."""
+    return (task.get("status") == "failed" and status == "done"
+            and not task.get("thread_id") and not task.get("branch") and not task.get("launch_failed_at"))
+
+
 def command_update(args: argparse.Namespace) -> int:
     stamp = now_iso()
     status = args.status
@@ -566,9 +580,12 @@ def command_update(args: argparse.Namespace) -> int:
             return task, {"_stale_attempt": True, "_late_active_report": True}
         if current == "active" and status == "routing":
             return task, {}
-        if current in TERMINAL_STATUSES and status in TERMINAL_STATUSES and not getattr(args, "replace", False):
+        if current in TERMINAL_STATUSES and status in TERMINAL_STATUSES and not getattr(args, "replace", False) \
+                and not (getattr(args, "rerun_success", False) and not args.attempt_id
+                         and rerun_success_supersedes(task, status)):
             # A settled row is immutable through update: one report per task.
-            # Only --replace (used by the land-on-main conflict path) may change it.
+            # Only --replace (used by the land-on-main conflict path) may change it, and
+            # --rerun-success lets an automation job's rerun turn its failed row done.
             return task, {"_duplicate_terminal": True}
         if args.needs_ruling:
             # After the early returns: a late or duplicate report never writes the flag onto
@@ -637,6 +654,81 @@ def command_annotate(args: argparse.Namespace) -> int:
     return out(task, **flags)
 
 
+# A settled row the owner can still close: it ended waiting on someone (blocked, deferred) or
+# failed, and nothing will pick it up on its own.
+SETTLEABLE_STATUSES = {"blocked", "deferred", "failed"}
+
+
+def command_settle(args: argparse.Namespace) -> int:
+    """Close a blocked, deferred or failed row as cancelled, on the owner's ruling.
+
+    `update` cannot do it: a settled row is immutable there (`_duplicate_terminal`), and
+    `--replace-report` is the land-on-main conflict path, not a ruling (for example, the
+    owner asking to close a dozen stale blocked rows from earlier sessions). This is
+    the one sanctioned path. It keeps the row's history: the old status and summary move to
+    `settled_from` and `prior_summary`, the ruling is recorded as a decision (as `annotate`
+    does), `finished_at` is unchanged so retention order holds, and the worktree and branch
+    are left exactly as they are (reap never deletes work a branch or checkout still holds).
+
+    Refuses with exit 3 and leaves the row unchanged when the row is live (steer the worker,
+    or drop-queued for a queued row that never started), done, or still owes its origin the
+    report (report_delivered false: the owner cannot have ruled on a report not yet seen).
+    A row already cancelled answers `_already_settled` with exit 0."""
+    ruling = " ".join(str(args.ruling or "").split()).strip()
+    if not ruling:
+        print("error: --ruling is empty", file=sys.stderr)
+        return 2
+    heir = str(args.superseded_by or "").strip()
+    stamp = now_iso()
+
+    def mutate(payload):
+        task = find_task(payload, args.task_id)
+        if task is None:
+            raise KeyError(args.task_id)
+        status = str(task.get("status") or "")
+        if status == "cancelled":
+            return task, {"_already_settled": True}, 0
+        if status not in SETTLEABLE_STATUSES:
+            why = ("a live row: steer its worker, or drop-queued for a queued row that never started"
+                   if status in ACTIVE_STATUSES else f"row is {status or 'unknown'}, not blocked, deferred or failed")
+            return task, {"_refused": why}, 3
+        if task.get("report_delivered") is False:
+            return task, {"_refused": "its report has not reached the origin yet; settle it after delivery"}, 3
+        if heir and heir == task.get("id"):
+            return task, {"_refused": "--superseded-by names the row itself"}, 3
+        if heir and find_task(payload, heir) is None:
+            return task, {"_refused": f"--superseded-by {heir} is not in the ledger"}, 3
+        prior = str(task.get("summary") or "")
+        if task.get("note"):
+            task["prior_note"] = task["note"]
+        closing = f"Closed by the owner's ruling: {ruling}"
+        if heir:
+            closing += f" Superseded by {heir}."
+        task.update(status="cancelled", summary=closing, prior_summary=prior, settled_from=status,
+                    settled_at=stamp, settled_by=args.by or "owner", updated_at=stamp,
+                    note="settled without send: closed by the owner's ruling")
+        if heir:
+            task["superseded_by"] = heir
+        task.setdefault("finished_at", stamp)
+        task.pop("needs_ruling", None)
+        task.pop("needs_ruling_at", None)
+        decisions = [d for d in (task.get("decisions") or []) if isinstance(d, dict)]
+        text = f"settled: {ruling}"
+        if not any(str(d.get("text") or "") == text for d in decisions):
+            decisions.append({"at": stamp, "by": args.by or "owner", "text": text})
+        task["decisions"] = decisions
+        task["evidence"] = list(dict.fromkeys([*(task.get("evidence") or []), f"decision: {text}"]))
+        return task, {}, 0
+
+    try:
+        task, flags, code = locked_mutation(mutate)
+    except KeyError as exc:
+        print(f"error: no task matches {exc}", file=sys.stderr)
+        return 2
+    out(task, **flags)
+    return code
+
+
 # Fields a launch or a requeue-to-resume writes; a queued row carrying any of them has run, so
 # drop leaves it alone. begin_attempt clears the launch fields when the sweep requeues a row after
 # a usage limit, a network stop, or a dead worker, but the resume_* fields stay and point at the
@@ -683,12 +775,31 @@ def command_drop_queued(args: argparse.Namespace) -> int:
     return 0 if result["cancelled"] or not result["status"] else 3
 
 
+def owner_times(task: dict[str, Any]) -> dict[str, str]:
+    """Each UTC `*_at` time on a row, and on its worker questions, in the owner's zone with UTC
+    beside it ("Mon 2026-11-30 9:56 AM PT (17:56 UTC)"). A bare UTC time read as local time
+    is hours off, so `show` carries both."""
+    times: dict[str, str] = {}
+    for key, value in task.items():
+        if key.endswith("_at") and isinstance(value, str):
+            text = owner_time.label_iso(value)
+            if text:
+                times[key] = text
+    for question in task.get("worker_questions") or []:
+        if isinstance(question, dict):
+            for key in ("asked_at", "answered_at"):
+                text = owner_time.label_iso(question.get(key) or "")
+                if text:
+                    times[f"{question.get('id') or 'question'}.{key}"] = text
+    return times
+
+
 def command_show(args: argparse.Namespace) -> int:
     task = find_task(load_payload(), args.task_id)
     if task is None:
         print(f"error: no task matches {args.task_id}", file=sys.stderr)
         return 2
-    return out(task, _terminal=task.get("status") in TERMINAL_STATUSES)
+    return out(task, _terminal=task.get("status") in TERMINAL_STATUSES, _times=owner_times(task))
 
 
 def command_list(args: argparse.Namespace) -> int:
@@ -1149,6 +1260,9 @@ def main() -> int:
                         help="allow changing an already-terminal row (one report per task otherwise), or overrule "
                              "the live-worker fence; the sanctioned override when an owner tab cancelled a row whose "
                              "worker was live and its work landed")
+    update.add_argument("--rerun-success", action="store_true",
+                        help="a done report from a rerun of an automation job (no attempt id) replaces that job's "
+                             "failed row instead of being deduped; a row with a thread or branch never moves")
     update.set_defaults(func=command_update)
 
     drop = sub.add_parser("drop-queued", help="cancel a queued row that never started (the owner's drop ruling, "
@@ -1157,6 +1271,14 @@ def main() -> int:
     drop.add_argument("--by", default="cos")
     drop.add_argument("--reason", default="")
     drop.set_defaults(func=command_drop_queued)
+
+    settle = sub.add_parser("settle", help="close a blocked, deferred or failed row as cancelled on the owner's ruling; "
+                            "keeps its history and leaves its worktree and branch alone")
+    settle.add_argument("--task-id", required=True)
+    settle.add_argument("--ruling", required=True, help="the owner's words, recorded on the row as a decision")
+    settle.add_argument("--superseded-by", help="the task id that carried this row's work, when one did")
+    settle.add_argument("--by", default="owner")
+    settle.set_defaults(func=command_settle)
 
     show = sub.add_parser("show")
     show.add_argument("--task-id", required=True)

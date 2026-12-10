@@ -158,8 +158,12 @@ def state_pruned() -> tuple[str, ...]:
 # A lock can be a directory too: run-background-tasks.sh holds background-tasks.lock/pid
 # and background-refresh-pending for about 14 s every 30 minutes, and a tick counting
 # inside that window would read one file too many, then "lose" it on the next tick.
+# Delivery churn too (rt-7ba64c748b09): cos-outbox/ holds callbacks parked while CoS cannot take them and deletes
+# each one once delivered, with full/ overflow copies of long ones; cos-autobind/ markers come and go. When CoS
+# takes many held callbacks at once, the next tick would otherwise read several files as lost.
+# Atomic writes also leave "<name>.tmp-<pid>" files for a moment.
 TRANSIENT_STATE = ("background-task-locks/", "*.lock/", "*.lock", "*.timestamp", "cmux-skip-record",
-                   "background-refresh-pending", "*.tmp", "*.pid")
+                   "background-refresh-pending", "*.tmp", "*.tmp-*", "*.pid", "cos-outbox/", "cos-autobind/")
 
 
 def excluded_for(rel: str) -> tuple[str, ...]:

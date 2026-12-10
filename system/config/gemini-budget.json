@@ -1,0 +1,91 @@
+{
+  "_about": "Spending cap for switchboard use of the paid Gemini API key (rt-f326dcd62574, 2026-12-06). Every keyed call goes through system/scripts/gemini-run.sh, which checks and records it with system/scripts/gemini_budget.py. Change monthly_cap_usd to change the cap; nothing else needs to change.",
+  "monthly_cap_usd": 10.0,
+  "per_call_max_usd": 1.0,
+  "daily_call_limit": 40,
+  "alert_thresholds": [
+    0.5,
+    0.8
+  ],
+  "denied_models": {
+    "_about": "Hard deny list (rt-02fc2696bd41: the owner spends no money on Neon). gemini-run.sh refuses these models before any network call, whatever the budget, the auth path, or billing state. A model id that equals an entry in ids, or contains any entry in id_substrings (case-insensitive), is refused. gemini_budget.py also keeps a built-in 'neon' floor that holds if this block is missing or the file is unreadable.",
+    "ids": [
+      "gemini-4-neon",
+      "gemini-4-neon-low",
+      "gemini-4-neon-medium",
+      "gemini-4-neon-high",
+      "gemini-4-neon-xhigh"
+    ],
+    "id_substrings": [
+      "neon"
+    ],
+    "free_routes": "Neon runs only on free routes: the Antigravity CLI (agy --model gemini-4-neon-high --mode plan --print ...; check agy usage first) or the free Gemini web app in the owner's browser."
+  },
+  "pricing_usd_per_million_tokens": {
+    "gemini-4-neon": {
+      "input": 3.0,
+      "cached_input": 0.15,
+      "output": 15.0,
+      "note": "Denied (see denied_models): never called through gemini-run.sh. Priced only so a stray usage report is still costed. Paid tier, Standard. Output includes thinking tokens. Not available on the free tier.",
+      "source": "https://aistudio.google.com/docs/pricing",
+      "checked": "2026-12-06"
+    },
+    "gemini-4-hydrogen": {
+      "input": 1.5,
+      "cached_input": 0.075,
+      "output": 7.5,
+      "note": "Paid tier, Standard. On the free tier (billing off) Google charges nothing; the cap still counts these paid rates.",
+      "source": "https://aistudio.google.com/docs/pricing",
+      "checked": "2026-12-06"
+    },
+    "gemini-3.8-flash": {
+      "input": 0.75,
+      "cached_input": 0.075,
+      "output": 3.75,
+      "note": "Paid tier, Standard. On the free tier (billing off) Google charges nothing; the cap still counts these paid rates. Price holds through 2026-12-31, then $1.50 / $0.15 / $7.50.",
+      "source": "https://aistudio.google.com/docs/pricing",
+      "checked": "2026-12-06"
+    },
+    "gemini-3.6-flash": {
+      "input": 0.75,
+      "cached_input": 0.075,
+      "output": 3.75,
+      "note": "Paid tier, Standard. On the free tier (billing off) Google charges nothing; the cap still counts these paid rates. Price holds through 2026-12-31, then $1.50 / $0.15 / $7.50.",
+      "source": "https://aistudio.google.com/docs/pricing",
+      "checked": "2026-12-06"
+    },
+    "gemini-3.5-flash-lite": {
+      "input": 0.3,
+      "cached_input": 0.03,
+      "output": 2.5,
+      "note": "Paid tier, Standard. On the free tier (billing off) Google charges nothing; the cap still counts these paid rates.",
+      "source": "https://aistudio.google.com/docs/pricing",
+      "checked": "2026-12-06"
+    },
+    "gemini-3.1-flash-lite": {
+      "input": 0.25,
+      "cached_input": 0.025,
+      "output": 1.5,
+      "note": "Paid tier, Standard. On the free tier (billing off) Google charges nothing; the cap still counts these paid rates. Text, image, and video input rate; audio input is $0.50.",
+      "source": "https://aistudio.google.com/docs/pricing",
+      "checked": "2026-12-06"
+    },
+    "gemini-3-flash-preview": {
+      "input": 0.5,
+      "cached_input": 0.05,
+      "output": 3.0,
+      "note": "Paid tier, Standard. On the free tier (billing off) Google charges nothing; the cap still counts these paid rates. Text, image, and video input rate; audio input is $1.00.",
+      "source": "https://aistudio.google.com/docs/pricing",
+      "checked": "2026-12-06"
+    },
+    "gemini-2.5-flash-lite": {
+      "input": 0.1,
+      "cached_input": 0.01,
+      "output": 0.4,
+      "note": "Paid tier, Standard. On the free tier (billing off) Google charges nothing; the cap still counts these paid rates. Text, image, and video input rate; audio input is $0.30.",
+      "source": "https://aistudio.google.com/docs/pricing",
+      "checked": "2026-12-06"
+    }
+  },
+  "_free_tier_note": "With billing off on the key's project, only free-tier models answer and nothing is billed. Neon is denied here and runs only on free routes (denied_models.free_routes). A model missing from this table is refused."
+}

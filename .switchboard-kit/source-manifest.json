@@ -1,5 +1,5 @@
 {
- "count": 1256,
+ "count": 1314,
  "files": {
   ".agents/skills/asd-ste100/LICENSE": {
    "sha256": "d3c674e8592076c9021a59b55177adbcba6fd7e1710082becb922522b22ec672",
@@ -74,7 +74,7 @@
    "source": "repo"
   },
   ".agents/skills/building-prototypes/SKILL.md": {
-   "sha256": "69aa12fd260c716757f2d83fe3e245f058d77111c52a3e8ef503a8b03d810b97",
+   "sha256": "6a4e03f96b8ad419f585407c845051a2169d13200a3617dc646c2b9bdd1c9cef",
    "source": "repo"
   },
   ".agents/skills/building-prototypes/reference/deploy-adapters.md": {
@@ -94,7 +94,7 @@
    "source": "repo"
   },
   ".agents/skills/building-prototypes/reference/research-checklist.md": {
-   "sha256": "9413276e5c18d8102949853677bdd4b9929b88c66beca8f63e2e21bf7330224f",
+   "sha256": "79b5a80c58a9e00af45614316db15eacb7e3b25a5052777228f5e36f143dbfff",
    "source": "repo"
   },
   ".agents/skills/building-prototypes/reference/review-loop.md": {
@@ -158,7 +158,7 @@
    "source": "repo"
   },
   ".agents/skills/chief-of-staff/SKILL.md": {
-   "sha256": "e665385840a025422ddd7ba804a7437e61988f642b73f75761036d3e9caef917",
+   "sha256": "4ac3bf7624e2a96ee86513f7cbb56cf689b8ac61de2d0cd7263d265190e33f70",
    "source": "repo"
   },
   ".agents/skills/chief-of-staff/references/calendar.md": {
@@ -290,11 +290,11 @@
    "source": "repo"
   },
   ".claude/hooks/switchboard-guardrails.py": {
-   "sha256": "7a55d374d7fe1f054016286c440389592d959b46fae167bb1a5e960b3a686c38",
+   "sha256": "49cca149c4950da2081077907877064fd5be51a916c7f9cbba38e2b1e427446c",
    "source": "repo"
   },
   ".claude/settings.json": {
-   "sha256": "43f4b930edaa7bbea72470f9466ab0a7194d18771b6a2ab173b07a18dc879b89",
+   "sha256": "89a807d52dd411784d090db6860aa83496561f0ac69982e260243f8418f8e69b",
    "source": "repo"
   },
   ".codex/config.toml": {
@@ -342,7 +342,11 @@
    "source": "repo"
   },
   "AGENTS.md": {
-   "sha256": "f54e5f366ea5357a837cfdadc3e2e7146b16d5c33419c87443f2ae40026ec399",
+   "sha256": "15c39485385c3fa2b05520289479f47b78dfba8c8b93b0182b92d6701f35de32",
+   "source": "repo"
+  },
+  "CHANGES.md": {
+   "sha256": "c636dd444bd7a99ba417ef60d61b316da5d45221b50d1133a6c9e4f3ddd87954",
    "source": "repo"
   },
   "CLAUDE.md": {
@@ -386,11 +390,11 @@
    "source": "repo"
   },
   "adapters/PORTABILITY.md": {
-   "sha256": "ff2ceadcb023be3edff6e3a62754648cb0d0acf4ef712e3eec4b47f84010c44a",
+   "sha256": "2ab355341f9593b1f5931d88aa02175cb4765a05c640d7e510da36ff81ef844a",
    "source": "repo"
   },
   "adapters/README.md": {
-   "sha256": "7214a3785c0d9a3e7cf0822260ee43d58ac4c65c6010b13e308990895239f23d",
+   "sha256": "ae7fff626ae0049835eff7e516edf503d664c41c5aea08aea8dd98f1c707e3d7",
    "source": "repo"
   },
   "adapters/SKILLS.md": {
@@ -402,11 +406,11 @@
    "source": "repo"
   },
   "adapters/install-adapters.sh": {
-   "sha256": "51c1fd087d75ad4e93fb25d30eeb9e8ab99e9d1e4af5bc4acb48cad5c4f7056d",
+   "sha256": "b245379d1fdc7c0108de66aa561877b89001e7b7df515a60164b663087a474c2",
    "source": "repo"
   },
   "adapters/portability.json": {
-   "sha256": "71bf5d6ff49644e88261da8ed963b82a2730dd5f5596e26e6707041a25510bf9",
+   "sha256": "aa420607ffd5b4d98a5b1ba07970231bc30becf8c331dd1eaab46c6b9b95d9c8",
    "source": "repo"
   },
   "daemon/amp-mem-weekly-distill.sh": {
@@ -442,7 +446,7 @@
    "source": "repo"
   },
   "docs/backup-and-restore.md": {
-   "sha256": "0e4398f12b996789d8cdc6d5243e18b23f0bd0af7784a1e641d5d0ae7fc19bc4",
+   "sha256": "3fdda63e64414e7fee97f8ab88614edb36f8b5e4fdb50729c76bead09660214a",
    "source": "repo"
   },
   "docs/browser-control.md": {
@@ -490,7 +494,7 @@
    "source": "repo"
   },
   "docs/install-windows.md": {
-   "sha256": "ee6057fa80d4dd369e1628f98b163747697a5339b674a8679b2a6423f03ee6ce",
+   "sha256": "15c4c1dbf735f566e56f1cee25ab75fb1fb16a7afcbbcc5f811f4546294b56b1",
    "source": "repo"
   },
   "docs/obsidian-onboarding.md": {
@@ -502,7 +506,7 @@
    "source": "repo"
   },
   "docs/runbooks/agents-md-detail.md": {
-   "sha256": "40e1d8227756d42d278bc7e99a8325291eff1ab46b3bf3e059699b1d3b57841d",
+   "sha256": "674ecf243cca8bc2143d208304569dc7984ef56ac7784aff700fba6066d84ced",
    "source": "repo"
   },
   "install.py": {
@@ -722,7 +726,7 @@
    "source": "repo"
   },
   "system/amp-plugins/README.md": {
-   "sha256": "cc96a7c885a1443de7d994fe14e2c9d7b9ddaadace025b68d1ffc25ab60157e7",
+   "sha256": "82513630565e87c4db0006aa3c65a87203abf403f769e6d1dfd98e649402e717",
    "source": "repo"
   },
   "system/amp-plugins/amp-mem.ts": {
@@ -770,7 +774,7 @@
    "source": "repo"
   },
   "system/amp-plugins/switchboard-guardrails.ts": {
-   "sha256": "b3e0f8bddd5404fea6322fe7e3c78e26fceff056abdef4cee843e0bca5c13fd3",
+   "sha256": "e524758c092790625085e5c97732470351ff0a16fd706e71bfa669e9ad9c2eea",
    "source": "repo"
   },
   "system/amp-plugins/switchboard-runtime.ts": {
@@ -817,12 +821,20 @@
    "sha256": "cb7747ae98172949a34ba03fef51f96dfa4659770a62fc6b6ee06ebcf019e063",
    "source": "repo"
   },
+  "system/amp-plugins/switchboard/claude-bridge-powershell.test.ts": {
+   "sha256": "7695b0ac5c7c79c37068f06e3fea58b65b07cdca009b6662850094cfc4697bbd",
+   "source": "repo"
+  },
+  "system/amp-plugins/switchboard/claude-bridge-prompt-deadline.test.ts": {
+   "sha256": "648f3bb515c44118d7641446d2021637e115585772ad2df57abcac47f416a951",
+   "source": "repo"
+  },
   "system/amp-plugins/switchboard/claude-bridge-rm-trash.test.ts": {
    "sha256": "7b4501e6ae6fe4c5a1d088b71202819bef6dc296fc87d17d5040ef55cddbe236",
    "source": "repo"
   },
   "system/amp-plugins/switchboard/claude-bridge-timing.test.ts": {
-   "sha256": "5a1e3263889b38051e811bc007331e6e16d3b11e9f04889a6502d54c89c29f2e",
+   "sha256": "9582c528abdb9055c7dad897651de68dd084471131a8b65e46e6e8a4ec8a0217",
    "source": "repo"
   },
   "system/amp-plugins/switchboard/claude-report-parity.test.ts": {
@@ -835,6 +847,14 @@
   },
   "system/amp-plugins/switchboard/cmux-lifecycle-reconcile.test.ts": {
    "sha256": "29c28ecabce4b893e0a0b8d49d5ba74542c26d56c20af7a6091a91d4f256a222",
+   "source": "repo"
+  },
+  "system/amp-plugins/switchboard/cos-gate-quoting.test.ts": {
+   "sha256": "de31d9597135c16bc1904a59ac34cee9752ac49c8a6930a359c4972c695bb70e",
+   "source": "repo"
+  },
+  "system/amp-plugins/switchboard/cos-gate-stall.test.ts": {
+   "sha256": "361c17086fc386d5efd8bfaa16750425bea619df58a0d0b3aadbbbe8a24600a8",
    "source": "repo"
   },
   "system/amp-plugins/switchboard/debounced-triggers.test.ts": {
@@ -863,6 +883,14 @@
   },
   "system/amp-plugins/switchboard/ephemeral-close.ts": {
    "sha256": "ba29bdaaee03fea5a26bcc0a4ee85646106c7505ca0ad8a7b1d7a64e8bec0baf",
+   "source": "repo"
+  },
+  "system/amp-plugins/switchboard/force-push.test.ts": {
+   "sha256": "bbfe1f0c8f651311fa9801233cbb99572b82930a200357508e769f4224871c57",
+   "source": "repo"
+  },
+  "system/amp-plugins/switchboard/force-push.ts": {
+   "sha256": "b9498c1a2285d04fe82f5e114304b6c59ea2890c6f89358a3fd08be0d85fc70c",
    "source": "repo"
   },
   "system/amp-plugins/switchboard/foreign-worker-seed.test.ts": {
@@ -934,11 +962,23 @@
    "source": "repo"
   },
   "system/amp-plugins/switchboard/rm-guard.ts": {
-   "sha256": "fb50e8eb317617a7d0af48d596743e5cd5f17e07dd7bb8ddbf7fdaedecd4a68f",
+   "sha256": "ecbb5757b46318d0b3d7204fdb4486d06511b642dad4b35724a87aa4342ec51d",
    "source": "repo"
   },
   "system/amp-plugins/switchboard/router-settings.test.ts": {
    "sha256": "c771f77ca0ae3784cf555afafdd5cfa9c4ec870f670c3e6fa8f963652dbe2236",
+   "source": "repo"
+  },
+  "system/amp-plugins/switchboard/secrets-amp.ts": {
+   "sha256": "651fa2b393b5a04e16fbadda677b11300fd31f23cad9429eb135100b1768018d",
+   "source": "repo"
+  },
+  "system/amp-plugins/switchboard/secrets-gate-amp.test.ts": {
+   "sha256": "32774f426b9930d7c4553b65ac269db4cd7811c98f71664a96e62817d4aafe05",
+   "source": "repo"
+  },
+  "system/amp-plugins/switchboard/secrets-gate.test.ts": {
+   "sha256": "0419160e7f089eb5e6169ee9649dfc3ad93a15b435d0bbad7573ccedc7778f73",
    "source": "repo"
   },
   "system/amp-plugins/switchboard/sensitive-reads.test.ts": {
@@ -947,6 +987,10 @@
   },
   "system/amp-plugins/switchboard/sensitive-reads.ts": {
    "sha256": "3ad5ad15475c1cdc3f16d6dcfa2810248afbeda9a69b6c61f15b2090a2721726",
+   "source": "repo"
+  },
+  "system/amp-plugins/switchboard/skill-copy-gate.test.ts": {
+   "sha256": "0b3b75f6c90a049e280fd0efafb32da79b8fc4f028304855ba69841f56774d5c",
    "source": "repo"
   },
   "system/amp-plugins/switchboard/slack-link-format.test.ts": {
@@ -978,7 +1022,7 @@
    "source": "repo"
   },
   "system/amp-plugins/switchboard/wmux-pane-identity.test.ts": {
-   "sha256": "40b3b55dbe89f55c3898ea555e5944d61802d38ee746f4bab55692fa1deae70d",
+   "sha256": "c48060ebab40100cb5bc526fd0de4e72e03ead62d6b1437c54c4f79e40f1c953",
    "source": "repo"
   },
   "system/amp-plugins/switchboard/worker-closed-gate.test.ts": {
@@ -1018,7 +1062,7 @@
    "source": "repo"
   },
   "system/background-tasks.yaml": {
-   "sha256": "592f423a8349baf308f2fd69cf1cb25e50d2f15de2abb57d2e5c1734acfc66e9",
+   "sha256": "91c957f22ef6f70c776887379bdddd222fc48e11c9f12e59d2ad4761713a3d56",
    "source": "repo"
   },
   "system/behavior-map.md": {
@@ -1254,7 +1298,7 @@
    "source": "repo"
   },
   "system/claude-marketplace/plugins/switchboard/hooks/amp-bridge.ts": {
-   "sha256": "325710d523695792a198c1a0d8e2739f966041f6c72d8e5f3a2030f5d6bcd05a",
+   "sha256": "237032fcad73262584863650246865c5e804327b62f89720e240b23b549f7309",
    "source": "repo"
   },
   "system/claude-marketplace/plugins/switchboard/hooks/claude-in-chrome-guard.py": {
@@ -1270,11 +1314,19 @@
    "source": "repo"
   },
   "system/claude-marketplace/plugins/switchboard/hooks/hooks.json": {
-   "sha256": "b80d8cbfd6ccc0a744cc2331ab45ac24ffee77ac7d57a61c0b158ce924aaef35",
+   "sha256": "ae322ef1b60d1ba77ed1fb75769454d8300c26ebf89d0e3d2c14033a93fde7d6",
    "source": "repo"
   },
   "system/claude-marketplace/plugins/switchboard/hooks/phone-push-gate.ts": {
    "sha256": "6bfa143552680b51d8344d57b63d771e1ba41fd6a92b41703272b483a241383a",
+   "source": "repo"
+  },
+  "system/claude-marketplace/plugins/switchboard/hooks/secrets-gate.ts": {
+   "sha256": "7b154502a3c847873ed7505e7ca0011612d53754a02fa2166598fc55d1f5b1f2",
+   "source": "repo"
+  },
+  "system/claude-marketplace/plugins/switchboard/hooks/skill-copy-gate.ts": {
+   "sha256": "eadc0d9a2da04330265c19c24ef343945568a86a5317280ace0422f77adede27",
    "source": "repo"
   },
   "system/claude-marketplace/plugins/switchboard/hooks/surface-context.py": {
@@ -1286,7 +1338,7 @@
    "source": "repo"
   },
   "system/claude-marketplace/plugins/switchboard/hooks/worker-closed.py": {
-   "sha256": "1466b8db2bd49f8f13198d71993b72c73513109c1c7736c9c81f19a82ef3da70",
+   "sha256": "5986dc67d107a7e1436878b4d038bd9caf0c1fbf3b05bd7411e33382f0428342",
    "source": "repo"
   },
   "system/cmux-helpers.sh": {
@@ -1298,11 +1350,19 @@
    "source": "repo"
   },
   "system/config/claude-skills-manifest.yaml": {
-   "sha256": "edb7c43873401acbfcb4d80a82c9c52cb0c090206a85271992ab0aee3b93f7f4",
+   "sha256": "ee55d26687a86826ad3ebd3b0f8fc2d079d8f093ad9188710d1937c0111d348e",
    "source": "repo"
   },
   "system/config/claude-tab-settings.json": {
-   "sha256": "b8c5e3630e6fd92a485d62354334a7a40ae7e407844805b10f8f3c875b8511d8",
+   "sha256": "4ad29a864e71b68859fe340b6b2154919ac27752bae4dc6bf69913bc5dadc100",
+   "source": "repo"
+  },
+  "system/config/gemini-budget.json": {
+   "sha256": "d39be510150adc1b1c60a94015cf28a4f2aedaa32aaa1a52269ab895d7f3408f",
+   "source": "repo"
+  },
+  "system/config/gemini-worker-policy.toml": {
+   "sha256": "ef2316fd34a60c316be0c0478245442197826b18f5052291873fd037077b5bf4",
    "source": "repo"
   },
   "system/config/priority-channels.example.yaml": {
@@ -1310,7 +1370,7 @@
    "source": "repo"
   },
   "system/config/router.yaml": {
-   "sha256": "dc1ed46c03ff77561c2afd29284b895c868aabd2b1217860f8b58a3d022c5c46",
+   "sha256": "34096177e0d954f1923d9839694b6f16bafca5d2b60e0ae0ad0017eff97825f0",
    "source": "repo"
   },
   "system/config/runtime-adapter-map.yaml": {
@@ -1386,7 +1446,7 @@
    "source": "repo"
   },
   "system/kit/scan_public.py": {
-   "sha256": "223251b45cb6c5b04e6234c74ac19826dbadf5421494c24355ebc56feef85b1d",
+   "sha256": "ffcef336fb47f96eb887b8048fbc5d7d5fdd1aa43c7480e3d0e55a223e08e042",
    "source": "repo"
   },
   "system/kit/test_build_tier.py": {
@@ -1434,11 +1494,11 @@
    "source": "repo"
   },
   "system/prompts/dispatch-core-card.md": {
-   "sha256": "5b38869361d9528b04344008fd48e9bc7c23d18dfe159a3dceefdfd199207029",
+   "sha256": "435dc9d20c4ff01e950dd476cc6c5930050f5628db5917067e2529847e3ef71e",
    "source": "repo"
   },
   "system/prompts/dispatch-core.md": {
-   "sha256": "6e13ad78dd836b558905f9e8a888da82e784408fadebbce432a92a8540e5dd5f",
+   "sha256": "35c5778bfacc57d0f8ef2d4cf674c8dabe4944dcdfacd7ef1dba4e4008ea88ec",
    "source": "repo"
   },
   "system/prompts/external-replies.md": {
@@ -1465,6 +1525,10 @@
    "sha256": "7867ec5cfcf23143b4382e95aef0da77f5bdf55ff1d51db083227ee25cc72abc",
    "source": "repo"
   },
+  "system/scripts/app_push.py": {
+   "sha256": "b128cff493cba04edff6ef395b51ee192661caf30378903d78895044f5b86a20",
+   "source": "repo"
+  },
   "system/scripts/apply-profile.py": {
    "sha256": "a938b456463b0fe1173b28b0a79dc98553964f71afab212bd7b860cb9856bd6b",
    "source": "repo"
@@ -1474,11 +1538,11 @@
    "source": "repo"
   },
   "system/scripts/ask-cos.sh": {
-   "sha256": "c7704688fa1ef1ffc414c98caeb3efa36191e59cd7c211c0a52a7556e7136fe5",
+   "sha256": "4ad10bcfd83079b29aa259722e64b6e2e768b3c629c8fec82cda4d6ec0e9a730",
    "source": "repo"
   },
   "system/scripts/ask_cos.py": {
-   "sha256": "d154fcd1ee53848f57f92fb6c6ae78e6285678a9c9b4860b60e013e20d1d55e4",
+   "sha256": "20cf58e59b7633494e7b89e4ca5c7109b6c247132bcab3a7b06de6d368bd34af",
    "source": "repo"
   },
   "system/scripts/background_task_scheduler.py": {
@@ -1530,7 +1594,7 @@
    "source": "repo"
   },
   "system/scripts/check-state-inventory.py": {
-   "sha256": "7cde58f68454313da83906fead1a2d8ce01a1e181106c091112df74c30d22c06",
+   "sha256": "86cf9b279a3d930611e5e39c07d0dbbcb4523cb511da5f5eacf225ff974cf8a7",
    "source": "repo"
   },
   "system/scripts/check-windows-install.py": {
@@ -1546,7 +1610,7 @@
    "source": "repo"
   },
   "system/scripts/claude_in_chrome_guard.py": {
-   "sha256": "3f564e5e8cf615743ac0c7a711bdb7c208c28abcf04912f56e37d4f6b76a3c04",
+   "sha256": "62a961c19c74d87ad9085ebef3c967379ad98e1889c2d635b4c87b6273d7bf35",
    "source": "repo"
   },
   "system/scripts/claude_session_context.py": {
@@ -1590,11 +1654,11 @@
    "source": "repo"
   },
   "system/scripts/command-center-digest.py": {
-   "sha256": "63567bfe07804105b0d2768bab499dfda4bca8ade2592d718a99acd602d6b275",
+   "sha256": "c6034014b36818e049f659a2d1b72939e67216108ce38cd720785a14a7f670c3",
    "source": "repo"
   },
   "system/scripts/command-center-loop.sh": {
-   "sha256": "612bec9421d66cd0bdb20ef5f113d0fc4418af70d4a674471ca1bd4dd3162a0f",
+   "sha256": "5995e1eece1b90b0051f6902be39d74d5878ca4e9e0ccf325769cc15b4c853d1",
    "source": "repo"
   },
   "system/scripts/command-center-render.py": {
@@ -1642,11 +1706,11 @@
    "source": "repo"
   },
   "system/scripts/cos_phone_push.py": {
-   "sha256": "c729296afd34dda41a251ce28b78b4d61b005f547379024b6aea96c756c631cb",
+   "sha256": "0c37af5520f03916c4103d692b24542a13542bfbce8d7f5f4a49f0d0c03f984f",
    "source": "repo"
   },
   "system/scripts/cos_review_actions.py": {
-   "sha256": "916f6a1d174d2bb86d320c56de6b3c2c4f391d64fd600916ff739fdbd2f19d5b",
+   "sha256": "6e3981234ba78f18a1794f0e56961425264a0bf2593f9b0cdb51717f70599513",
    "source": "repo"
   },
   "system/scripts/cos_review_ask_ledger.py": {
@@ -1665,8 +1729,16 @@
    "sha256": "5203a9b65a0fdcfccc3e60c49acacaa211fb2a39476b6ab4649ea61ec2b648bd",
    "source": "repo"
   },
+  "system/scripts/cos_stuck_watch.py": {
+   "sha256": "a81bc6bd04d648d3af9e4e21fe3c0f69a352091e7af78d744e8c2d82355a14a3",
+   "source": "repo"
+  },
   "system/scripts/dispatch.py": {
-   "sha256": "bed159bf7388d7923fd102b455cc8223431e982cfe4069faefcc98ea3b4caaa5",
+   "sha256": "960af9cce0b4e32a229095e5f40013665b169e7821a5bd537b2fdd5f8a738d0e",
+   "source": "repo"
+  },
+  "system/scripts/dispatch_hold.py": {
+   "sha256": "6fdff0045864640c38f013597f4f66946afac9d39ce5b4aa50ac183bd5139473",
    "source": "repo"
   },
   "system/scripts/downloads_handoff.py": {
@@ -1677,12 +1749,16 @@
    "sha256": "16d92d18b078aa59af08370661ae8942013ea7280810d609c4c5cb25836d93de",
    "source": "repo"
   },
+  "system/scripts/dropbox_drift.py": {
+   "sha256": "71a4bf1b3806c46e9be19cba998b8653db504c996a85c0035cedda89ef7da25e",
+   "source": "repo"
+  },
   "system/scripts/dropbox_hardlinks.py": {
    "sha256": "3b9016f07b14775abaa25bd85d440f344e3cbe811949c723571d29047c4ecdf7",
    "source": "repo"
   },
   "system/scripts/emit-workspace-update.py": {
-   "sha256": "e0e6d9286ac93fec27da08109942b51b5dd4926c1e8f94f3f01485cdf692878a",
+   "sha256": "3b2d208e0466cb76d53c29538a41b2c329e12e46cd648a6705c9a721d2346e83",
    "source": "repo"
   },
   "system/scripts/end-of-day-close.sh": {
@@ -1705,6 +1781,14 @@
    "sha256": "6f3698a195257ff394c5e3db842632014107926ba82caeae2d06a8d7e1f1a0d7",
    "source": "repo"
   },
+  "system/scripts/fixtures/inbox-demo-feed.json": {
+   "sha256": "3141ced80a50e474d26d5e39c1025c566ac15f8ac7eb0bce5ffdb55200fae957",
+   "source": "repo"
+  },
+  "system/scripts/fixtures/inbox-demo-ledger.json": {
+   "sha256": "1d7273c9429e02cb317f0b2f202a46fb5ac7d6946517f5ced3edf8be91997610",
+   "source": "repo"
+  },
   "system/scripts/fixtures/permission_relay_tall_command.json": {
    "sha256": "4d50aadf44b2a0938501aeb144d842a7e907f2f44a1fa925aa633eaa5966cd13",
    "source": "repo"
@@ -1715,6 +1799,18 @@
   },
   "system/scripts/flock_compat.py": {
    "sha256": "c604d2140a833d802c242f10a5b39272f341ab551c879b76e7650eb435cbf93a",
+   "source": "repo"
+  },
+  "system/scripts/force_push_grant.py": {
+   "sha256": "fe4c8b924154a762d3e4b09a01cb4a5c5ec6f5dc71a814f8bffccf7e0e60424b",
+   "source": "repo"
+  },
+  "system/scripts/gemini-run.sh": {
+   "sha256": "112985f3005d1168eadc4b534795c474b910366c80404aa277b905b0ee6710ac",
+   "source": "repo"
+  },
+  "system/scripts/gemini_budget.py": {
+   "sha256": "5e6c8279481c851000858587a8932d21b233137d9a137b9d208398db8fbd1cf6",
    "source": "repo"
   },
   "system/scripts/generate-claude-agents.py": {
@@ -1749,6 +1845,18 @@
    "sha256": "03d416ac409d975d22d4c00c074451f96cc02ba3e190e6ceeef9eae3e9d36bde",
    "source": "repo"
   },
+  "system/scripts/inbox.py": {
+   "sha256": "6bdfbb1dc2f67741e31d442953f714d3efd8a5cdc3ad8d0500d7e2184048d048",
+   "source": "repo"
+  },
+  "system/scripts/inbox_closure.py": {
+   "sha256": "af200018f07d9707924c2d19f7ed64191838fd48221fb4706c4742f02c32dd41",
+   "source": "repo"
+  },
+  "system/scripts/inbox_server.py": {
+   "sha256": "22c99927a7aedbcbd2fcec2d536cfc0fe1a53f8c0f521d66f3334fe5ab321ee9",
+   "source": "repo"
+  },
   "system/scripts/install-all.sh": {
    "sha256": "1dddfaf8cad564799816eb57c407f82b6192685b7d5aff8f5032c84900708b5e",
    "source": "repo"
@@ -1762,7 +1870,7 @@
    "source": "repo"
   },
   "system/scripts/install-claude-skills.py": {
-   "sha256": "19ee39eaf0061c1b981121001e1f42dbe234bed96f57633f9abcaa10c4bf2208",
+   "sha256": "a209054cb273b7e4d1135f43e25dd6bfffdd1d8366f966f0d3e2cc18f361bf69",
    "source": "repo"
   },
   "system/scripts/install-cmux-sidebar.sh": {
@@ -1810,7 +1918,7 @@
    "source": "repo"
   },
   "system/scripts/lib/cmux-inject-guard.sh": {
-   "sha256": "5ce44ef173cd41eea3095aef5cb1457597073fe404bda5fd5f54a8d29fe609eb",
+   "sha256": "9a99d2cf0eac60c0eaf8b7006adcee7de619f10180b7f3cf06419550e3d2000f",
    "source": "repo"
   },
   "system/scripts/lib/comms-triage.sh": {
@@ -1858,7 +1966,11 @@
    "source": "repo"
   },
   "system/scripts/local_backup.py": {
-   "sha256": "365d8668d90c9e40266b9d69910087e4d1380edf4c4d1609b07e5b38de300210",
+   "sha256": "246babc03ed63f2d20119a8c58f45ec3f0b1df62aa3c3bede914c2e6b71fe3a9",
+   "source": "repo"
+  },
+  "system/scripts/low_risk_secrets.py": {
+   "sha256": "7281920089d1bee528eeb30bae226671c235ef897d030b09e5a4c28f430abccc",
    "source": "repo"
   },
   "system/scripts/machine_role.py": {
@@ -1886,11 +1998,11 @@
    "source": "repo"
   },
   "system/scripts/mux/cmux-shim.py": {
-   "sha256": "0d0c24872c15fb1669294300a5fa6663792333147612214af797cd9f189d3171",
+   "sha256": "e23acfffff7eb376fbe4b175f6cf0efb1d6c42ab4dda4e014a61ad5cf012b496",
    "source": "repo"
   },
   "system/scripts/mux/note-links.py": {
-   "sha256": "427018e6efe5a6a49a0184bb17062c98d345d85c0548b46967cb0ca652a6f4d5",
+   "sha256": "19e3d10df6b5b0c2f9939b277fc5eb38d2970dd3c731a0a20b358c626c327473",
    "source": "repo"
   },
   "system/scripts/mux/switchboard-board.py": {
@@ -1906,7 +2018,7 @@
    "source": "repo"
   },
   "system/scripts/next-up-digest.py": {
-   "sha256": "f0de0d42d8742c9e26d2e5ce851590fdb6fa6bad87c3f467bbae14fc067c1f9d",
+   "sha256": "1fd480c95cd84109175bb59e97228fa2bfe1be392d1f163f359ee73337cb1710",
    "source": "repo"
   },
   "system/scripts/next-up-waiter.sh": {
@@ -1922,11 +2034,11 @@
    "source": "repo"
   },
   "system/scripts/owner_action_capture.py": {
-   "sha256": "0a48db8635e278a16e86d39d89c4712c03030469077bab5743b60179bdc3e884",
+   "sha256": "669232aa5580490b22d1e9c62fcb722e8c59dbbcddd060f389234299667e110a",
    "source": "repo"
   },
   "system/scripts/owner_browser.py": {
-   "sha256": "f66f56d2334d9d00df1822a9f48d4090123db66f505290e46221ea13b5c66d1e",
+   "sha256": "500e91fd015a61977856b29f1c057cb614687f3967d3f0109fb1d7bdfb9ff67d",
    "source": "repo"
   },
   "system/scripts/owner_browser_live_check.py": {
@@ -1934,7 +2046,11 @@
    "source": "repo"
   },
   "system/scripts/owner_tabs.py": {
-   "sha256": "d535986884da5dd44a4ad22558e15a89f406a1ca1176d8bac2b5fb579555a81e",
+   "sha256": "0408b2c4dd7267e1ac3381a431ef00009be7a92acb5b7c6a414e772ac0eb26a9",
+   "source": "repo"
+  },
+  "system/scripts/owner_time.py": {
+   "sha256": "b8b3e146322d6e532e315552142b0695980134f5264f5da5db8402421d4169d0",
    "source": "repo"
   },
   "system/scripts/pending-calendar-invites.py": {
@@ -1945,12 +2061,20 @@
    "sha256": "c987c91c4093e7c03b3404fee4f2d330fb8d437aed8c122da9f804627f0bd532",
    "source": "repo"
   },
+  "system/scripts/people_maintenance.py": {
+   "sha256": "647951e9fbce1b74ac59d21f88bfb1f395836cba6bfb57d7e6d7359d21617332",
+   "source": "repo"
+  },
   "system/scripts/permission_case.py": {
    "sha256": "794b51c4f84d295baa571921adae1c455eb024950c9a41deac0e74e237eded7a",
    "source": "repo"
   },
   "system/scripts/permission_relay.py": {
-   "sha256": "c1ad18025a4df37ba7d2429880cc1183745ce07424c946bb957a46f48be50d75",
+   "sha256": "fd5e12e3a2870eac11479e8103ec08656ae0e0eebdc4663054a65fdf85b81215",
+   "source": "repo"
+  },
+  "system/scripts/phone_console.py": {
+   "sha256": "e0f24d20ecfa24f5380db34c49ff2d02ab3a4eb204b2359e7725449e78b36c5e",
    "source": "repo"
   },
   "system/scripts/pick-workstream-emoji.py": {
@@ -1962,7 +2086,7 @@
    "source": "repo"
   },
   "system/scripts/private_identifiers.py": {
-   "sha256": "817e82c3dda08c933e8e8e6b7d60f3ac644bdbec727c19903cc13965ddb92ac1",
+   "sha256": "bb6c99e9caeab3a916451f557a16f9120f1a0a459266fe7fbb1037045f7ce64b",
    "source": "repo"
   },
   "system/scripts/private_workstreams.py": {
@@ -1982,7 +2106,7 @@
    "source": "repo"
   },
   "system/scripts/publish-running-tasks-status.sh": {
-   "sha256": "c72dd9255451e1397af08c477f7c9cefed69617a4fb7e64ead2b96a1f2bf503b",
+   "sha256": "2c2f8a617c348985b6d9c96defabe063b05e4559e84934d2b1b8c5b2f9f8e74f",
    "source": "repo"
   },
   "system/scripts/publish-switchboard-status.sh": {
@@ -1991,6 +2115,10 @@
   },
   "system/scripts/publish-workspace-status.sh": {
    "sha256": "467a4721bc042b3912fe55d32e014837e1f79eb50478799761817d8fd31d2083",
+   "source": "repo"
+  },
+  "system/scripts/py_floor_check.py": {
+   "sha256": "fd1c1535e732186d81634fd093f038ae270ba7b9559f6393fdbce8ddc4e18f75",
    "source": "repo"
   },
   "system/scripts/query-knowledge.py": {
@@ -2030,7 +2158,7 @@
    "source": "repo"
   },
   "system/scripts/report-to-cos.sh": {
-   "sha256": "4151fe14c0829e5e4636ec5d8babf95e58aed891f66b3a8ef84211885d94acf0",
+   "sha256": "17fa18c06777e6a947aead411ba85eea59734390a3abd69e58f471374489282b",
    "source": "repo"
   },
   "system/scripts/report-waiter.sh": {
@@ -2054,7 +2182,7 @@
    "source": "repo"
   },
   "system/scripts/review_surface.py": {
-   "sha256": "ab79d420b3e383200767e91cc073ede0639d8b3bc32ec8ca118e76664569cf38",
+   "sha256": "e97b4e12e7ff32a09df9bdf64ffaaae74d12036bab73babc59022695b9805561",
    "source": "repo"
   },
   "system/scripts/rotate-cos-thread.sh": {
@@ -2074,7 +2202,7 @@
    "source": "repo"
   },
   "system/scripts/router-dispatch.sh": {
-   "sha256": "f412ca53e5e1941a6f8fce261010b32b9912ff81b620e86528ff87b465cea0d5",
+   "sha256": "d8114e4d7d6b3d8b852a50345cde117a6451cc855b3c02b95336e283f7cc7da6",
    "source": "repo"
   },
   "system/scripts/router-self-close.sh": {
@@ -2082,7 +2210,7 @@
    "source": "repo"
   },
   "system/scripts/run-background-tasks.sh": {
-   "sha256": "819e7806c47b807ca2459f638b9523dfd74fcdb60f1cabd8acd11f771a6c1f02",
+   "sha256": "9beb29d137c244df02adc79ae369648f4ff51491836bb6148eeeb06e6ecf2b19",
    "source": "repo"
   },
   "system/scripts/run-debounced-plugin.py": {
@@ -2094,11 +2222,11 @@
    "source": "repo"
   },
   "system/scripts/running-task-state.py": {
-   "sha256": "7975e4ae1269bf79e0b01f35806c8ef5c08d11d475096bea53eae2e37dffe261",
+   "sha256": "509e55bd9c1b0b2f85e498d6da37fe4e78a85f018748360821ea9d4cd7eb434a",
    "source": "repo"
   },
   "system/scripts/running_tasks_badge.py": {
-   "sha256": "e840473cd7f8d0f98b119b4f7516d050e29c51369c6e93926315331d8ccb8af0",
+   "sha256": "b784962c2aa9a9f8afb1e5b1410a5902ab091fa454518ba6563dfd3e3eb21e83",
    "source": "repo"
   },
   "system/scripts/scheduled-job-dispatch.py": {
@@ -2106,7 +2234,7 @@
    "source": "repo"
   },
   "system/scripts/scheduled_jobs.py": {
-   "sha256": "eedc3af6998de49693d8c1a91963f9b277dcccc54b036d325526912b44a4a4cf",
+   "sha256": "a5d55cfe5c28d2a458dc19fafe74a184e823c3434ba3ea475f3c0773fda5eb20",
    "source": "repo"
   },
   "system/scripts/scoped_test_env.py": {
@@ -2170,7 +2298,7 @@
    "source": "repo"
   },
   "system/scripts/switchboard-headless-agent.sh": {
-   "sha256": "f817a7d376e4385756c9d8bd3db91646b6aa5f8dc1d19e3e3c17f8d8be879cea",
+   "sha256": "b6337c5bbe171df978694c7376484235afe77c2c1f9c40929d2e3942eaca2624",
    "source": "repo"
   },
   "system/scripts/switchboard-trash.py": {
@@ -2190,7 +2318,7 @@
    "source": "repo"
   },
   "system/scripts/sync-skills.py": {
-   "sha256": "2d53c77f2420ae7f0826714982d578a36552210f15b49e1d1c9033f4c6908cb1",
+   "sha256": "3beee87089c40b9c0ff4b486865303adaa2fdb04bfc530d008fcd5bc6b99af22",
    "source": "repo"
   },
   "system/scripts/system_owners.py": {
@@ -2261,12 +2389,16 @@
    "sha256": "9e1124dfd07bb1b29fba0bb04c30b35b3978473931f203a1d5344342b9039e2e",
    "source": "repo"
   },
+  "system/scripts/test_app_push.py": {
+   "sha256": "b45e6368a7919b50ec84ca5f916866c7b3a2284a81234d26cb30416c7c203607",
+   "source": "repo"
+  },
   "system/scripts/test_archived_context_writes.py": {
    "sha256": "88444b03326da85e0037d94ba361f571ecb692af49b047eb243947926169045a",
    "source": "repo"
   },
   "system/scripts/test_ask_cos.py": {
-   "sha256": "cfa1e8892ff247cf1526374dae5801d91886cd7998ac9d2fb8d8422369e42d07",
+   "sha256": "ad51f64c56832afa90d48e130d9d720c7ef7083784689ca30d9f2e89c963e0af",
    "source": "repo"
   },
   "system/scripts/test_background_open.py": {
@@ -2290,7 +2422,7 @@
    "source": "repo"
   },
   "system/scripts/test_check_state_inventory.py": {
-   "sha256": "78a16e488ef139445ec1f0885bf9acbc13948635c4d3cc9d00a5b0aab17548b7",
+   "sha256": "b123323ef941d377df243deab5fbc38ee286a9081b3af15b1a7244ea2782d8de",
    "source": "repo"
   },
   "system/scripts/test_check_windows_install.py": {
@@ -2298,7 +2430,7 @@
    "source": "repo"
   },
   "system/scripts/test_claude_in_chrome_guard.py": {
-   "sha256": "52adf60b457db33665786742779cabb89c8f1ebd0148c8761a68f56778fdc9fb",
+   "sha256": "344cc174c0d36d5e644855d8589344c393e08af71928064dda7610d5dbbed02c",
    "source": "repo"
   },
   "system/scripts/test_cmux_close_recovery.py": {
@@ -2314,7 +2446,7 @@
    "source": "repo"
   },
   "system/scripts/test_cmux_shim.py": {
-   "sha256": "83cb3fa79ea73ad1d91cdf8638dbc550e40976481fd848d27a308a7312f4260e",
+   "sha256": "944a40d2478954ff794121f924882ad94c324f892133f7cda2399bd6054ce597",
    "source": "repo"
   },
   "system/scripts/test_cmux_wrapper_pathconv.py": {
@@ -2323,6 +2455,10 @@
   },
   "system/scripts/test_command_center_action_wmux.py": {
    "sha256": "06ba5b265bf43b840b961c14aa8f897e51c2780243834f15f908dc53c3d999d6",
+   "source": "repo"
+  },
+  "system/scripts/test_command_center_watchdog.py": {
+   "sha256": "15b38fe0569e60816733fbfde5fda8a3aa5634f3f3ef67c98dac49c007d92893",
    "source": "repo"
   },
   "system/scripts/test_comms_triage_setting.py": {
@@ -2350,11 +2486,19 @@
    "source": "repo"
   },
   "system/scripts/test_cos_phone_push.py": {
-   "sha256": "c5af089fdb4a2a589a6978d6a60f9002521b5cce711c71b7fc452e9be3857e66",
+   "sha256": "9146ef0cfdf22c8a6b719219fdb1cffd6e31776be91fa389b77bd29d8727cdcc",
    "source": "repo"
   },
   "system/scripts/test_cos_show_draft.py": {
    "sha256": "d58423ae0379a95c56f6833762719ee17e2fddfa50147e8e325aa7a7ff68d76a",
+   "source": "repo"
+  },
+  "system/scripts/test_cos_stuck_watch.py": {
+   "sha256": "5e7710155e58c09ae0f8d0afd92d404c470b71e070bc94e9d69542e4ba8dc33e",
+   "source": "repo"
+  },
+  "system/scripts/test_credential_write_guard.py": {
+   "sha256": "23406fafe0b9c026a35320818d02829beaec3f5abbf369b54d5ea8a9b9e46222",
    "source": "repo"
   },
   "system/scripts/test_digest_stale_alarm.py": {
@@ -2362,7 +2506,11 @@
    "source": "repo"
   },
   "system/scripts/test_dispatch.py": {
-   "sha256": "7acbf82af00ddf4b8f18a4fca4795da62b42e6eb22fa97cf0399ca7fb7a27c83",
+   "sha256": "926c26b086487732dd03bcd4691a9d7e8fbf9d185c644716631a40115935b30a",
+   "source": "repo"
+  },
+  "system/scripts/test_dispatch_hold.py": {
+   "sha256": "28d3f746795b8bd7cbb5882c36f36d0216b37419014edd29fb3852e241dc7538",
    "source": "repo"
   },
   "system/scripts/test_dispatch_lock_unlink.py": {
@@ -2377,12 +2525,16 @@
    "sha256": "de0e4e34f63120fba9f54eb05d8d4956227079ade8f7fc6cde632caf61213763",
    "source": "repo"
   },
+  "system/scripts/test_dropbox_drift.py": {
+   "sha256": "d653a7007d795109be5ef96ac02835f42615480e1025112112749d7b67068baa",
+   "source": "repo"
+  },
   "system/scripts/test_dropbox_hardlink_guard.py": {
    "sha256": "7d5f327ef5dc653e007d534e0e91011c5292226d9e2a1a19ee532c7db64bf5c2",
    "source": "repo"
   },
   "system/scripts/test_emit_workspace_update_close.py": {
-   "sha256": "34d01fda3c4386a49a3aca026ee74e0daeee91e28818390b8457a5d61528a9d5",
+   "sha256": "427f78c8cb5c4231bca15b524db8200b442d0c74d61f8142d48e6011d7db802d",
    "source": "repo"
   },
   "system/scripts/test_filing_promise.py": {
@@ -2393,12 +2545,44 @@
    "sha256": "dfcf22e4e43bd2617764e44139afd2c430882bd9d3290b0f18d76ba9fa421091",
    "source": "repo"
   },
+  "system/scripts/test_force_push_guard.py": {
+   "sha256": "ff6719434259f64dcd122113f1910118a48a03a1e65e42a416dacb1bd0295021",
+   "source": "repo"
+  },
+  "system/scripts/test_gemini_budget.py": {
+   "sha256": "28bf958bfd5b502f8d8813df2b618b5ba147f095232fd480cf8639878e9370d6",
+   "source": "repo"
+  },
+  "system/scripts/test_gemini_key_guard.py": {
+   "sha256": "1f3b7b770b64e5aa74952139e65d3ec1f17f177167ffececb6f6b3c8bcab4202",
+   "source": "repo"
+  },
+  "system/scripts/test_gemini_run.py": {
+   "sha256": "0c8be047f5b7604cca83c0bdf01bac7b75832001407bb835f02711bffcf9045b",
+   "source": "repo"
+  },
   "system/scripts/test_gmail_send_guard.py": {
    "sha256": "c12d5c550fdf9f9ec624c709d34738b6b4c3ea04a83b6af71dc5afe5d990206f",
    "source": "repo"
   },
+  "system/scripts/test_guardrail_live_probe.py": {
+   "sha256": "3cb73dc8d4b1bcf193fb2369997ab92436daea476ddeb6ca24cf77dbdd362ed2",
+   "source": "repo"
+  },
+  "system/scripts/test_headless_agent_stdin.py": {
+   "sha256": "bec67d178a07ebd59fca62b47feeb28237e76cdf1c8baac76c93ea45acd6de3b",
+   "source": "repo"
+  },
   "system/scripts/test_image_compare.py": {
    "sha256": "cfbeebf23db53146953ec51bef464aa475bea6cda1a7a6433e407ca56f34da7b",
+   "source": "repo"
+  },
+  "system/scripts/test_inbox.py": {
+   "sha256": "5c86dab6eb54791a13b2cfe776e7bf4999239791e7e01d76df652edac7d1b94a",
+   "source": "repo"
+  },
+  "system/scripts/test_inject_guard_labelled_rule.py": {
+   "sha256": "5425cf244180237f3b64a4a501e0a9ecba6530445986df3f9e60a061f8fbc985",
    "source": "repo"
   },
   "system/scripts/test_inject_guard_own_paste.py": {
@@ -2410,7 +2594,7 @@
    "source": "repo"
   },
   "system/scripts/test_install_claude_skills.py": {
-   "sha256": "0221aa3533deb28d65c0504711db16d176c0d2c97b0076ad2b1e66025e81f351",
+   "sha256": "75340985cd24728683929d862fc075489a47af49ca49f6e14f170b1a09bd454d",
    "source": "repo"
   },
   "system/scripts/test_issue_log_numbers.py": {
@@ -2433,12 +2617,20 @@
    "sha256": "8ffd3cafc11acdff5019b5b916c0f7f353675bab843c935b54a6c3835556987e",
    "source": "repo"
   },
+  "system/scripts/test_live_note_links.py": {
+   "sha256": "2da1cc99d3c0e0b9c87c7d2035f6d05241758a317b42a6867939eabb015fb9b5",
+   "source": "repo"
+  },
   "system/scripts/test_local_backup.py": {
-   "sha256": "7e74f176cc47d21acbe4f8c01b38ee5ad007fb564cbfcac5647161e4d6111280",
+   "sha256": "c2f584ea391ca21dd4541aeec8d0a48a1affc2cdcbe3379843842895ae2706e1",
    "source": "repo"
   },
   "system/scripts/test_lock_helper_no_root.py": {
    "sha256": "3232c96bc5d62ebaddf14688153c81f18afbb1bf2d4e0b1fb2c11feb2486784f",
+   "source": "repo"
+  },
+  "system/scripts/test_low_risk_secrets.py": {
+   "sha256": "336ac6181fe204d4240f4dc3f8f3874d904c958b24ca78b2fa4da5d6b7cfb703",
    "source": "repo"
   },
   "system/scripts/test_machine_role.py": {
@@ -2466,7 +2658,7 @@
    "source": "repo"
   },
   "system/scripts/test_note_links.py": {
-   "sha256": "065c53035dc4b5b8d8cda9a92c4e4c4fb55b0d3e4b33b3518348950fa81fcb2c",
+   "sha256": "976a5bbda2223496571a400d93df1df0bbb90f445655eef4c90b2a3fddd5fc89",
    "source": "repo"
   },
   "system/scripts/test_obsidian_compare_notes.py": {
@@ -2478,23 +2670,39 @@
    "source": "repo"
   },
   "system/scripts/test_organize_execute_guard.py": {
-   "sha256": "4a65610514253cb57fb7ce244db4a561f1eb2d3a71dfc7870a887be00eeef755",
+   "sha256": "cd24d353bd562c55b754df34d473d2717b2681c9c5d7a109f50b358bff2994bb",
    "source": "repo"
   },
   "system/scripts/test_owner_action_capture.py": {
-   "sha256": "76dc00f70b976cd92525207219d2424c17e609bf9daf9cac9cbc4b224834ebba",
+   "sha256": "23775a8ac8b1aa0178eb57aecc41195e4b41f9eda9e02188ca270c08a3bd6c9c",
+   "source": "repo"
+  },
+  "system/scripts/test_owner_answer_guard.py": {
+   "sha256": "d909abd077eb26d01857ee60d231705eb508522dd9455e0e7d395481a7301c21",
    "source": "repo"
   },
   "system/scripts/test_owner_browser.py": {
-   "sha256": "f0e312582995705949f17e920f77ec554b340acce64184dc08fbb1e1988e52db",
+   "sha256": "34c858d83f66c65f87a7a990a850829599d1b7216d0f43aed4b072deaf1880b2",
+   "source": "repo"
+  },
+  "system/scripts/test_owner_tabs_cos_session.py": {
+   "sha256": "614ae997b27de2e7e8db4d0be3e8d82d45479e0b314d8182030ca91c0c2573fa",
    "source": "repo"
   },
   "system/scripts/test_owner_tabs_screen_agent.py": {
    "sha256": "96a3a7973d1bd686e0505f889136215fa524d9ad29785ae0ea5384b2c85ac866",
    "source": "repo"
   },
+  "system/scripts/test_owner_time.py": {
+   "sha256": "e3bff2b70211c933543a8498b19d1f7a3778138b7c496aa28457615aef9bdc18",
+   "source": "repo"
+  },
   "system/scripts/test_permission_relay.py": {
-   "sha256": "5b06f37371f06332a317c367a38ffefd38f628f827ca293ba58c167028bea8a2",
+   "sha256": "88da9cbbf06b5dee44558431a02a8cde9b922a62fac6523fb72ffccd4a9a33e9",
+   "source": "repo"
+  },
+  "system/scripts/test_phone_console.py": {
+   "sha256": "4888200b76c9da89836e294c062b2198abbf835ff8d43405e1ead73766bcfc26",
    "source": "repo"
   },
   "system/scripts/test_portable_date.py": {
@@ -2505,12 +2713,20 @@
    "sha256": "932c0ae10938f7d540ef66f025cf2a910ab72c93d3e307de4a974f7529f9e0c0",
    "source": "repo"
   },
+  "system/scripts/test_powershell_guard_parity.py": {
+   "sha256": "3605bb1204be51876c89fece50d929cf42a63d0f25be3a41b76f2617c9aee381",
+   "source": "repo"
+  },
   "system/scripts/test_private_identifiers.py": {
    "sha256": "3b8007bcf764a40ca264cad25681b6b4ce574634a49baabcc208ecccea191990",
    "source": "repo"
   },
   "system/scripts/test_process_starts.py": {
    "sha256": "2f0c6c8790ee83d48a20466d36d8048247e5074c6ab4d7f1695beeb411780ea5",
+   "source": "repo"
+  },
+  "system/scripts/test_py_floor_check.py": {
+   "sha256": "a8564649fed2f1f64701c5bfba2f9bb0dec7a69bbd453f9fa99933f0337f79ef",
    "source": "repo"
   },
   "system/scripts/test_queue_real_next_step.py": {
@@ -2541,8 +2757,16 @@
    "sha256": "423539258479b6483a84236677a69e2bff8c485991c90c9e49e8976f69ead68a",
    "source": "repo"
   },
+  "system/scripts/test_report_rerun_success.py": {
+   "sha256": "193314bb6542764ba5ac3699628221dac4d21390508bdc621b4091236678d58e",
+   "source": "repo"
+  },
   "system/scripts/test_report_settlement.py": {
    "sha256": "c98df5c7376a5b9807a22eb8d86e8c37ae88b238907c16dccdc3252200e6eca0",
+   "source": "repo"
+  },
+  "system/scripts/test_report_tab_binding.py": {
+   "sha256": "0e1bbb41b03f44526df9ceb9bc3f8f6fad584b177ea6071062d7975f2aeb09bd",
    "source": "repo"
   },
   "system/scripts/test_restart_cos.py": {
@@ -2558,7 +2782,7 @@
    "source": "repo"
   },
   "system/scripts/test_router_dispatch_delivery.py": {
-   "sha256": "46ff85b97a0c92f2f58ce86f73bb7080444195de5a86da575a1458852d41f81b",
+   "sha256": "e4689ebe77ded0f39c56e1aa8c287c036883e70d195425b45f44acc5511b9641",
    "source": "repo"
   },
   "system/scripts/test_run_debounced_plugin.py": {
@@ -2566,7 +2790,7 @@
    "source": "repo"
   },
   "system/scripts/test_running_task_ledger.py": {
-   "sha256": "706035f8503e73afd55fa1287e7f2f5ff5efb86606d6cedc4a79a0bab2585d9f",
+   "sha256": "094a31dba7787448bd39918a9db638f6ffc15b30c43626c0c2fa7bcad31a438e",
    "source": "repo"
   },
   "system/scripts/test_scheduled_jobs.py": {
@@ -2578,7 +2802,7 @@
    "source": "repo"
   },
   "system/scripts/test_sensitive_read_guard.py": {
-   "sha256": "77e87aa043825952b228a801ba03def13018af3769e487874b5dc97f5086a755",
+   "sha256": "20abeee369a9c05c77d09e5720c6c8208d4dbcb36630d3e99c7816aa58bd2d41",
    "source": "repo"
   },
   "system/scripts/test_shared_state_link_hygiene.py": {
@@ -2625,6 +2849,10 @@
    "sha256": "925e9516589425957498c033778863617b6cd55a4dbe590ec81f77c2bf376177",
    "source": "repo"
   },
+  "system/scripts/test_task_run.py": {
+   "sha256": "531b055a818d091b2666428cdbecdf93f66a4b8cc1f0b69e8284007525ce57e3",
+   "source": "repo"
+  },
   "system/scripts/test_thread_pointer.py": {
    "sha256": "1c46a3438cb6096a82863e6fd160de915fe3357ad59d541bc904f0732699b9a1",
    "source": "repo"
@@ -2666,7 +2894,7 @@
    "source": "repo"
   },
   "system/scripts/test_windows_process_rate.py": {
-   "sha256": "ce2b7ab2ea8f03982081730a5ba65617f40bf3d5a9660038bd01f67f0933a63a",
+   "sha256": "54808ea8f4d6a35458cce98f35d23f090f1313f23e55a3629a33a3eee652dd2c",
    "source": "repo"
   },
   "system/scripts/test_winlink_relink.py": {
@@ -2678,19 +2906,19 @@
    "source": "repo"
   },
   "system/scripts/test_worker_closed.py": {
-   "sha256": "0393c18bf5970917afe606295f54ee8c0e7cb54564db5663b736ccc5d50fa936",
+   "sha256": "cfce4498689a4ecf8251aaa84b1c13933add8f3a66f6f05c54f9ef6b2d15905e",
    "source": "repo"
   },
   "system/scripts/test_workstream_archive.py": {
-   "sha256": "8bf3fcf19d6f7049398c6a4cddd161860b5c128fbbf0fc0b396200daac0894b4",
+   "sha256": "0c93e8240cb19f70cc43ff41db1566fa89f8d7e73a56e697b424281fa325c94d",
    "source": "repo"
   },
   "system/scripts/turn_wait.py": {
-   "sha256": "fcfc7033cab9f0a957ddbac84d878e69f99835b3e14fb5801f819574108c5dd9",
+   "sha256": "405199a83de2cc7c708b89fd991109e0231b7447688a1ee7f7ff1617a8be58bf",
    "source": "repo"
   },
   "system/scripts/usage_limits.py": {
-   "sha256": "d4295cfc89b115943548aba73a4e376f335a9d3a790a3168d53188408cbc794a",
+   "sha256": "5a04e01e43c4e719d00d2a1f2cd34448c45b741c0c6403b22ec60265b39d7328",
    "source": "repo"
   },
   "system/scripts/verify-asks.py": {
@@ -2730,7 +2958,7 @@
    "source": "repo"
   },
   "system/scripts/workstream_archive.py": {
-   "sha256": "d03cc465a1f252171772f657a46d6cbf4c0c33f5c0c1358fc1108a37015ed3b7",
+   "sha256": "26455ec9146f2fd9e90814bebc3b6c9c3bddaaee5ed80c363a7bdf3cd0bee28d",
    "source": "repo"
   },
   "system/scripts/workstream_metadata.py": {
@@ -4470,11 +4698,11 @@
    "source": "repo"
   },
   "system/vendor/skills/taste-skill/SKILL.md": {
-   "sha256": "0e6153462fc7ef7c62b4de78999b4513ced1cbe76b57ceb0eeddd021f7f597f0",
+   "sha256": "daf740b9506f0669c610da0c1bd967c41e7e0a17a0215cea3b2e1fd8b5530c06",
    "source": "repo"
   },
   "system/vendor/skills/taste-skill/SOURCE.md": {
-   "sha256": "c27a087359a5985d700fa42a085b4288853a258e17fd0bc872bf97ba0b551124",
+   "sha256": "3ac5e666ec8fe5c03a9341388888b3b40fcc913fbac694426f529073094d4275",
    "source": "repo"
   },
   "system/vendor/skills/taste-skill/assets/app.css": {
@@ -4602,7 +4830,7 @@
    "source": "repo"
   },
   "system/vendor/skills/taste-skill/scripts/lib/cdp.mjs": {
-   "sha256": "320fb75c6454a97b88458e5c33559a1188042aa0041bd5eff53455900236c88a",
+   "sha256": "861cf6f84bb0628e7ce8a62ddf2da6bf2800f07d58a76e133ad49cb514061bfd",
    "source": "repo"
   },
   "system/vendor/skills/taste-skill/scripts/lib/inspection-files.mjs": {
@@ -4858,7 +5086,7 @@
    "source": "repo"
   },
   "system/windows/README.md": {
-   "sha256": "edbd69a579f4a0fb99c8da20e9166356e1697c53c485a12adfb2b97f7b15f056",
+   "sha256": "8e14447db1049b71be6af85ee8e441a73e71f1e02feafb4c9a9ea59335d824de",
    "source": "repo"
   },
   "system/windows/amp-obsidian-editor.ps1": {
@@ -4898,7 +5126,7 @@
    "source": "repo"
   },
   "system/windows/register-scheduled-tasks.ps1": {
-   "sha256": "718123664185c2db92c87e6762b75a337ff5ade74b9ffa5df58a2665ce931417",
+   "sha256": "651bbb070a5a79ec7878f4cf5019f77ddf6dc762dfba7b4d715846439cd467e7",
    "source": "repo"
   },
   "system/windows/seed-session.ps1": {
@@ -4907,6 +5135,10 @@
   },
   "system/windows/switchboard-env.sh": {
    "sha256": "fde5fd2088496623e631cd990f255dab46db3290a0b7f10bdfad46355879c2db",
+   "source": "repo"
+  },
+  "system/windows/task-run.sh": {
+   "sha256": "817567be9f5796cf029983c8eedd5473f955e66b2ed6ce44a65416db25ca2dd1",
    "source": "repo"
   },
   "system/windows/wmux-look.json": {

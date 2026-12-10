@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import importlib.util
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -145,6 +147,113 @@ find_workspace_ref_for_source_key_in_listing() {
         self.assertFalse(self.gone("  workspace:7  example-alpha\n* workspace:9  CoS"))
         self.assertFalse(self.gone("  workspace:7  Example Alpha renamed"))
         self.assertFalse(self.gone("", fail=True))
+
+
+class OwnerCloseStaysFastTest(unittest.TestCase):
+    """A large workstream's done close ran past CoS's 300 s timeout. The sidebar
+    publish took over a minute before the close, and the archive step ran on with no bound; the
+    timeout killed emit but left archive-workstream.sh's python child scanning on main."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        (self.root / "system" / "scripts").mkdir(parents=True)
+
+    def args(self, **kw):
+        import argparse
+        base = dict(source="workstream:example-topic", status="done", close_workspace=True, clear_manual_open=True,
+                    no_archive=False)
+        return argparse.Namespace(**{**base, **kw})
+
+    def test_archive_timeout_stops_the_whole_tree(self) -> None:
+        beat = self.root / "beat.txt"
+        child = self.root / "child.py"
+        child.write_text(
+            "import sys, time\n"
+            "for i in range(600):\n"
+            "    open(sys.argv[1], 'w').write(str(i))\n"
+            "    time.sleep(0.1)\n", encoding="utf-8")
+        script = self.root / "system" / "scripts" / "archive-workstream.sh"
+        # A child that outlives bash, like workstream_archive.py did.
+        script.write_bytes(f'"{Path(sys.executable).as_posix()}" "{child.as_posix()}" "{beat.as_posix()}"\n'.encode())
+        started = time.monotonic()
+        with mock.patch.dict(emit.os.environ, {"SWITCHBOARD_ARCHIVE_TIMEOUT": "3"}):
+            out = emit.archive_on_done(self.args(), root=self.root)
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertIn("timed out", out["refused"])
+        self.assertTrue(beat.exists(), "the child ran")
+        first = beat.read_text()
+        time.sleep(1.0)
+        self.assertEqual(beat.read_text(), first, "the grandchild was stopped too")
+
+    def test_archive_success_and_refusal_still_reported(self) -> None:
+        script = self.root / "system" / "scripts" / "archive-workstream.sh"
+        script.write_bytes(b'echo "Archived $1"\n')
+        self.assertEqual(emit.archive_on_done(self.args(), root=self.root)["archived"], True)
+        script.write_bytes(b'echo "name clash" >&2; exit 1\n')
+        self.assertEqual(emit.archive_on_done(self.args(), root=self.root)["refused"], "name clash")
+
+    def test_background_publish_does_not_wait(self) -> None:
+        with mock.patch.object(emit.subprocess, "Popen") as popen, mock.patch.object(emit.subprocess, "run") as run:
+            emit.publish_sidebar(self.root, background=True)
+        popen.assert_called_once()
+        run.assert_not_called()
+        self.assertTrue(popen.call_args.args[0][1].endswith("publish-switchboard-status.sh"))
+        with mock.patch.object(emit.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+            emit.publish_sidebar(self.root, background=False)
+        run.assert_called_once()
+
+    def run_main(self, argv: list[str], close_ok: bool = True, archive_effect=None) -> list[str]:
+        order: list[str] = []
+        rebuild = subprocess.CompletedProcess([], 0)
+        patches = [
+            mock.patch.object(emit.sys, "argv", ["emit-workspace-update.py", *argv]),
+            mock.patch.object(emit, "append_event_line"),
+            mock.patch.object(emit, "write_json_file"),
+            mock.patch.object(emit, "resolve_workspace_ref", return_value=""),
+            mock.patch.object(emit, "apply_todo_updates"),
+            mock.patch.object(emit, "clear_manual_open_workstream"),
+            mock.patch.object(emit, "mark_scheduled_jobs_for_workstream"),
+            mock.patch.object(emit, "current_turn_is_startup_hydration", return_value=False),
+            mock.patch.object(emit.subprocess, "run", side_effect=lambda *a, **k: order.append("rebuild") or rebuild),
+            mock.patch.object(emit, "maybe_close_waiting_workspace",
+                              side_effect=lambda *a, **k: order.append("close") or close_ok),
+            mock.patch.object(emit, "archive_on_done",
+                              side_effect=archive_effect or (lambda *a, **k: order.append("archive"))),
+            mock.patch.object(emit, "publish_sidebar",
+                              side_effect=lambda root, background: order.append(f"publish:{'bg' if background else 'fg'}")),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        try:
+            emit.main()
+        except (RuntimeError, OSError):
+            order.append("raised")
+        return order
+
+    def test_owner_close_publishes_in_background_after_close_and_archive(self) -> None:
+        order = self.run_main(["--source", "workstream:example-topic", "--status", "done", "--summary", "done",
+                               "--close-workspace", "--clear-manual-open"])
+        self.assertEqual(order, ["rebuild", "close", "archive", "publish:bg"])
+
+    def test_failed_close_still_publishes_in_background(self) -> None:
+        order = self.run_main(["--source", "workstream:example-topic", "--status", "done", "--summary", "done",
+                               "--close-workspace"], close_ok=False)
+        self.assertEqual(order, ["rebuild", "close", "publish:bg", "raised"])
+
+    def test_archive_crash_still_publishes_in_background(self) -> None:
+        def crash(*a, **k):
+            raise FileNotFoundError("bash")
+        order = self.run_main(["--source", "workstream:example-topic", "--status", "done", "--summary", "done",
+                               "--close-workspace", "--clear-manual-open"], archive_effect=crash)
+        self.assertEqual(order, ["rebuild", "close", "publish:bg", "raised"])
+
+    def test_plain_update_keeps_the_synchronous_publish(self) -> None:
+        order = self.run_main(["--source", "workstream:example-topic", "--status", "waiting", "--summary", "x",
+                               "--skip-auto-close"])
+        self.assertEqual(order, ["rebuild", "publish:fg", "archive"])
 
 
 if __name__ == "__main__":

@@ -16,6 +16,8 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -746,6 +748,88 @@ def load_shim():
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
+
+
+class DirectPipeWaitTest(unittest.TestCase):
+    """A stalled wmux pipe costs at most SWITCHBOARD_WMUX_DIRECT_WAIT_SECONDS before the CLI fallback
+    (rt-14078b3b29aa). The old flat 10 s was all of dispatch's first workspace.list
+    budget. Wrong impls: keep the 10 s wait, or resend a log line through the CLI after the pipe took it."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.shim = load_shim()
+
+    def stalled_open(self, *_args, **_kwargs):
+        shim_test = self
+
+        class Stalled:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def write(self, data):
+                shim_test.writes += 1
+
+            def read(self, _n):
+                shim_test.release.wait(30)
+                return b""
+        return Stalled()
+
+    def setUp(self):
+        self.writes = 0
+        self.release = threading.Event()
+        self.addCleanup(self.release.set)
+        wmux = self.shim.Wmux.__new__(self.shim.Wmux)
+        wmux.trace = False
+        self.wmux = wmux
+
+    def direct(self, args, wait="0.3"):
+        # The sandbox turns the pipe path off (_direct_request returns None), so name the request here.
+        request = ("sidebar.log", {"level": "info", "message": "hello"}) if args[0] == "log" else ("workspace.list", {})
+        with patch.dict(os.environ, {"SWITCHBOARD_WMUX_DIRECT_WAIT_SECONDS": wait, "WMUX_PIPE": "stalled-pipe"}), \
+                patch.object(self.shim, "open", self.stalled_open, create=True), \
+                patch.object(self.wmux, "_direct_request", return_value=request, create=True):
+            started = time.monotonic()
+            out = self.wmux._direct(args, timeout=10)
+            return out, time.monotonic() - started
+
+    def test_a_stalled_pipe_falls_back_after_the_short_wait(self):
+        out, took = self.direct(["list-workspaces"])
+        self.assertIsNone(out, "None hands the call to the CLI")
+        self.assertLess(took, 3)
+        self.assertEqual(self.writes, 1)
+
+    def test_the_cli_fallback_gets_only_the_time_left(self):
+        seen = {}
+
+        def fake_run(cmd, **kw):
+            seen["timeout"] = kw.get("timeout")
+            return subprocess.CompletedProcess(cmd, 0, "[]", "")
+        self.wmux.argv = ["wmux"]
+        self.wmux.env = lambda: {}
+        with patch.object(self.wmux, "_direct", side_effect=lambda args, timeout: time.sleep(0.4)), \
+                patch.object(self.shim.subprocess, "run", side_effect=fake_run):
+            self.wmux.run(["list-workspaces"], timeout=10)
+        self.assertLess(seen["timeout"], 9.8)
+        self.assertGreater(seen["timeout"], 9)
+        with patch.object(self.wmux, "_direct", side_effect=lambda args, timeout: time.sleep(0.4)), \
+                patch.object(self.shim.subprocess, "run", side_effect=fake_run):
+            self.wmux.run(["list-workspaces"], timeout=1)
+        self.assertEqual(seen["timeout"], self.shim.CLI_FALLBACK_FLOOR_SECONDS)
+
+    def test_a_sent_log_line_is_not_sent_twice(self):
+        out, _took = self.direct(["log", "info", "hello"])
+        self.assertIsNotNone(out)
+        self.assertEqual(out.returncode, 124)
+
+    def test_the_wait_reads_its_setting_and_ignores_nonsense(self):
+        for value, want in (("2.5", 2.5), ("", self.shim.DIRECT_WAIT_SECONDS), ("x", self.shim.DIRECT_WAIT_SECONDS),
+                            ("0", self.shim.DIRECT_WAIT_SECONDS), ("-1", self.shim.DIRECT_WAIT_SECONDS)):
+            with patch.dict(os.environ, {"SWITCHBOARD_WMUX_DIRECT_WAIT_SECONDS": value}):
+                self.assertEqual(self.shim.direct_wait_seconds(), want, value)
+        self.assertLess(self.shim.DIRECT_WAIT_SECONDS, 10, "the CLI fallback must fit in dispatch's 10 s first try")
 
 
 class SidecarConcurrencyTest(unittest.TestCase):

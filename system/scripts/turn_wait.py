@@ -70,6 +70,15 @@ _ASK = [
     (r"\((?:recommended|my lean|lean)\)", "recommended option"),
     (r"\blean:\s*\(?[a-c]\b", "lean"),
     (r"\bsay (?:\"|')?(?:go|send it|approve|yes)\b", "say go"),
+    # A worker once parked on "When you've clicked Copy and run the cmdkey line, reply
+    # "saved" in CoS ... q1 is still waiting in CoS" (rt-abc6f5a91710): none
+    # of the above matched, the row was never marked waiting, and it held a worker slot for
+    # four hours while four owner asks queued (rt-a760813b3498).
+    # Sentence-initial only, so narration ("what to do after you have signed in", "I will
+    # reply to CoS when it lands") stays narration. An open ask-cos.sh question frees the
+    # worker's slot on its own (dispatch.slot_park_signal), so no pattern reads "q1 is open".
+    (r"(?:^|[.!?]\s+)(?:when|once|after) you(?:'ve| have)\b", "after you act"),
+    (r"(?:^|[.!?]\s+|,\s*|\bthen\s+)reply\b[^.\n]{0,80}\bin cos\b", "reply in CoS"),
 ]
 # The turn is waiting on a tool or a timer, not on the owner.
 _NOT_OWNER = [

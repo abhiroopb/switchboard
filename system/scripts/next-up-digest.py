@@ -58,6 +58,15 @@ def plan_freshness_line(now: datetime | None = None) -> str:
     return str(state.get("line") or "")
 
 
+def hold_line() -> str:
+    """The switchboard hold (dispatch.py hold on|off, rt-5173ebc3e043) while it is on, else ""."""
+    try:
+        import dispatch_hold
+        return dispatch_hold.digest_line()   # main's hold, whichever checkout renders
+    except Exception:  # the digest never fails over the hold file
+        return ""
+
+
 def phone_push_line() -> str:
     """Missed CoS phone pushes no digest has named yet (cos_phone_push.py), or ""."""
     try:
@@ -442,6 +451,10 @@ def main() -> int:
         lines.extend(str(review["message"]).splitlines())
     else:
         from slack_backoff import digest_line as slack_streak_line
+        # First while it is on: every queued task waits on it (rt-5173ebc3e043).
+        hold = hold_line()
+        if hold:
+            lines.append("- " + hold)
         # The authored-PR scan feeds Comms Triage (priority-channels.yaml
         # github_pr_reviews). Where Comms Triage is off nothing runs it, so the
         # line could only ever read "monitor stale/degraded; 0 events".

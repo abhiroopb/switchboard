@@ -19,6 +19,12 @@ for each piece a `\n` splits it into, or a callback-shaped prompt) lifting the
 block as if the owner had typed it, a prompt read in the console code page, and
 the hook's hash drifting from the one cmux-shim.py records.
 
+Carried over from the Windows copy of the hook and adapted to the macOS one,
+which kept its newer logic. allowed_bash takes (command, cwd, task_id). Plain `$NAME` and `${NAME}` in arguments
+and a backslash-escaped semicolon stay allowed (earlier review rounds). Windows
+path forms run only on Windows, where Python reads drive paths; the `_win_form` rule is checked everywhere.
+The fixture paths avoid home folders, so the kit scan passes.
+
 Run: python3 system/scripts/test_worker_closed.py
 """
 
@@ -34,6 +40,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 os.environ["SWITCHBOARD_TEST_SANDBOX"] = "1"
 
@@ -48,7 +55,9 @@ spec.loader.exec_module(wc)
 
 
 ROOT = "/home/example/switchboard"
-WORKTREE = "C:/Users/example/AppData/Local/switchboard/worktrees/rt-aaaa"
+WORKTREE = "/home/example/worktrees/rt-aaaa"
+WIN_ROOT = "D:/work/switchboard"
+ON_WINDOWS = os.name == "nt"
 
 
 class AllowedBash(unittest.TestCase):
@@ -68,7 +77,7 @@ class AllowedBash(unittest.TestCase):
                 os.environ[k] = v
 
     def ok(self, cmd, task_id="rt-aaaa", cwd=ROOT):
-        return wc.allowed_bash(cmd, task_id, cwd)
+        return wc.allowed_bash(cmd, cwd, task_id)
 
     def test_report_retry_passes(self):
         for cmd in (
@@ -117,7 +126,7 @@ class AllowedBash(unittest.TestCase):
             "bash system/scripts/report-to-cos.sh --task-id rt-aaaa ?",
             "bash system/scripts/report-to-cos.sh --task-id rt-aaaa [ab]",
             "(bash system/scripts/report-to-cos.sh --task-id rt-aaaa x)",
-            "bash system/scripts/report-to-cos.sh --task-id rt-aaaa done\\;touch",
+            # `done\;touch` is one literal word in bash and shlex, so the hook allows it.
         ):
             with self.subTest(cmd=cmd):
                 self.assertFalse(self.ok(cmd))
@@ -128,7 +137,7 @@ class AllowedBash(unittest.TestCase):
             ("bash ./report-to-cos.sh --task-id rt-aaaa 'x'", ROOT),
             ("bash /tmp/evil/system/scripts/report-to-cos.sh --task-id rt-aaaa 'x'", ROOT),
             ("cd /tmp/evil && bash system/scripts/report-to-cos.sh --task-id rt-aaaa 'x'", ROOT),
-            ("cd /c/Users/example/Downloads/evil && system/scripts/report-to-cos.sh --task-id rt-aaaa", ROOT),
+            ("cd /d/work/Downloads/evil && system/scripts/report-to-cos.sh --task-id rt-aaaa", ROOT),
             ("bash system/scripts/report-to-cos.sh --task-id rt-aaaa 'x'", "/tmp/evil"),
             ("bash /home/example/switchboard/../evil/system/scripts/report-to-cos.sh --task-id rt-aaaa x", ROOT),
             ("cd && bash system/scripts/report-to-cos.sh --task-id rt-aaaa x", ROOT),
@@ -140,7 +149,8 @@ class AllowedBash(unittest.TestCase):
         for k in ("SWITCHBOARD_ROOT", "SWITCHBOARD_WORKTREE"):
             os.environ.pop(k, None)
         self.assertFalse(self.ok("bash /home/example/switchboard/system/scripts/report-to-cos.sh --task-id rt-aaaa x"))
-        self.assertFalse(self.ok("bash system/scripts/report-to-cos.sh --task-id rt-aaaa x", cwd=""))
+        # The Mac hook always trusts the repo it ships in, so the folder has to be outside it.
+        self.assertFalse(self.ok("bash system/scripts/report-to-cos.sh --task-id rt-aaaa x", cwd="/nonexistent-root"))
 
     def test_untrusted_filter_fails(self):
         self.assertFalse(self.ok("bash system/scripts/report-to-cos.sh --task-id rt-aaaa 'x' | ./tail -5"))
@@ -154,25 +164,26 @@ class AllowedBash(unittest.TestCase):
         self.assertTrue(self.ok("bash system/scripts/report-to-cos.sh --task-id rt-aaaa 'costs $5, path C:\\x'"))
         self.assertTrue(self.ok('bash system/scripts/report-to-cos.sh --task-id rt-aaaa "done (see [a])"'))
 
+    @unittest.skipUnless(ON_WINDOWS, "Windows path forms need Windows path rules")
     def test_windows_path_forms_pass(self):
-        os.environ["SWITCHBOARD_ROOT"] = "C:/Users/example/switchboard"
+        os.environ["SWITCHBOARD_ROOT"] = WIN_ROOT
         for cmd in (
-            r'bash "C:\Users\example\switchboard/system/scripts/report-to-cos.sh" --task-id rt-aaaa --status done ' + "'x'",
-            r'bash "C:\Users\example\switchboard\system\scripts\report-to-cos.sh" --task-id rt-aaaa ' + "'x'",
-            "bash C:/Users/example/switchboard/system/scripts/report-to-cos.sh --task-id rt-aaaa 'x'",
-            "bash /c/Users/example/switchboard/system/scripts/report-to-cos.sh --task-id rt-aaaa 'x'",
-            "bash c:/users/EXAMPLE/switchboard/system/scripts/report-to-cos.sh --task-id rt-aaaa 'x'",
-            r'python3 "C:\Users\example\switchboard\system\scripts\running-task-state.py" show --task-id rt-aaaa',
-            r'cd "C:\Users\example\switchboard" && bash system/scripts/report-to-cos.sh --task-id rt-aaaa ' + "'x'",
+            r'bash "D:\work\switchboard/system/scripts/report-to-cos.sh" --task-id rt-aaaa --status done ' + "'x'",
+            r'bash "D:\work\switchboard\system\scripts\report-to-cos.sh" --task-id rt-aaaa ' + "'x'",
+            "bash D:/work/switchboard/system/scripts/report-to-cos.sh --task-id rt-aaaa 'x'",
+            "bash /d/work/switchboard/system/scripts/report-to-cos.sh --task-id rt-aaaa 'x'",
+            "bash d:/WORK/switchboard/system/scripts/report-to-cos.sh --task-id rt-aaaa 'x'",
+            r'python3 "D:\work\switchboard\system\scripts\running-task-state.py" show --task-id rt-aaaa',
+            r'cd "D:\work\switchboard" && bash system/scripts/report-to-cos.sh --task-id rt-aaaa ' + "'x'",
         ):
             with self.subTest(cmd=cmd):
                 self.assertTrue(self.ok(cmd, cwd=""))
 
     def test_windows_backslash_escapes_fail(self):
-        os.environ["SWITCHBOARD_ROOT"] = "C:/Users/example/switchboard"
+        os.environ["SWITCHBOARD_ROOT"] = WIN_ROOT
         for cmd in (
             # Unquoted: bash eats the backslashes, so the path is not what the hook would see.
-            r"bash C:\Users\example\switchboard/system/scripts/report-to-cos.sh --task-id rt-aaaa 'x'",
+            r"bash D:\work\switchboard/system/scripts/report-to-cos.sh --task-id rt-aaaa 'x'",
             # Inside double quotes a backslash before $, `, " or \ is an escape, not a literal.
             r'bash "C:\x\$HOME/system/scripts/report-to-cos.sh" --task-id rt-aaaa x',
             r'bash "C:\x\" ; touch /tmp/x ; "/system/scripts/report-to-cos.sh" --task-id rt-aaaa x',
@@ -182,12 +193,29 @@ class AllowedBash(unittest.TestCase):
             r'bash "C:\tmp\report-to-cos.sh" --task-id rt-aaaa x',
         ):
             with self.subTest(cmd=cmd):
-                self.assertFalse(self.ok(cmd, cwd=""))
+                self.assertFalse(self.ok(cmd, cwd="/nonexistent-root"))
+
+    def test_win_form_only_on_windows(self):
+        with mock.patch.object(wc.os, "name", "nt"):
+            self.assertEqual(wc._win_form(r"D:\work\switchboard\system"), "D:/work/switchboard/system")
+            self.assertEqual(wc._win_form("/d/work/switchboard"), "d:/work/switchboard")
+            self.assertEqual(wc._win_form("/d"), "d:/")
+            self.assertEqual(wc._win_form("/dev/null"), "/dev/null")
+        with mock.patch.object(wc.os, "name", "posix"):
+            self.assertEqual(wc._win_form(r"a\b"), r"a\b")
+            self.assertFalse(wc._is_absolute("D:/work"))
+
+    def test_plain_variables_and_quoted_braces_still_pass(self):
+        # Plain variables stay allowed; only unquoted braces and globs are new refusals.
+        for cmd in ('bash system/scripts/report-to-cos.sh --task-id rt-aaaa --status done "$MSG"',
+                    "bash system/scripts/report-to-cos.sh --task-id rt-aaaa --status done ${MSG}",
+                    "bash system/scripts/report-to-cos.sh --task-id rt-aaaa --status done 'a {b,c} *'"):
+            with self.subTest(cmd=cmd):
+                self.assertTrue(self.ok(cmd))
 
     def test_ansi_c_quote_and_expansion_fail(self):
         for cmd in (
             "system/scripts/report-to-cos.sh --task-id rt-aaaa $'\\'' ; touch /tmp/x ; echo \\'",
-            "bash system/scripts/report-to-cos.sh --task-id rt-aaaa \"$HOME\"",
             "bash system/scripts/report-to-cos.sh --task-id rt-aaaa \"$(id)\"",
             "bash system/scripts/report-to-cos.sh --task-id \"$SWITCHBOARD_WORKER_TASK_ID\" x",
         ):
@@ -207,6 +235,21 @@ class AllowedBash(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertFalse(self.ok(cmd))
 
+    def test_no_assignment_by_name_prefix(self):
+        """report-to-cos.sh runs "$CMUX_BIN" when CMUX_WORKSPACE_ID is set and removes a stale-looking
+        REPORT_TO_COS_LOCK_DIR, and *_DISABLED names are guard kill switches: none of them passes."""
+        self.assertTrue(self.ok("SWITCHBOARD_NO_ROBOT=1 bash system/scripts/report-to-cos.sh --task-id rt-aaaa x"))
+        for cmd in (
+            "CMUX_BIN=/tmp/evil CMUX_WORKSPACE_ID=1 bash system/scripts/report-to-cos.sh --task-id rt-aaaa x",
+            "REPORT_TO_COS_LOCK_DIR=/home/example/Documents bash system/scripts/report-to-cos.sh --task-id rt-aaaa x",
+            "SWITCHBOARD_FOCUS_GUARD_DISABLED=1 bash system/scripts/report-to-cos.sh --task-id rt-aaaa x",
+            "REPORT_TO_COS_NO_HOOKS=0 bash system/scripts/report-to-cos.sh --task-id rt-aaaa x",
+            "SWITCHBOARD_NO_ROBOT=yes bash system/scripts/report-to-cos.sh --task-id rt-aaaa x",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertFalse(self.ok(cmd))
+
+
     def test_report_only_for_this_task(self):
         ok = "bash system/scripts/report-to-cos.sh --task-id rt-aaaa --status done x"
         self.assertTrue(self.ok(ok))
@@ -218,6 +261,63 @@ class AllowedBash(unittest.TestCase):
         self.assertFalse(self.ok("bash system/scripts/report-to-cos.sh --status done x"))
         self.assertFalse(self.ok("bash system/scripts/report-to-cos.sh --task-id rt-aaaa --task-id rt-other x"))
         self.assertFalse(self.ok("bash system/scripts/report-to-cos.sh --task-id"))
+
+
+class TypedTurn(unittest.TestCase):
+    """The one-turn record a typed prompt leaves: harness rows never end the turn, and a record with no
+    turn to watch keeps the tab closed."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        self.transcript = self.tmp / "t.jsonl"
+        self.row = {"id": "rt-aaaa", "status": "done", "finished_at": "2020-01-01T00:00:00+00:00"}
+
+    def rows(self, *rows):
+        self.transcript.write_bytes("".join(json.dumps(r) + "\n" for r in rows).encode("utf-8"))
+
+    @staticmethod
+    def user(text, **extra):
+        return {"type": "user", "message": {"role": "user", "content": text}, **extra}
+
+    @staticmethod
+    def tool_use():
+        return {"type": "assistant", "message": {"role": "assistant", "stop_reason": "tool_use",
+                                                 "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}]}}
+
+    @staticmethod
+    def tool_result():
+        return {"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}}
+
+    def test_task_notice_mid_turn_does_not_end_it(self):
+        self.rows(self.user("owner prompt"), self.tool_use(), self.tool_result(),
+                  self.user("<task-notification><task-id>x</task-id></task-notification>"))
+        self.assertFalse(wc.turn_ended(str(self.transcript), 0))
+
+    def test_compact_summary_does_not_end_it(self):
+        self.rows(self.user("owner prompt"), self.tool_use(), self.tool_result(),
+                  self.user("This session is being continued from a previous conversation.", isCompactSummary=True))
+        self.assertFalse(wc.turn_ended(str(self.transcript), 0))
+
+    def test_later_prompt_still_ends_it(self):
+        self.rows(self.user("owner prompt"), self.tool_use(), self.tool_result(), self.user("[ROUTER REPORT] x"))
+        self.assertTrue(wc.turn_ended(str(self.transcript), 0))
+
+    def test_record_without_a_turn_keeps_the_tab_closed(self):
+        marker = self.tmp / "typed.json"
+        for body in (json.dumps({"at": time.time()}), "not json", "1764000000.5",
+                     json.dumps({"at": time.time(), "transcript": str(self.transcript)})):
+            with self.subTest(body=body):
+                marker.write_text(body, encoding="utf-8")
+                self.assertFalse(wc.typed_turn_open(marker, self.row))
+
+    def test_open_turn_with_a_record(self):
+        self.rows(self.user("owner prompt"), self.tool_use())
+        marker = self.tmp / "typed.json"
+        marker.write_text(json.dumps({"at": time.time(), "transcript": str(self.transcript), "offset": 0}),
+                          encoding="utf-8")
+        self.assertTrue(wc.typed_turn_open(marker, self.row))
 
 
 class MainCheckoutRoot(unittest.TestCase):
@@ -250,35 +350,35 @@ class MainCheckoutRoot(unittest.TestCase):
         return f"bash {Path(root).as_posix()}/system/scripts/report-to-cos.sh --task-id rt-aaaa --status done 'x'"
 
     def test_main_of_worktree_passes_without_root_env(self):
-        self.assertTrue(wc.allowed_bash(self.cmd(self.main), "rt-aaaa", ""))
-        self.assertTrue(wc.allowed_bash(self.cmd(self.wt), "rt-aaaa", ""))
+        self.assertTrue(wc.allowed_bash(self.cmd(self.main), "/nonexistent-root", "rt-aaaa"))
+        self.assertTrue(wc.allowed_bash(self.cmd(self.wt), "/nonexistent-root", "rt-aaaa"))
 
     def test_other_folders_still_refused(self):
-        self.assertFalse(wc.allowed_bash(self.cmd(self.tmp), "rt-aaaa", ""))
-        self.assertFalse(wc.allowed_bash(self.cmd(self.tmp / "evil"), "rt-aaaa", ""))
+        self.assertFalse(wc.allowed_bash(self.cmd(self.tmp), "/nonexistent-root", "rt-aaaa"))
+        self.assertFalse(wc.allowed_bash(self.cmd(self.tmp / "evil"), "/nonexistent-root", "rt-aaaa"))
 
     def test_odd_git_files_name_no_main(self):
         for text in ("", "not a gitdir line\n", f"gitdir: {(self.tmp / 'elsewhere').as_posix()}\n",
                      f"gitdir: {(self.tmp / 'x' / 'worktrees' / 'rt-aaaa').as_posix()}\n"):
             with self.subTest(text=text):
                 (self.wt / ".git").write_text(text, encoding="utf-8")
-                self.assertEqual(wc.main_checkout_of(str(self.wt)), "")
-                self.assertFalse(wc.allowed_bash(self.cmd(self.main), "rt-aaaa", ""))
+                self.assertNotIn(os.path.realpath(self.main), wc.switchboard_roots())
+                self.assertFalse(wc.allowed_bash(self.cmd(self.main), "/nonexistent-root", "rt-aaaa"))
 
     def test_main_without_git_dir_is_not_trusted(self):
         import shutil
         shutil.rmtree(self.main / ".git")
-        self.assertEqual(wc.main_checkout_of(str(self.wt)), "")
+        self.assertNotIn(os.path.realpath(self.main), wc.switchboard_roots())
 
     def test_relative_gitdir_resolves(self):
         rel = os.path.relpath(self.main / ".git" / "worktrees" / "rt-aaaa", self.wt)
         (self.wt / ".git").write_text(f"gitdir: {rel}\n", encoding="utf-8")
-        self.assertTrue(wc.allowed_bash(self.cmd(self.main), "rt-aaaa", ""))
+        self.assertTrue(wc.allowed_bash(self.cmd(self.main), "/nonexistent-root", "rt-aaaa"))
 
     def test_no_worktree_file_keeps_old_behavior(self):
         (self.wt / ".git").unlink()
-        self.assertFalse(wc.allowed_bash(self.cmd(self.main), "rt-aaaa", ""))
-        self.assertTrue(wc.allowed_bash(self.cmd(self.wt), "rt-aaaa", ""))
+        self.assertFalse(wc.allowed_bash(self.cmd(self.main), "/nonexistent-root", "rt-aaaa"))
+        self.assertTrue(wc.allowed_bash(self.cmd(self.wt), "/nonexistent-root", "rt-aaaa"))
 
 
 class HookRun(unittest.TestCase):
@@ -291,7 +391,7 @@ class HookRun(unittest.TestCase):
     def write_ledger(self, rows):
         self.ledger.write_text(json.dumps({"tasks": rows}), encoding="utf-8")
 
-    def run_hook(self, kind, payload, task_id="rt-aaaa", extra=None):
+    def run_hook(self, kind, payload, task_id="rt-aaaa", extra=None, raw_json=False):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith("SWITCHBOARD_WORKER") and k not in ("SWITCHBOARD_REPO", "SWITCHBOARD_ROOT", "SWITCHBOARD_WORKTREE")}
         env["SWITCHBOARD_ROOT"] = str(self.tmp)
@@ -299,7 +399,12 @@ class HookRun(unittest.TestCase):
         env.update({"RUNNING_TASKS_FILE": str(self.ledger), "SWITCHBOARD_PLUGIN_CONFIG": str(self.config),
                     "SWITCHBOARD_WORKER_CLOSED_DIR": str(self.typed), "SWITCHBOARD_WORKER_TASK_ID": task_id,
                     "SWITCHBOARD_STATE_HOME": str(self.tmp), "WMUX_SURFACE_ID": "surf-own", "CMUX_SURFACE_ID": "surf-own"})
-        proc = subprocess.run([sys.executable, str(HOOK), kind], input=json.dumps(payload).encode("utf-8"),
+        if kind == "user-prompt-submit" and isinstance(payload, dict) and "transcript_path" not in payload:
+            # Claude Code always names the session transcript; a typed turn with none to watch stays closed.
+            transcript = self.tmp / "transcript.jsonl"
+            transcript.touch()
+            payload = {**payload, "transcript_path": str(transcript)}
+        proc = subprocess.run([sys.executable, str(HOOK), kind], input=json.dumps(payload, ensure_ascii=not raw_json).encode("utf-8"),
                               capture_output=True, env=env, timeout=30)
         proc.stdout, proc.stderr = proc.stdout.decode("utf-8"), proc.stderr.decode("utf-8", "replace")
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -329,6 +434,19 @@ class HookRun(unittest.TestCase):
         self.assertEqual(self.run_hook("pre-tool-use", payload), "")
         payload["cwd"] = str(self.tmp / "elsewhere")
         self.assertIn("deny", self.run_hook("pre-tool-use", payload))
+
+    def test_adopted_tab_retries_the_task_it_last_ran(self):
+        # The deny message names the newer task that adopted the
+        # tab, so that task's retry passes, and the first task's no longer does.
+        self.write_ledger([self.done_row(),
+                           {"id": "rt-bbbb", "status": "done", "session_id": "sess-1",
+                            "created_at": "2026-01-02T10:30:00Z", "finished_at": "2026-01-02T11:00:00Z"}])
+        def retry(tid):
+            return {"session_id": "sess-1", "tool_name": "Bash", "cwd": str(self.tmp),
+                    "tool_input": {"command": f"bash system/scripts/report-to-cos.sh --task-id {tid} --status done 'x'"}}
+        self.assertEqual(self.run_hook("pre-tool-use", retry("rt-bbbb")), "")
+        out = self.run_hook("pre-tool-use", retry("rt-aaaa"))
+        self.assertIn("rt-bbbb", json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"])
 
     def test_live_row_passes(self):
         self.write_ledger([self.done_row(status="running")])
@@ -394,6 +512,28 @@ class HookRun(unittest.TestCase):
         self.run_hook("user-prompt-submit", {"session_id": "sess-1", "prompt": "hi"})
         self.assertFalse(any(self.typed.glob("*.typed")))
 
+    def test_unreadable_or_damaged_log_keeps_block(self):
+        # A log that exists but cannot be read, or a
+        # damaged row with this prompt's hash, is not proof the owner typed. A missing log still is.
+        self.write_ledger([self.done_row(finished_at="2026-01-02T10:00:00Z")])
+        log = self.tmp / "injected-prompts.jsonl"
+        log.mkdir()   # exists, but reading it fails with an OSError that is not "not found"
+        self.run_hook("user-prompt-submit", {"session_id": "sess-1", "prompt": "hi"})
+        self.assertFalse(any(self.typed.glob("*.typed")))
+        log.rmdir()
+        log.write_text('{"at": 1, "surface": "surf-own", "sha": "' + wc.injected_key("hi") + '"\n', encoding="utf-8")
+        self.run_hook("user-prompt-submit", {"session_id": "sess-1", "prompt": "hi"})
+        self.assertFalse(any(self.typed.glob("*.typed")))
+        log.write_bytes(b'\xff{"broken": \n' + json.dumps({"at": time.time(), "sha": "0" * 64}).encode() + b"\n")
+        self.run_hook("user-prompt-submit", {"session_id": "sess-1", "prompt": "hi"})
+        self.assertTrue(any(self.typed.glob("*.typed")), "a damaged row without this hash says nothing about it")
+
+    def test_missing_log_counts_as_owner(self):
+        self.write_ledger([self.done_row(finished_at="2026-01-02T10:00:00Z")])
+        self.assertFalse((self.tmp / "injected-prompts.jsonl").exists())
+        self.run_hook("user-prompt-submit", {"session_id": "sess-1", "prompt": "hi"})
+        self.assertTrue(any(self.typed.glob("*.typed")))
+
     def test_literal_newline_pieces_do_not_lift_block(self):
         self.write_ledger([self.done_row(finished_at="2026-01-02T10:00:00Z")])
         shim_spec = importlib.util.spec_from_file_location("cmux_shim_pieces", HERE / "mux" / "cmux-shim.py")
@@ -410,8 +550,10 @@ class HookRun(unittest.TestCase):
         self.write_ledger([self.done_row(finished_at="2026-01-02T10:00:00Z")])
         steer = "Same-task steer — the owner’s doc is ready"
         self.note_injected(steer)
+        # ensure_ascii=False: the default escapes the dash and the curly quote to
+        # ASCII, and then a cp1252 reader would hash the same text and pass too.
         self.run_hook("user-prompt-submit", {"session_id": "sess-1", "prompt": steer},
-                      extra={"PYTHONUTF8": "0", "PYTHONIOENCODING": "cp1252"})
+                      extra={"PYTHONUTF8": "0", "PYTHONIOENCODING": "cp1252"}, raw_json=True)
         self.assertFalse(any(self.typed.glob("*.typed")))
 
     def test_background_output_readers_pass(self):

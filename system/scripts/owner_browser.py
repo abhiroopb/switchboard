@@ -13,13 +13,16 @@ Two profiles, two MCP entries:
                          dialog and no focus change. Brave, like Chrome 136 and later, honors
                          --remote-debugging-port only with a non-default --user-data-dir.
   chrome-devtools-owner  `proxy --profile owner`: the owner's main Brave, through its Allow
-                         dialog, once per Brave launch. A session states why it needs the
-                         owner's signed-in session (`signedInNeed`) on its first call; it is logged.
+                         dialog, which Brave shows for every new connection. A session states why
+                         it needs the owner's signed-in session (`signedInNeed`) on its first call;
+                         it is logged.
 
 The owner entry runs a stdio proxy in front of chrome-devtools-mcp --autoConnect. Every session's proxy talks to one shared
 broker (`owner_browser.py broker`), which runs the only chrome-devtools-mcp. The browser asks
-Allow once per connection, so one shared connection means one Allow each time the browser
-starts, however many sessions use it, and a click that lands after a call gave up still counts. A proxy, because the server's own output
+Allow once per connection, so one shared connection means one Allow each time no approved
+connection is live (a Brave restart, or a server restart past the hard memory ceiling), however
+many sessions use it, and a click that lands after a call gave up, or after its session left,
+still counts. A proxy, because the server's own output
 lists every open tab (new_page and close_page included), so only something in the stream
 can keep the owner's tab titles and URLs out of a transcript. It enforces:
 
@@ -49,14 +52,38 @@ profile must never be signed in to anything sensitive.
   owner_browser.py set brave|off        write the key to this machine's file
   owner_browser.py status               who holds the lease, and whether the agent profile answers
   owner_browser.py release [--session ID]   free the lease (the Stop hook calls this)
+  owner_browser.py grant --task-id RT --words "<the owner's yes>"   CoS only: one Allow dialog for one worker task
   owner_browser.py agent start|stop|status  the agent profile's Brave, never the owner's
   owner_browser.py proxy [--profile agent|owner] --mcp-version V   run the MCP proxy (agent by default)
   owner_browser.py broker --mcp-version V   run the owner's shared connection (a proxy starts it when needed)
 
-The broker's chrome-devtools-mcp grows with the owner's tabs (past 1 GB in one long session). Past
-SWITCHBOARD_BROKER_MAX_MB (500) it restarts that server, never mid-lease: only with no call in flight, no live lease, no
-session holding a tab it opened, and no request for SWITCHBOARD_BROKER_IDLE_SECONDS (120). The next owner-browser call
-after a restart raises Brave's Allow dialog once, because it is a new connection.
+The broker's chrome-devtools-mcp grows with the owner's tabs (past 1 GB in one long session, rt-2249de8effc0). Every
+new connection raises Brave's Allow dialog, and memory restarts were most of the dialogs the owner had to click
+(rt-6d3221dc7705). So past
+SWITCHBOARD_BROKER_MAX_MB (500) it restarts that server only when the restart is free: the server never reached Brave, or
+Brave restarted or closed since it did (Brave's DevToolsActivePort changed), so that connection is gone anyway. A
+server that holds a live approved connection keeps it until SWITCHBOARD_BROKER_HARD_MB (3000, 0 turns the ceiling off).
+Either way it restarts never mid-lease: only with no call in flight, no live lease, no session holding a tab it
+opened, and no request for SWITCHBOARD_BROKER_IDLE_SECONDS (120). A broker whose script or server version changed is
+likewise kept while it holds a live approved connection, and replaced at the first free moment.
+
+The owner entry is the last resort for signed-in work: Claude in Chrome (the extension in the owner's Brave) needs
+no Allow click. A session started with the extension (SWITCHBOARD_CHROME_NEED set by dispatch.py) must also pass
+`extensionUnavailable` on its first owner call, saying why the extension cannot do this step; it is logged with the
+task id, and ask_cos.py lets an Allow ask through only after it.
+
+Owner-yes gate (rt-35e2b67933be, after a worker raised a dialog the owner never agreed to): a worker never raises
+the Allow dialog on its own. When no approved connection is live and no attach is already waiting on the dialog, a
+worker's call (SWITCHBOARD_WORKER_TASK_ID set) is refused before it reaches Brave unless a one-time grant for its task
+exists. Grants live in .state/owner-browser-grants.json and are written only outside a worker: dispatch.py writes one
+when a CoS steer answers the worker's ask-cos Allow question with a yes, and `owner_browser.py grant` is CoS's manual
+path. A grant is used by one attach and expires after SWITCHBOARD_ALLOW_GRANT_SECONDS (1800). Owner tabs are not gated: the
+owner is at the keyboard there. A worker whose brief has no `Browser: signed-in` line (SWITCHBOARD_CHROME_NEED, or
+SWITCHBOARD_BROWSER_SIGNED_IN where the extension switch is off) never reaches this profile at all.
+
+A pending attach is kept: a call still waiting on the dialog counts as holding the connection, so no memory restart or
+broker replacement ends it before the hard ceiling, and its answer marks the connection approved even when the session
+that sent it has left (SWITCHBOARD_BROKER_PENDING_SECONDS, 1800, bounds how long an unanswered call counts).
 """
 from __future__ import annotations
 
@@ -90,14 +117,34 @@ SHUTDOWN_CLOSE_SECONDS = 8
 BROKER_START_SECONDS = 30
 RECONNECTED_METHOD = "notifications/switchboard/reconnected"
 TABS_METHOD = "notifications/switchboard/tabs"  # a session tells the broker how many tabs it holds open
-BROKER_MAX_MB = 500  # restart the shared server past this, when idle (SWITCHBOARD_BROKER_MAX_MB; 0 turns it off)
+BROKER_MAX_MB = 500  # restart the shared server past this, when idle and free (SWITCHBOARD_BROKER_MAX_MB; 0 turns it off)
+BROKER_HARD_MB = 3000  # past this a restart happens even though it costs an Allow click (SWITCHBOARD_BROKER_HARD_MB; 0 = never)
+PORT_FILE = "DevToolsActivePort"  # Brave rewrites it at every start and removes it at exit
 BROKER_CHECK_SECONDS = 60
 BROKER_IDLE_SECONDS = 120
+BROKER_PENDING_SECONDS = 1800  # an unanswered first call counts as an attach waiting on the dialog this long
+GRANT_SECONDS = 1800  # a one-time Allow grant from the owner's yes expires after this (SWITCHBOARD_ALLOW_GRANT_SECONDS)
+WORKER_ENV = "SWITCHBOARD_WORKER_TASK_ID"
 NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW
 RELINKS = 3
 APPROVAL_ARG = "ownerApproved"
 
 NEED_ARG = "signedInNeed"
+FALLBACK_ARG = "extensionUnavailable"
+EXTENSION_ENV = "SWITCHBOARD_CHROME_NEED"  # set by dispatch.py on a worker started with Claude in Chrome
+NO_EXTENSION = "this session started without Claude in Chrome"
+SIGNED_IN_ENV = "SWITCHBOARD_BROWSER_SIGNED_IN"  # a stated signed-in need where the extension switch is off
+NO_SIGNED_IN = ("This worker's brief has no web step and no `Browser: signed-in <reason>` line, so it never reaches the owner's own "
+                "Brave, and nothing was sent to it. Use the mcp__chrome-devtools__ tools (the agent profile, signed in "
+                "to nothing, no click) or the API path. If the step truly needs the owner's sign-in, ask CoS through "
+                "ask-cos.sh for a signed-in task: CoS dispatches one whose brief opens with `Browser: signed-in "
+                "<reason>`, which starts with Claude in Chrome and needs no Allow click (rt-8688712eb4d6).")
+NEEDS_GRANT = ("No approved connection to the owner's Brave is live, so this call would raise Brave's Allow dialog, "
+               "and nothing was sent. Do the step another way if one exists (Claude in Chrome, the agent profile "
+               "through mcp__chrome-devtools__, the API). Otherwise ask CoS once through ask-cos.sh, naming why the "
+               "step needs the owner's Brave and with an alternative as the default; when the owner says yes, CoS "
+               "sends it back as a steer, which writes a one-time grant, and the next call goes through. Never retry "
+               "this call before that steer arrives (rt-35e2b67933be).")
 AGENT_PORT = 9333
 AGENT_START_SECONDS = 25
 AGENT_CHECK_SECONDS = 3
@@ -112,6 +159,10 @@ SCHEDULED_REFUSAL = ("Scheduled jobs use the mcp__chrome-devtools-headless__ too
 NEED_MISSING = (f"This is the owner's own signed-in Brave. Pass `{NEED_ARG}` on this first call: why the task needs the "
                 "owner's signed-in session, naming the brief or CoS line that says so. It is logged. Everything else "
                 "uses the mcp__chrome-devtools__ tools, the agent profile, which needs no click.")
+EXTENSION_FIRST = (f"This session has Claude in Chrome, the signed-in path that needs no Allow click. Use the "
+                   f"mcp__claude-in-chrome__ tools. This owner entry is the last resort: pass `{FALLBACK_ARG}` on this "
+                   "first call only when the extension cannot do this step (not connected, another session holds it, "
+                   "a native dialog froze its tab, or the page blocks it), saying which. It is logged.")
 AGENT_DOWN = ("The agent browser profile did not start or does not answer on its port. Run "
               "`python3 system/scripts/owner_browser.py agent status` and `agent start`; agents may start and stop "
               "that instance, never the owner's main Brave. Otherwise use the API path or report the blocker.")
@@ -667,6 +718,67 @@ def lease_path(env: Mapping[str, str] | None = None) -> Path:
     return state_dir(env) / f"owner-browser-lease-{machine_name(env)}.json"
 
 
+def grants_path(env: Mapping[str, str] | None = None) -> Path:
+    return state_dir(env) / f"owner-browser-grants-{machine_name(env)}.json"
+
+
+def _grant_store(env: Mapping[str, str] | None) -> "Lease":
+    return Lease(grants_path(env), "grants", "the grant store", os.getpid())
+
+
+def write_grant(task_id: str, words: str, env: Mapping[str, str] | None = None, by: str = "cos steer",
+                seconds: float | None = None) -> dict:
+    """Record the owner's yes to one Allow dialog for one worker task. Refused inside a worker: a worker never
+    grants itself (rt-35e2b67933be). Returns the grant."""
+    env = os.environ if env is None else env
+    task_id = str(task_id or "").strip()
+    if not task_id:
+        raise ValueError("a grant names the worker task it unlocks")
+    if str(env.get(WORKER_ENV) or "").strip():
+        raise PermissionError("a worker cannot grant itself an Allow dialog; only CoS writes grants")
+    life = seconds if seconds is not None else _env_number(env, "SWITCHBOARD_ALLOW_GRANT_SECONDS", GRANT_SECONDS)
+    now = time.time()
+    grant = {"task": task_id, "words": " ".join(str(words or "").split())[:300], "by": by, "at": now,
+             "expires": now + life}
+    store = _grant_store(env)
+
+    def add():
+        record = store.read()
+        grants = record.get("grants") if isinstance(record, dict) and isinstance(record.get("grants"), list) else []
+        kept = [g for g in grants if isinstance(g, dict) and isinstance(g.get("expires"), (int, float))
+                and g["expires"] > now and g.get("task") != task_id]
+        store._write({"grants": [*kept, grant]})
+    store._locked(add)
+    log_event(env, decision="allow-grant-written", task=task_id, by=by, words=grant["words"])
+    return grant
+
+
+def take_grant(task_id: str, env: Mapping[str, str] | None = None) -> dict | None:
+    """Use up this task's grant, if one is live. One grant, one attach."""
+    task_id = str(task_id or "").strip()
+    if not task_id:
+        return None
+    store = _grant_store(env)
+    now = time.time()
+
+    def take():
+        record = store.read()
+        record = record if isinstance(record, dict) else {}
+        grants = record.get("grants") if isinstance(record.get("grants"), list) else []
+        live = [g for g in grants if isinstance(g, dict) and isinstance(g.get("expires"), (int, float))
+                and g["expires"] > now]
+        mine = next((g for g in live if g.get("task") == task_id), None)
+        if mine is not None or len(live) != len(grants):
+            store._write({"grants": [g for g in live if g is not mine]})
+        return mine
+    try:
+        if not grants_path(env).exists():
+            return None
+        return store._locked(take)
+    except Exception:  # noqa: BLE001  a busy lock or a malformed file refuses; it never opens the gate
+        return None
+
+
 def log_event(env: Mapping[str, str] | None, **fields) -> None:
     """Tool names and decisions only: never a URL or a tab title."""
     try:
@@ -980,6 +1092,7 @@ class Proxy:
         self.connect = connect
         self.profile = profile
         self.require_need, self.need = require_need, None
+        self.extension = bool(str(env.get(EXTENSION_ENV) or "").strip())
         self.ensure, self.after_open = ensure, after_open
         self.announced = False
         self.init_message: dict | None = None
@@ -997,6 +1110,10 @@ class Proxy:
         self.done = threading.Event()
         self.closing: dict = {}
         self.tabs_sent = 0
+        self.task = str(env.get(WORKER_ENV) or "").strip()
+        self.own_connection = False  # no broker: this session's own connection, which costs its own Allow
+        self.own_granted = False
+        self.own_session: str | None = None  # Brave's session when the grant was used
 
     def _send(self, message: dict | bytes) -> None:
         data = message if isinstance(message, bytes) else (json.dumps(message) + "\n").encode("utf-8")
@@ -1052,6 +1169,7 @@ class Proxy:
         name = params.get("name") if isinstance(params.get("name"), str) else ""
         args = dict(params.get("arguments")) if isinstance(params.get("arguments"), dict) else {}
         need = args.pop(NEED_ARG, None)
+        fallback = args.pop(FALLBACK_ARG, None)
         if self.profile == "agent":  # no override raises the agent window: background tabs, no bringToFront
             args.pop(APPROVAL_ARG, None)
         request_id = message.get("id")
@@ -1060,13 +1178,40 @@ class Proxy:
             return self._refuse(request_id, SCHEDULED_REFUSAL)
         if self.child_gone:
             return self._refuse(request_id, CHILD_GONE)
+        if (self.profile == "owner" and self.task
+                and not str(self.env.get(EXTENSION_ENV) or self.env.get(SIGNED_IN_ENV) or "").strip()):
+            # A worker started without --chrome once attached here and raised Brave's Allow dialog.
+            self._log(tool=name, decision="refused", why="no-signed-in-line", holder=self.lease.label,
+                      task=self.env.get("SWITCHBOARD_WORKER_TASK_ID", ""))
+            return self._refuse(request_id, NO_SIGNED_IN)
         if self.require_need and not self.need:
             need = str(need).strip() if need else ""
             if not need:
                 self._log(tool=name, decision="refused", why="no-signed-in-need", holder=self.lease.label)
                 return self._refuse(request_id, NEED_MISSING)
+            fallback = str(fallback).strip() if fallback else ""
+            if self.extension and not fallback:
+                self._log(tool=name, decision="refused", why="extension-first", holder=self.lease.label,
+                          task=self.env.get("SWITCHBOARD_WORKER_TASK_ID", ""))
+                return self._refuse(request_id, EXTENSION_FIRST)
             self.need = need
             self._log(tool=name, decision="signed-in-need", words=need, holder=self.lease.label)
+            self._log(tool=name, decision="fallback", why=(fallback or NO_EXTENSION)[:300], holder=self.lease.label,
+                      task=self.env.get("SWITCHBOARD_WORKER_TASK_ID", ""), extension=self.extension)
+        if (self.profile == "owner" and self.task and self.own_connection
+                and (not self.own_granted or port_session(self.child_cmd) != self.own_session)):
+            # No shared broker, so this session's own connection raises a fresh Allow: only the owner's yes opens it,
+            # and a Brave restart or a failed connect since then needs another yes.
+            self.own_granted = False
+            grant = take_grant(self.task, self.env)
+            if not grant:
+                self._log(tool=name, decision="refused", why="no-approved-connection", holder=self.lease.label,
+                          task=self.task, connection="own")
+                return self._refuse(request_id, NEEDS_GRANT)
+            self.own_granted = True
+            self.own_session = port_session(self.child_cmd)
+            self._log(tool=name, decision="allow-grant-used", task=self.task, words=grant.get("words", ""),
+                      connection="own")
         if name == "take_screenshot" and self.profile == "agent":
             self._log(tool=name, decision="refused", why="minimized", holder=self.lease.label)
             return self._refuse(request_id, AGENT_SHOT)
@@ -1141,6 +1286,7 @@ class Proxy:
         if isinstance(result, dict):
             text = " ".join(c.get("text", "") for c in Policy._text_items(result))
             if result.get("isError") and "Could not connect" in text:
+                self.own_granted = False  # the dialog was denied or never answered: the next attach needs a new yes
                 down = AGENT_DOWN if self.profile == "agent" else UNREACHABLE
                 message["result"] = {"content": [{"type": "text", "text": down}], "isError": True}
             else:
@@ -1175,6 +1321,13 @@ class Proxy:
                     "description": "Required on this session's first call: why the task needs the owner's own "
                                    "signed-in Brave, naming the brief or CoS line that says so. Logged. Tasks that "
                                    "need no sign-in use the mcp__chrome-devtools__ agent profile instead.",
+                }
+                schema["properties"][FALLBACK_ARG] = {
+                    "type": "string",
+                    "description": "Needed on the first call when this session has Claude in Chrome: why the "
+                                   "extension cannot do this step (not connected, another session holds it, a native "
+                                   "dialog froze its tab, the page blocks it). Logged. Otherwise use the "
+                                   "mcp__claude-in-chrome__ tools, which need no Allow click.",
                 }
             if not approval or tool.get("name") in ("close_page", *WHOLE_BROWSER_TOOLS) or not isinstance(schema, dict):
                 continue
@@ -1329,6 +1482,7 @@ class Proxy:
             except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
                 self._log(decision="broker-unavailable", why=type(exc).__name__)
         if self.proc is None:  # this session gets its own connection, which costs its own Allow click
+            self.own_connection = True
             self.proc = subprocess.Popen(self.child_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                          stderr=subprocess.DEVNULL, env=dict(self.env))
         threading.Thread(target=self._read_child, daemon=True).start()
@@ -1436,8 +1590,11 @@ def _broker_record(path: Path) -> dict | None:
         return None
 
 
-def _broker_hello(record: dict, extra: dict | None = None) -> tuple[socket.socket, object] | None:
-    """Connect and prove both sides: the token goes out, and only the real broker answers ok."""
+def _broker_hello(record: dict, extra: dict | None = None,
+                  reply_out: dict | None = None) -> tuple[socket.socket, object] | None:
+    """Connect and prove both sides: the token goes out, and only the real broker answers ok.
+
+    `reply_out`, when given, receives the broker's answer (`holds_allow` says replacing it would cost a click)."""
     try:
         sock = socket.create_connection(("127.0.0.1", int(record["port"])), timeout=3)
     except (OSError, ValueError, KeyError, TypeError):
@@ -1448,6 +1605,8 @@ def _broker_hello(record: dict, extra: dict | None = None) -> tuple[socket.socke
         reply = json.loads(reader.readline() or b"{}")
         if not isinstance(reply, dict) or reply.get("ok") is not True:
             raise ValueError("not the broker")
+        if reply_out is not None:
+            reply_out.update(reply)
         sock.settimeout(None)
         return sock, reader
     except (OSError, ValueError):
@@ -1458,14 +1617,27 @@ def _broker_hello(record: dict, extra: dict | None = None) -> tuple[socket.socke
         return None
 
 
-def _broker_connect(path: Path, version: str | None = None) -> BrokerLink | None:
+def _broker_connect(path: Path, version: str | None = None, hello: dict | None = None) -> BrokerLink | None:
+    """`hello` names the session's worker task, so the broker's owner-yes gate knows whose call it is."""
     record = _broker_record(path)
     if not record:
         return None
     if version is not None and broker_stale(record, version):
+        # An out-of-date broker that holds Brave's approved connection is kept: its replacement would raise the
+        # Allow dialog (rt-6d3221dc7705). It only carries lines, so the old copy serves every session until a free
+        # moment (Brave restarted or closed, or it never reached Brave), when the next session replaces it.
+        reply: dict = {}
+        opened = _broker_hello(record, hello, reply_out=reply)
+        if opened and reply.get("holds_allow") is True:
+            return BrokerLink(*opened)
+        if opened:
+            try:
+                opened[0].close()
+            except OSError:
+                pass
         stop_broker(path=path)
         return None
-    opened = _broker_hello(record)
+    opened = _broker_hello(record, hello)
     return BrokerLink(*opened) if opened else None
 
 
@@ -1506,13 +1678,26 @@ def start_detached(command: list[str]) -> subprocess.Popen:
         return subprocess.Popen(command, creationflags=flags, **common)
 
 
+def port_session(child: list[str]) -> str:
+    """Brave's DevToolsActivePort text for the profile a server command names: new at every Brave start, "" while
+    Brave is closed or the command names no profile."""
+    folder = next((part.split("=", 1)[1] for part in child if part.startswith("--userDataDir=")), None)
+    if not folder:
+        return ""
+    try:
+        return (Path(folder) / PORT_FILE).read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
 def connect_broker(version: str, env: Mapping[str, str] | None = None,
                    command: list[str] | None = None, wait: float = BROKER_START_SECONDS) -> BrokerLink:
     """Join the shared connection, starting the broker when none answers."""
     env = os.environ if env is None else env
     path = broker_path(env)
     check_broker_profile(_broker_record(path), env)
-    link = _broker_connect(path, version)
+    hello = {"task": str(env.get(WORKER_ENV) or "").strip()}
+    link = _broker_connect(path, version, hello)
     if link:
         return link
     lock = path.with_suffix(".lock")
@@ -1529,20 +1714,20 @@ def connect_broker(version: str, env: Mapping[str, str] | None = None,
                     continue
             except OSError:
                 pass
-            link = _broker_connect(path, version)  # another session is starting it
+            link = _broker_connect(path, version, hello)  # another session is starting it
             if link:
                 return link
             if time.monotonic() > deadline:
                 raise TimeoutError("owner browser broker did not start")
             time.sleep(0.2)
     try:
-        link = _broker_connect(path, version)
+        link = _broker_connect(path, version, hello)
         if link:
             return link
         proc = start_detached(command or [sys.executable, str(Path(__file__).resolve()), "broker",
                                           "--mcp-version", version])
         while time.monotonic() < deadline:
-            link = _broker_connect(path, version)
+            link = _broker_connect(path, version, hello)
             if link:
                 return link
             if proc.poll() is not None:
@@ -1627,7 +1812,7 @@ def _env_number(env: Mapping[str, str], key: str, default: float) -> float:
 
 
 class Broker:
-    """The one chrome-devtools-mcp every session shares, so the browser asks Allow once per launch.
+    """The one chrome-devtools-mcp every session shares, so the browser asks Allow once per approved connection.
 
     Each proxy connects over a localhost socket with the token from the state file. Request ids are
     renumbered so sessions never see each other's answers. The proxy still enforces the policy and
@@ -1656,6 +1841,16 @@ class Broker:
         self.last_request = time.monotonic()
         self.tabs: dict = {}  # socket -> tabs that session opened and still holds
         self.max_mb = _env_number(env, "SWITCHBOARD_BROKER_MAX_MB", BROKER_MAX_MB)
+        self.hard_mb = _env_number(env, "SWITCHBOARD_BROKER_HARD_MB", BROKER_HARD_MB)
+        self.port_file = next((Path(part.split("=", 1)[1]) / PORT_FILE for part in child
+                               if part.startswith("--userDataDir=")), None)
+        self.attached: str | None = None  # Brave's DevToolsActivePort at this server's last answered call
+        # routed tools/call ids and when they went out, kept after their session leaves, so a late answer (the
+        # owner clicked Allow after the call gave up) still marks the connection, and an unanswered one counts as
+        # an attach waiting on the dialog (rt-35e2b67933be)
+        self.calls: dict = {}
+        self.sessions: dict = {}  # socket -> the worker task it serves ("" for an owner tab)
+        self.pending_seconds = _env_number(env, "SWITCHBOARD_BROKER_PENDING_SECONDS", BROKER_PENDING_SECONDS)
         self.check_seconds = _env_number(env, "SWITCHBOARD_BROKER_CHECK_SECONDS", BROKER_CHECK_SECONDS)
         self.idle_seconds = _env_number(env, "SWITCHBOARD_BROKER_IDLE_SECONDS", BROKER_IDLE_SECONDS)
         self.measure = tree_private_mb
@@ -1704,11 +1899,12 @@ class Broker:
     def _drop(self, client: socket.socket) -> None:
         outbox = self.clients.pop(client, None)
         self.tabs.pop(client, None)
+        self.sessions.pop(client, None)
         if outbox is not None:
             outbox.put(None)
         with self.lock:
             for key in [k for k, (c, _) in self.routes.items() if c is client]:
-                self.routes.pop(key, None)
+                self.routes.pop(key, None)  # its call stays in self.calls: the answer may still mark the connection
         try:
             client.shutdown(socket.SHUT_RDWR)
         except OSError:
@@ -1740,6 +1936,54 @@ class Broker:
         threading.Thread(target=self._read_child, args=(proc,), daemon=True).start()
         return proc
 
+    def browser_session(self) -> str:
+        """Brave's DevToolsActivePort text: new at every Brave start, gone while Brave is closed."""
+        if self.port_file is None:
+            return ""
+        try:
+            return self.port_file.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return ""
+
+    def approved(self) -> bool:
+        """This server's connection to the running Brave was approved: its last answered call reached this Brave
+        session. Every answered call refreshes the mark, so a reconnect after a Brave restart is tracked too."""
+        return bool(self.attached) and self.browser_session() == self.attached
+
+    def attach_pending(self, task: str | None = None) -> bool:
+        """A call to this server is still unanswered, so an attach may be waiting on Brave's Allow dialog. With
+        `task`, only that task's calls count: another worker never rides a dialog it was not granted, because if the
+        owner denies it the server connects again for the next call and raises a second dialog."""
+        now = time.monotonic()
+        with self.lock:
+            for key in [k for k, (sent, _) in self.calls.items() if now - sent >= self.pending_seconds]:
+                self.calls.pop(key, None)  # never answered in the window: it no longer counts
+            return any(task is None or owner == task for _, owner in self.calls.values())
+
+    def restart_cost(self) -> str | None:
+        """Why replacing the server would raise Brave's Allow dialog or waste a click, or None when it costs nothing.
+
+        Free when this server never answered a browser call and none is waiting (it holds no approved connection)
+        or Brave started again or closed since its last answered call (that connection is gone anyway)."""
+        if self.approved():
+            return "it holds Brave's approved connection, so a restart would raise the Allow dialog"
+        if self.attach_pending():
+            return "an attach is waiting on Brave's Allow dialog, so a restart would waste the owner's click"
+        return None
+
+    def allow_gate(self, task: str) -> str | None:
+        """The refusal for a worker call that would raise a new Allow dialog with no grant, else None."""
+        if not task or self.approved() or self.attach_pending(task):
+            return None
+        grant = take_grant(task, self.env)
+        if grant:
+            log_event(self.env, decision="allow-grant-used", task=task, words=grant.get("words", ""),
+                      connection="shared", profile="owner")
+            return None
+        log_event(self.env, decision="refused", why="no-approved-connection", task=task, connection="shared",
+                  profile="owner")
+        return NEEDS_GRANT
+
     def idle_for_restart(self) -> str | None:
         """Why a restart must wait, or None when nothing is using the shared server."""
         with self.lock:
@@ -1763,10 +2007,13 @@ class Broker:
         The flag is set under the routing lock only while no request is routed, and new requests wait on it, so
         nothing is ever written to the server being ended. Returns False when a request got in first."""
         with self.init_lock:
+            cost = self.restart_cost()
             with self.lock:
                 if self.routes:
                     return False
                 self.restarting = True
+                self.attached = None  # from here a worker call needs a grant: the new server raises a new dialog
+                self.calls.clear()
             ok = True
             try:
                 old = self.proc
@@ -1787,7 +2034,8 @@ class Broker:
         self.restarts += 1
         for client in list(self.clients):
             self._client_send(client, {"jsonrpc": "2.0", "method": RECONNECTED_METHOD})
-        log_event(self.env, decision="broker-child-restarted", pid=os.getpid(), mb=size_mb, ok=ok)
+        log_event(self.env, decision="broker-child-restarted", pid=os.getpid(), mb=size_mb, ok=ok,
+                  allow_click=bool(cost))
         if not ok:
             self.gone.set()  # the next session starts a fresh broker
         return ok
@@ -1803,6 +2051,13 @@ class Broker:
                 size = None
             if size is None or size < self.max_mb:
                 waiting = None
+                continue
+            cost = self.restart_cost()
+            if cost and (self.hard_mb <= 0 or size < self.hard_mb):
+                why = "kept: " + cost
+                if why != waiting:
+                    log_event(self.env, decision="broker-restart-deferred", why=why, mb=size)
+                waiting = why
                 continue
             why = self.idle_for_restart()
             if why:
@@ -1841,6 +2096,11 @@ class Broker:
                 continue
             with self.lock:
                 route = self.routes.pop(request_id, None) if isinstance(request_id, int) else None
+                answered_call = isinstance(request_id, int) and self.calls.pop(request_id, None) is not None
+            if answered_call and proc is self.proc and not (message.get("result") or {}).get("isError"):
+                session = self.browser_session()  # the server reached this Brave session, through its Allow dialog
+                if session:
+                    self.attached = session
             owner = route[0] if route else None
             if RECONNECT_NOTE in json.dumps(message.get("result") or {}):  # every other session's ids are stale
                 for other in list(self.clients):
@@ -1860,7 +2120,9 @@ class Broker:
             if not isinstance(hello, dict) or not secrets.compare_digest(str(hello.get("token", "")), self.token):
                 client.close()
                 return
-            client.sendall(b'{"ok": true}\n')
+            client.sendall((json.dumps({"ok": True, "holds_allow": self.restart_cost() is not None}) + "\n")
+                           .encode("utf-8"))
+            task = str(hello.get("task") or "").strip()[:80]
             if hello.get("shutdown") is True:
                 log_event(self.env, decision="broker-stop-asked", pid=os.getpid())
                 self.gone.set()
@@ -1874,6 +2136,7 @@ class Broker:
             return
         outbox: queue.Queue = queue.Queue()
         self.clients[client] = outbox
+        self.sessions[client] = task
         threading.Thread(target=self._write_client, args=(client, outbox), daemon=True).start()
         try:
             for line in reader:
@@ -1898,15 +2161,25 @@ class Broker:
                     params = message.get("params") if isinstance(message.get("params"), dict) else {}
                     with self.lock:
                         mine = [k for k, (c, o) in self.routes.items() if c is client and o == params.get("requestId")]
+                        for key in mine:  # the server never answers a cancelled call: it is no attach in waiting
+                            self.routes.pop(key, None)
+                            self.calls.pop(key, None)
                     if mine:
                         self._child_send({**message, "params": {**params, "requestId": mine[0]}})
                 elif method and "id" in message:
                     self.last_request = time.monotonic()
+                    refusal = self.allow_gate(self.sessions.get(client, "")) if method == "tools/call" else None
+                    if refusal:
+                        self._client_send(client, {"jsonrpc": "2.0", "id": message["id"], "result": {
+                            "content": [{"type": "text", "text": refusal}], "isError": True}})
+                        continue
                     with self.lock:
                         self.resumed.wait_for(lambda: not self.restarting, timeout=150)
                         self.count += 1
                         self.routes[self.count] = (client, message["id"])
                         number = self.count
+                        if method == "tools/call":
+                            self.calls[number] = (time.monotonic(), self.sessions.get(client, ""))
                     self._child_send({**message, "id": number})
         except (OSError, ValueError):
             pass
@@ -2022,6 +2295,9 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("status")
     releaser = sub.add_parser("release")
     releaser.add_argument("--session")
+    granter = sub.add_parser("grant", help="CoS only: the owner's yes to one Allow dialog for one worker task")
+    granter.add_argument("--task-id", required=True)
+    granter.add_argument("--words", required=True, help="the owner's words, logged")
     proxy = sub.add_parser("proxy")
     proxy.add_argument("--profile", choices=["agent", "owner"], default="agent")
     proxy.add_argument("--mcp-version", required=True)
@@ -2052,6 +2328,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "release":
         print("released" if release(args.session) else "not held")
+        return 0
+    if args.command == "grant":
+        try:
+            grant = write_grant(args.task_id, args.words, by="owner_browser.py grant")
+        except (PermissionError, ValueError, TimeoutError, OSError) as exc:
+            print(json.dumps({"granted": False, "reason": str(exc)}))
+            return 2
+        print(json.dumps({"granted": True, "task": grant["task"], "expires_in_minutes": round(
+            (grant["expires"] - grant["at"]) / 60)}))
         return 0
     name = mode()
     if name == "off":
