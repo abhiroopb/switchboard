@@ -1,5 +1,16 @@
 # Changes
 
+## 2026-12-11
+
+### Skills
+
+- **Demo videos.** New skill `making-demo-videos` turns a narrated screen recording into a finished 1080p (or 4K) video: intro, body and outro cards from a brand profile, click-only zooms, the whole timeline kept with fillers silenced in place, voice cleanup, -16 LUFS loudness, a ducked music bed, captions from a reviewed SRT (speech-to-text optional), quality frames, a sound-off companion cut, and retention that keeps one rollback. It needs only ffmpeg plus numpy, OpenCV and Pillow, and `scripts/sample.py` makes a short video from invented inputs.
+
+### Windows kit
+
+- **Scripts ship executable.** The build marks every file that opens with a shebang executable and clears the bit on the rest, so a fresh clone on macOS or Linux runs `system/scripts/mux/cmux` and the other scripts by path. Builds made on Windows used to commit every script without it.
+- **Seed with wmux closed.** `seed-session.ps1 -DryRun` no longer stops with "The property 'Count' cannot be found" when wmux is not running, or runs as a single process. The `Windows kit (wmux)` workflow passes again.
+
 ## 2026-12-09
 
 ### Landing and reports

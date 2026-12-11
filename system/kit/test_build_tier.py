@@ -437,6 +437,23 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(self.build("--commit"), 0)
         self.assertEqual((self.out / "core.py").read_text(encoding="utf-8"), "x = 100\n\n\n\ny = 3\n")
 
+    def test_scripts_with_a_shebang_ship_executable(self) -> None:
+        write(self.src, {"tool.sh": "#!/usr/bin/env bash\necho hi\n", "bin/cmux": "#!/usr/bin/env bash\nexit 0\n"})
+        git(self.src, "add", "-A")
+        git(self.src, "-c", "core.filemode=false", "commit", "-qm", "scripts")
+        self.assertEqual(self.build("--commit"), 0)
+        modes = {line.split("\t")[1]: line.split()[0] for line in git(self.out, "ls-files", "-s").splitlines()}
+        self.assertEqual(modes["tool.sh"], "100755")
+        self.assertEqual(modes["bin/cmux"], "100755")
+        self.assertEqual(modes["core.py"], "100644")
+        # A file that loses its shebang loses the bit at the next build.
+        (self.src / "tool.sh").write_text("echo hi\n", encoding="utf-8")
+        git(self.src, "commit", "-qam", "no shebang")
+        self.assertEqual(self.build("--commit"), 0)
+        modes = {line.split("\t")[1]: line.split()[0] for line in git(self.out, "ls-files", "-s").splitlines()}
+        self.assertEqual(modes["tool.sh"], "100644")
+        self.assertEqual(modes["bin/cmux"], "100755")
+
     def test_a_new_rule_reaches_an_unchanged_line_and_keeps_hand_edits(self) -> None:
         cfg = json.loads(self.cfg.read_text(encoding="utf-8"))
         cfg["tiers"]["public"]["rules"] = "local/r.rules"

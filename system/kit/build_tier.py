@@ -1080,6 +1080,41 @@ def _retry_locked(action, tries: int = 6, wait: float = 2.0) -> None:
             time.sleep(wait)
 
 
+def mark_scripts_executable(out: Path) -> list[str]:
+    """Give every tracked file that opens with a shebang the executable bit in the index, and take it
+    from every other file. A build made on Windows (core.filemode=false) would otherwise commit every
+    script as 100644, and a fresh clone on macOS or Linux could not run `system/scripts/mux/cmux` or
+    any other script by its path. Returns the paths whose mode changed."""
+    listed = subprocess.run(["git", "-C", str(out), "ls-files", "-s", "-z"], capture_output=True, check=True).stdout
+    plus, minus = [], []
+    for entry in listed.split(b"\0"):
+        if not entry:
+            continue
+        meta, _, rel_b = entry.partition(b"\t")
+        mode = meta.split(b" ", 1)[0]
+        if mode not in (b"100644", b"100755"):
+            continue  # symlinks and submodules keep their mode
+        rel = rel_b.decode("utf-8", "surrogateescape")
+        try:
+            with open(out / rel, "rb") as fh:
+                shebang = fh.read(2) == b"#!"
+        except OSError:
+            continue
+        if shebang and mode == b"100644":
+            plus.append(rel)
+        elif not shebang and mode == b"100755":
+            minus.append(rel)
+    for flag, paths in (("--chmod=+x", plus), ("--chmod=-x", minus)):
+        for i in range(0, len(paths), 200):
+            subprocess.run(["git", "-C", str(out), "update-index", flag, "--", *paths[i:i + 200]], check=True)
+    if os.name != "nt":  # where git reads file modes, the working copy must match the index or the clone reads dirty
+        for rel in plus:
+            os.chmod(out / rel, os.stat(out / rel).st_mode | 0o111)
+        for rel in minus:
+            os.chmod(out / rel, os.stat(out / rel).st_mode & ~0o111)
+    return plus + minus
+
+
 def commit(out: Path, tier_cfg: dict, message: str) -> int:
     env = dict(os.environ, TZ="UTC")  # commit dates carry no local time zone
     author = tier_cfg.get("author")
@@ -1090,6 +1125,7 @@ def commit(out: Path, tier_cfg: dict, message: str) -> int:
         subprocess.run(["git", "-C", str(out), "init", "-q", "-b", "main"], check=True)
     subprocess.run(["git", "-C", str(out), "-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "add", "-A"],
                    check=True)
+    mark_scripts_executable(out)
     if subprocess.run(["git", "-C", str(out), "diff", "--cached", "--quiet"]).returncode == 0:
         print("nothing to commit")
         return 0

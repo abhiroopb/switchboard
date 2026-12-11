@@ -188,11 +188,13 @@ function Read-Sidecar([string]$Path) {
 
 # -- wmux lifecycle -----------------------------------------------------------
 
+# PowerShell unrolls a returned array: none comes back as $null and one as a bare process, and
+# StrictMode refuses .Count on both. Every caller wraps the call in @(...).
 function Get-WmuxProcesses { return @(Get-Process -Name wmux -ErrorAction SilentlyContinue) }
 
 function Stop-Wmux {
   # Returns the executable path of the main process (for the relaunch), or $null.
-  $procs = Get-WmuxProcesses
+  $procs = @(Get-WmuxProcesses)
   if ($procs.Count -eq 0) { Say "wmux is not running"; return $null }
   $main = $procs | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
   if (-not $main) { $main = $procs | Sort-Object StartTime | Select-Object -First 1 }
@@ -204,8 +206,8 @@ function Stop-Wmux {
   try { $asked = $main.CloseMainWindow() } catch { }
   if (-not $asked) { Warn "no main window to close; falling back to Stop-Process after the wait" }
   $deadline = (Get-Date).AddSeconds(10)
-  while ((Get-WmuxProcesses).Count -gt 0 -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250 }
-  $left = Get-WmuxProcesses
+  while (@(Get-WmuxProcesses).Count -gt 0 -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250 }
+  $left = @(Get-WmuxProcesses)
   if ($left.Count -gt 0) {
     Warn "wmux still running after 10 s; Stop-Process (last resort)"
     $left | Stop-Process -Force -ErrorAction SilentlyContinue
@@ -404,7 +406,7 @@ $script:SidecarGiven = $PSBoundParameters.ContainsKey("Sidecar")
 $sidecarPath = Resolve-SidecarPath
 $side = Read-Sidecar $sidecarPath
 
-$running = (Get-WmuxProcesses).Count -gt 0
+$running = @(Get-WmuxProcesses).Count -gt 0
 if ($running -and -not $Restart -and -not $Force -and $DryRun) {
   Say "dry run: wmux is running, so a real run needs -Restart (or -Force); previewing the seed only"
 } elseif ($running -and -not $Restart -and -not $Force) {

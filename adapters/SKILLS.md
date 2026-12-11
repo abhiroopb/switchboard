@@ -7,7 +7,7 @@ skill whose description matches the task and paste the body of its `SKILL.md` (a
 references) into the conversation after `adapters/SYSTEM.md`. The third-party skills under
 `system/vendor/skills/` are listed in `THIRD_PARTY_NOTICES.md`.
 
-23 skills.
+24 skills.
 
 | Skill | Use when | File |
 |---|---|---|
@@ -25,6 +25,7 @@ references) into the conversation after `adapters/SYSTEM.md`. The third-party sk
 | `draft-pr` | Push the current branch and open a draft GitHub pull request with a generated title and a description covering what changed, why, and how it was tested. Use when the work on a feature branch is committed and the user asks to push it, open a pull request, or put it up for review. | `.agents/skills/draft-pr/SKILL.md` |
 | `drafting-docs` | Primary writing and document skill. Use when creating, drafting, writing, formatting, building, composing, reviewing, or producing review notes, strategy docs, PRDs, reports, summaries, customer-facing content, or any written document output. Default output is a Markdown note in the switchboard Obsidian vault; Google Docs only when {{OWNER_FIRST}} asks for one. Also use when converting, publishing, or moving any markdown file to Google Docs on request. Owns prose-quality standards and the customer-facing legal-requirements workflow. | `.agents/skills/drafting-docs/SKILL.md` |
 | `free-disk-space` | Survey where disk space goes on a macOS, Windows or Linux developer machine, sort what you find into safe, review and never-touch groups, and delete only the items the user approves one by one. Use when the disk is full or nearly full, when builds fail for lack of space, or when the user asks to reclaim storage. | `.agents/skills/free-disk-space/SKILL.md` |
+| `making-demo-videos` | Turns a narrated screen recording into a finished demo video: title and closing cards from a brand profile, slow click-driven zooms, cleaned and leveled voice, a music bed under the narration, captions, a 1080p 30 fps constant-frame-rate MP4 (optional 4K master), and QA evidence. Runs locally with ffmpeg, OpenCV and Pillow. Use when asked to make, edit, polish, or rebuild a demo video or product walkthrough from a screen recording, or to cut a sound-off companion clip. | `.agents/skills/making-demo-videos/SKILL.md` |
 | `plan-ceo-review` | CEO/founder-mode plan review. Rethink the problem, find the 10-star product, challenge premises, expand scope when it creates a better product. Three modes: SCOPE EXPANSION (dream big), HOLD SCOPE (maximum rigor), SCOPE REDUCTION (strip to essentials). | `.agents/skills/plan-ceo-review/SKILL.md` |
 | `pr-reader` | Read a GitHub pull request with the gh CLI, covering its description, diff, checks and review threads, and return a short summary of purpose, changes by area, risks and open threads. Use when the user shares a pull request link or number and asks what it does, where it stands, or what needs attention. | `.agents/skills/pr-reader/SKILL.md` |
 | `pr-review-replies` | Fetch the unresolved review threads on a GitHub pull request, judge each comment on its merits, make the change or explain why not, commit once per comment and draft replies. Use when the user asks to address, fix or work through review feedback; replies are posted and threads resolved only after the user confirms. | `.agents/skills/pr-review-replies/SKILL.md` |

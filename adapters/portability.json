@@ -3,7 +3,7 @@
   "adapter": 162,
   "amp-only": 113,
   "cmux-only": 77,
-  "portable": 959
+  "portable": 978
  },
  "files": {
   ".agents/skills/asd-ste100/LICENSE": {
@@ -219,6 +219,82 @@
    "reason": "no harness dependency found"
   },
   ".agents/skills/free-disk-space/SKILL.md": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  ".agents/skills/making-demo-videos/SKILL.md": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  ".agents/skills/making-demo-videos/assets/profile.example.json": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  ".agents/skills/making-demo-videos/reference/music-license.md": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  ".agents/skills/making-demo-videos/reference/quality-checklist.md": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  ".agents/skills/making-demo-videos/reference/retention.md": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  ".agents/skills/making-demo-videos/reference/style.md": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  ".agents/skills/making-demo-videos/requirements.txt": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  ".agents/skills/making-demo-videos/scripts/cards.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  ".agents/skills/making-demo-videos/scripts/cfr.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  ".agents/skills/making-demo-videos/scripts/companion.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  ".agents/skills/making-demo-videos/scripts/compose.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  ".agents/skills/making-demo-videos/scripts/ffmpeg_tools.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  ".agents/skills/making-demo-videos/scripts/plan.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  ".agents/skills/making-demo-videos/scripts/produce.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  ".agents/skills/making-demo-videos/scripts/quality.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  ".agents/skills/making-demo-videos/scripts/retention.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  ".agents/skills/making-demo-videos/scripts/sample.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  ".agents/skills/making-demo-videos/scripts/test_making_demo_videos.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  ".agents/skills/making-demo-videos/scripts/transcribe.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },

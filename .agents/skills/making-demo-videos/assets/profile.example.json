@@ -1,0 +1,20 @@
+{
+  "_comment": "Neutral example brand profile. Copy it, point the paths at your own cleared assets, and pass it with --profile. Paths are relative to this file.",
+  "name": "Example brand",
+  "logo": "",
+  "logo_text": "",
+  "font": "",
+  "mono_font": "",
+  "background": "#eeedeb",
+  "text_color": "#111111",
+  "footer": "",
+  "outro_title": "See it for yourself",
+  "outro_url": "",
+  "disclosure": "Demo recorded with sample data.",
+  "screen_rect": [0.0833333, 0.0740741, 0.8333333, 0.8333333],
+  "source_crop_right": 0,
+  "master_4k": false,
+  "music": "standard",
+  "music_cache": "",
+  "icon_animations": {}
+}

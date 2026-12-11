@@ -1,0 +1,6 @@
+# Required (light): ffmpeg and ffprobe 4.4 or newer on PATH or in FFMPEG / FFPROBE, plus
+numpy
+opencv-python-headless
+pillow
+# Optional (large download): local speech-to-text captions and filler detection
+# faster-whisper
