@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "switchboard sign-in",
+  "version": "1.0.0",
+  "description": "Fills one login that switchboard hands it, on the site's exact https sign-in host, in a background tab it opened itself. Nothing else.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA1rLxhRYwmyhdUWlPrF2Yh2uXAmL8Ir9G/QNIrTEXfZTJ8VTIQL8fJyGYEt67/sZQifFXU1dGvTBqv84vpKpTd4CRZJUTXmu9FOjAMYIssRMRiJkkUli/orZkUHE/OEuMYFQm4tcNsARI9y1+gf85OUKvpnvCTKpFg+E5S6R5jp/boe7RzhLyP6KlLENfTiveIY+tCBtxPbOZE7tD3I8TY5REUQn0b4hSiFMeyfEvUgzZa3SUF6M3kmQeQLedYZbrZutSHMl/R3zvx1ai0vjAtz712pByeQlhiLl0zaptBcp9X4483PAruMcz53Nmp4jWmooWKcMFOjGeyMCcyQtaWQIDAQAB",
+  "minimum_chrome_version": "116",
+  "background": {"service_worker": "background.js"},
+  "permissions": ["nativeMessaging", "scripting", "tabs", "alarms", "storage"],
+  "host_permissions": ["https://*/*"]
+}

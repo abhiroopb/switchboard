@@ -131,6 +131,10 @@ Report the summary: passes, warnings and failures. A warning about a tool the us
 
 For the full loop on macOS, start the background loop with `bash system/scripts/install-launchd.sh` after asking: "Start the background loop now? It runs every 10 minutes under your account." On Windows, `install.ps1` already registered the scheduled tasks.
 
+## 7b. Remote access (optional, Windows, off unless the user asks)
+
+Offer it in one line only on Windows: "Want to reach this computer from your phone (Tailscale, RustDesk, the Switchboard Remote app)? It's optional." On a yes, show the plan with `pwsh -NoProfile -File system\remote-access\remote-access.ps1` and point to [docs/remote-access.md](docs/remote-access.md). Do not run it with `-Apply` yourself: it changes who can reach the computer, so the user runs it in their own PowerShell, signs in to Tailscale themselves and types the RustDesk password themselves. The script refuses `-Apply` from an agent session.
+
 ## 8. Finish
 
 Tell the user, in six lines or fewer:

@@ -1,5 +1,24 @@
 # Changes
 
+## 2026-12-11 (1.1.0)
+
+### Remote access (optional, Windows)
+
+- **Reach this computer from your phone.** `system/remote-access/remote-access.ps1` sets up Tailscale on your own tailnet, RustDesk locked to that tailnet (direct IP on 21118, your password, no public ID server or relay, Windows Firewall rules on every adapter but Tailscale's), a phone-only access policy with its own tests, a Tailscale watchdog, the Inbox server shared on the tailnet with `tailscale serve`, the Switchboard Remote download, and pairing by QR code. Off until you run it. Every step shows a plan first, is safe to run again and has an undo, installers are checked against their published SHA-256 and their maker's signature, and the admin part runs under one UAC prompt. See [docs/remote-access.md](docs/remote-access.md).
+- **Travel mode, light.** `system/remote-access/travel-light.ps1 on` with the toggles you pick (keep awake on mains power, screen off and lock, a Windows Update pause renewed daily), checks for the remote apps it finds, and one `off` that puts every change back.
+- **Tested on clean machines.** `.github/workflows/remote-access.yml` installs, re-runs, turns travel mode on and off, and undoes everything on a fresh Windows runner, then pairs Switchboard Remote with the Inbox server on a fresh Android emulator and answers a card.
+
+### Browser sign-in (optional)
+
+- **An agent signs in with your password manager's login, in your own browser.** `system/browser-signin/` is a Chrome extension (Brave and Edge too) with a native host and a CLI. Bitwarden is the default provider, with 1Password and Dashlane as options. It fills only on the site's exact https sign-in host, only into a password field and only in a tab it opened, refuses bank, payment, tax, email and password-manager sites, installs only committed code and updates itself. Install is one Load unpacked. See [docs/browser-signin.md](docs/browser-signin.md).
+
+### Phone Inbox server
+
+- **Everything Switchboard Remote 1.5.6 calls.** The Inbox server now answers the app's Inbox (Needs you, Done, to-dos, Later, swipes, undo), Workers (list, detail, report, hide, New worker), CoS chat, uploads, files and the viewer, with the app's own header, cookie and pairing link. Device names come from `SWITCHBOARD_INBOX_DEVICES`. `inbox_testbed.py` runs a sandboxed server with invented cards for trying the app.
+- **Answers name their question.** An answer that names its question answers only that one, so changing an earlier answer never settles a newer question, and an inbox close never closes your matching to-do.
+- **Home time zone.** `owner_time.py` uses `SWITCHBOARD_TZ` or this computer's own zone, never a fixed default.
+- **Leftover child processes.** On macOS and Linux a finished program's leftover child is stopped, so its output comes back.
+
 ## 2026-12-11
 
 ### Skills

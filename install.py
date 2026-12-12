@@ -503,6 +503,9 @@ def next_steps(d: dict) -> list[str]:
                    "that also turns off the auto-updater and built-in memory")
     elif d["scope"] != "full-loop":
         out.append("Claude Code (optional): install it, then bash system/scripts/install-claude-code.sh")
+    if d["runtime"] == "windows-native":
+        out.append("optional, off unless you want it: reach this computer from your phone (Tailscale, RustDesk, the Switchboard Remote app). "
+                   "pwsh -NoProfile -File system\\remote-access\\remote-access.ps1 shows the plan and changes nothing; see docs/remote-access.md")
     if d["internal_tooling"] == "dormant":
         out.append("connectors: run switchboard login google, then switchboard login slack, then switchboard doctor "
                    "(system/connectors; see .agents/skills/using-connectors/SKILL.md)")

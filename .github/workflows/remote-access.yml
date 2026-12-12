@@ -1,0 +1,250 @@
+name: Remote access (clean Windows and Android)
+
+# End-to-end test of the optional remote access module on clean machines, as a new user would run it:
+#   windows: a fresh Windows runner installs Tailscale and RustDesk for real, applies every step, checks each one,
+#            re-runs to prove nothing changes, turns travel mode on and off, then undoes everything and checks the
+#            computer is back as it was. No Tailscale account is used, so the sign-in and pairing steps report
+#            "Waiting on you", which is what a new user sees before signing in.
+#   android: a fresh Android emulator installs Switchboard Remote from its public release, then a sandbox build of
+#            the same version pairs with this kit's Inbox server and answers a card (an Inbox round trip).
+
+on:
+  push:
+    paths:
+      - "system/remote-access/**"
+      - "system/scripts/inbox*.py"
+      - "system/scripts/test_inbox*.py"
+      - "system/scripts/phone_*.py"
+      - ".github/workflows/remote-access.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Clean Windows install, re-run, travel mode, undo
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      RA: system/remote-access/remote-access.ps1
+      TL: system/remote-access/travel-light.ps1
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - name: Unit tests
+        shell: pwsh
+        run: python -m unittest discover -s system/remote-access -p "test_*.py" -v
+      - name: Record the computer before
+        shell: pwsh
+        run: |
+          $q = { param($s, $n) $o = powercfg /query SCHEME_CURRENT $s $n | Out-String; if ($o -match 'Current AC Power Setting Index:\s*0x([0-9a-fA-F]+)') { [Convert]::ToInt64($Matches[1], 16) } }
+          $before = [ordered]@{
+            standby = (& $q SUB_SLEEP STANDBYIDLE); hibernate = (& $q SUB_SLEEP HIBERNATEIDLE); monitor = (& $q SUB_VIDEO VIDEOIDLE)
+            screensaver_secure = (Get-ItemProperty 'HKCU:\Control Panel\Desktop' -Name ScreenSaverIsSecure -ErrorAction SilentlyContinue).ScreenSaverIsSecure
+            wu_pause = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings' -Name PauseUpdatesExpiryTime -ErrorAction SilentlyContinue).PauseUpdatesExpiryTime
+            tailscale = (Test-Path "$env:ProgramFiles\Tailscale\tailscale.exe"); rustdesk = (Test-Path "$env:ProgramFiles\RustDesk\rustdesk.exe")
+            fw_rules = @(Get-NetFirewallRule -Group 'Switchboard remote access' -ErrorAction SilentlyContinue).Count
+          }
+          $before | ConvertTo-Json | Tee-Object "$env:RUNNER_TEMP\before.json"
+      - name: The plan (no switch) changes nothing
+        shell: pwsh
+        run: |
+          $out = & pwsh -NoProfile -File $env:RA | Out-String
+          Write-Host $out
+          foreach ($s in 'tailscale-install','tailscale-service','rustdesk-install','rustdesk-harden','firewall','tailscale-signin','tailscale-policy','tailscale-watchdog','inbox','phone-app','pair') {
+            if ($out -notmatch [regex]::Escape($s)) { throw "the plan does not list $s" }
+          }
+          if (Test-Path "$env:ProgramFiles\RustDesk\rustdesk.exe") { throw 'the plan installed something' }
+      - name: Plant a folder any user could write (the setup must take it over)
+        shell: pwsh
+        run: |
+          $top = "$env:ProgramData\switchboard"; $dl = "$top\remote-access\downloads"
+          New-Item -ItemType Directory -Path $dl -Force | Out-Null
+          Set-Content -LiteralPath "$dl\planted.txt" -Value 'planted'
+          foreach ($d in $top, "$dl\planted.txt") { icacls $d /grant '*S-1-5-32-545:(OI)(CI)F' /T | Out-Null }
+          icacls "$dl\planted.txt" /grant '*S-1-5-32-545:F' | Out-Null
+      - name: Admin steps, for real
+        shell: pwsh
+        run: |
+          $env:RD_PW = -join ((48..57) + (65..90) + (97..122) | Get-Random -Count 24 | ForEach-Object { [char]$_ })
+          & pwsh -NoProfile -File $env:RA -Apply -Only tailscale-install,tailscale-service,rustdesk-install,rustdesk-harden,firewall -PasswordEnv RD_PW -NonInteractive
+          if ($LASTEXITCODE -ne 0) { throw "apply failed ($LASTEXITCODE)" }
+      - name: Check each admin step
+        shell: pwsh
+        run: |
+          $st = & pwsh -NoProfile -File $env:RA -Status -Json | ConvertFrom-Json
+          $st | Format-Table | Out-String | Write-Host
+          foreach ($r in $st) { if ($r.admin -and -not $r.done) { throw "$($r.step) is not done" } }
+          foreach ($d in "$env:ProgramData\switchboard", "$env:ProgramData\switchboard\remote-access") {
+            $a = Get-Acl $d
+            if (-not $a.AreAccessRulesProtected) { throw "$d still inherits" }
+            foreach ($r in $a.Access) { if ("$($r.IdentityReference)" -match 'Users|Everyone|Authenticated' -and "$($r.FileSystemRights)" -match 'Write|Modify|FullControl|Delete') { throw "$d still lets $($r.IdentityReference) change it" } }
+          }
+          if (Test-Path "$env:ProgramData\switchboard\remote-access\downloads\planted.txt") { throw 'the planted downloads folder was kept' }
+          if (-not (Get-NetFirewallRule -DisplayName 'Switchboard: RustDesk TCP 21118 Tailscale adapter only' -ErrorAction SilentlyContinue)) { throw 'the adapter block is missing' }
+          $ts = Get-Service Tailscale; if ("$($ts.StartType)" -ne 'Automatic') { throw 'Tailscale service is not Automatic' }
+          if ((sc.exe qfailureflag Tailscale | Out-String) -notmatch 'TRUE') { throw 'Tailscale failure flag not set' }
+          $rd = Get-Service RustDesk; if ($rd.Status -ne 'Running' -or "$($rd.StartType)" -ne 'Automatic') { throw "RustDesk service is $($rd.Status)/$($rd.StartType)" }
+          $toml = Get-Content "$env:windir\ServiceProfiles\LocalService\AppData\Roaming\RustDesk\config\RustDesk2.toml" -Raw
+          foreach ($want in "whitelist = '100.64.0.0/10'", "custom-rendezvous-server = '127.0.0.1'", "relay-server = '127.0.0.1'", "direct-server = 'Y'", "approve-mode = 'password'", "allow-remote-config-modification = 'N'") {
+            if ($toml -notmatch [regex]::Escape($want)) { throw "RustDesk settings miss $want" }
+          }
+          $rules = @(Get-NetFirewallRule -Group 'Switchboard remote access')
+          if ($rules.Count -lt 2) { throw "expected the firewall rules, found $($rules.Count)" }
+          $addr = (Get-NetFirewallRule -DisplayName 'Switchboard: RustDesk TCP 21118 tailnet only' | Get-NetFirewallAddressFilter).RemoteAddress
+          if (-not ($addr -match '100\.63\.255\.255')) { throw "firewall rule does not exclude the Tailscale range: $addr" }
+          Start-Sleep -Seconds 10
+          $listen = Get-NetTCPConnection -LocalPort 21118 -State Listen -ErrorAction SilentlyContinue
+          Write-Host "RustDesk direct port listening: $([bool]$listen)"
+      - name: Re-run changes nothing (idempotent) and leaves RustDesk running
+        shell: pwsh
+        run: |
+          $pid0 = (Get-CimInstance Win32_Service -Filter "Name='RustDesk'").ProcessId
+          $out = & pwsh -NoProfile -File $env:RA -Apply -Only tailscale-install,tailscale-service,rustdesk-install,rustdesk-harden -NonInteractive | Out-String
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0) { throw 're-run failed' }
+          if (([regex]::Matches($out, 'already done')).Count -lt 4) { throw 'a step ran again' }
+          $pid1 = (Get-CimInstance Win32_Service -Filter "Name='RustDesk'").ProcessId
+          if ($pid0 -ne $pid1) { throw "RustDesk restarted on re-run ($pid0 -> $pid1)" }
+      - name: Undoing only the firewall stops RustDesk, and both come back
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -File $env:RA -Undo -Only firewall
+          if ($LASTEXITCODE -ne 0) { throw 'firewall undo failed' }
+          $rd = Get-Service RustDesk; if ($rd.Status -ne 'Stopped' -or "$($rd.StartType)" -ne 'Disabled') { throw "RustDesk is $($rd.Status)/$($rd.StartType) without its firewall rules" }
+          $env:RD_PW = -join ((48..57) + (65..90) + (97..122) | Get-Random -Count 24 | ForEach-Object { [char]$_ })
+          & pwsh -NoProfile -File $env:RA -Apply -Only firewall,rustdesk-harden -PasswordEnv RD_PW -NonInteractive
+          if ($LASTEXITCODE -ne 0) { throw 're-apply failed' }
+          if ((Get-Service RustDesk).Status -ne 'Running') { throw 'RustDesk did not come back' }
+      - name: Your steps, before you sign in
+        shell: pwsh
+        run: |
+          $out = & pwsh -NoProfile -File $env:RA -Apply -Only tailscale-signin,tailscale-policy,tailscale-watchdog,inbox,phone-app,pair -NonInteractive -StateDir "$env:RUNNER_TEMP\ra" | Out-String
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0) { throw "user steps failed ($LASTEXITCODE)" }
+          if ($out -notmatch 'Waiting on you: Tailscale is not signed in') { throw 'sign-in step did not wait on the user' }
+          if ($out -notmatch 'github.com/abhiroopb/switchboard-remote/releases/latest') { throw 'no app link' }
+          if (-not (Get-ScheduledTask -TaskPath '\switchboard\' -TaskName 'switchboard-tailscale-watchdog' -ErrorAction SilentlyContinue)) { throw 'watchdog task missing' }
+          python system/remote-access/test_remote_access.py --check-policy "$env:RUNNER_TEMP\ra\tailscale-policy.hujson"
+          if ($LASTEXITCODE -ne 0) { throw 'policy file is not valid' }
+          $w = & pwsh -NoProfile -File system/remote-access/tailscale-watchdog.ps1 -Once -NoAction -StateDir "$env:RUNNER_TEMP\ra" | ConvertFrom-Json
+          Write-Host "watchdog: $($w | ConvertTo-Json -Compress)"
+          if ($w.state -eq 'Running' -or $w.state -eq 'absent') { throw "watchdog read $($w.state) on a signed-out Tailscale" }
+      - name: Travel mode on, then off
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -File $env:TL plan
+          & pwsh -NoProfile -File $env:TL on -KeepAwake -ScreenOffLock -ScreenMinutes 7 -PauseUpdates -Apps tailscale,rustdesk -NonInteractive
+          if ($LASTEXITCODE -ne 0) { throw 'travel on failed' }
+          $s = & pwsh -NoProfile -File $env:TL status -Json | ConvertFrom-Json
+          Write-Host ($s | ConvertTo-Json -Compress)
+          if (-not ($s.keep_awake -and $s.screen_off_lock -and $s.pause_updates -and $s.update_pause_until)) { throw 'a toggle is not on' }
+          $o = powercfg /query SCHEME_CURRENT SUB_SLEEP STANDBYIDLE | Out-String
+          if ($o -notmatch 'Current AC Power Setting Index:\s*0x00000000') { throw 'standby on AC is not Never' }
+          if (-not (Get-ScheduledTask -TaskPath '\switchboard\' -TaskName 'switchboard-travel-update-pause' -ErrorAction SilentlyContinue)) { throw 'pause renewal task missing' }
+          $act = (Get-ScheduledTask -TaskPath '\switchboard\' -TaskName 'switchboard-travel-update-pause').Actions[0].Arguments
+          if ($act -notmatch '-EncodedCommand' -or $act -match '-File') { throw 'the SYSTEM task runs a file' }
+          & pwsh -NoProfile -File $env:TL off
+          if ($LASTEXITCODE -ne 0) { throw 'travel off failed' }
+          & pwsh -NoProfile -File $env:TL off   # a second off is harmless
+          $before = Get-Content "$env:RUNNER_TEMP\before.json" -Raw | ConvertFrom-Json
+          $q = { param($s, $n) $o = powercfg /query SCHEME_CURRENT $s $n | Out-String; if ($o -match 'Current AC Power Setting Index:\s*0x([0-9a-fA-F]+)') { [Convert]::ToInt64($Matches[1], 16) } }
+          if ((& $q SUB_SLEEP STANDBYIDLE) -ne $before.standby -or (& $q SUB_SLEEP HIBERNATEIDLE) -ne $before.hibernate -or (& $q SUB_VIDEO VIDEOIDLE) -ne $before.monitor) { throw 'power settings not restored' }
+          $wu = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings' -Name PauseUpdatesExpiryTime -ErrorAction SilentlyContinue).PauseUpdatesExpiryTime
+          if ("$wu" -ne "$($before.wu_pause)") { throw "update pause not restored ($wu)" }
+          $sec = (Get-ItemProperty 'HKCU:\Control Panel\Desktop' -Name ScreenSaverIsSecure -ErrorAction SilentlyContinue).ScreenSaverIsSecure
+          if ("$sec" -ne "$($before.screensaver_secure)") { throw "screen saver lock not restored ($sec)" }
+          if (Get-ScheduledTask -TaskPath '\switchboard\' -TaskName 'switchboard-travel-update-pause' -ErrorAction SilentlyContinue) { throw 'pause task left behind' }
+      - name: Undo everything, including the apps
+        shell: pwsh
+        run: |
+          & pwsh -NoProfile -File $env:RA -Undo -StateDir "$env:RUNNER_TEMP\ra"
+          if ($LASTEXITCODE -ne 0) { throw 'undo (user part) failed' }
+          & pwsh -NoProfile -File $env:RA -Undo -Uninstall
+          if ($LASTEXITCODE -ne 0) { throw 'undo failed' }
+          & pwsh -NoProfile -File $env:RA -Undo -Uninstall   # a second undo is harmless
+          if ($LASTEXITCODE -ne 0) { throw 'second undo failed' }
+          Start-Sleep -Seconds 15
+          if (@(Get-NetFirewallRule -Group 'Switchboard remote access' -ErrorAction SilentlyContinue).Count) { throw 'firewall rules left' }
+          if (Get-ScheduledTask -TaskPath '\switchboard\' -TaskName 'switchboard-tailscale-watchdog' -ErrorAction SilentlyContinue) { throw 'watchdog task left' }
+          if (Test-Path "$env:ProgramFiles\RustDesk\rustdesk.exe") { throw 'RustDesk still installed' }
+          if (Test-Path "$env:ProgramFiles\Tailscale\tailscale.exe") { throw 'Tailscale still installed' }
+          if (Test-Path "$env:RUNNER_TEMP\ra\tailscale-policy.hujson") { throw 'policy file left' }
+          Write-Host 'The computer is back as it was.'
+
+  android:
+    name: Clean Android emulator, app install, pairing and an Inbox round trip
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      APP_URL: https://github.com/abhiroopb/switchboard-remote
+      APP_TAG: v1.5.6
+      # From the app's README ("The release APK's SHA-256 fingerprint").
+      APP_CERT_SHA256: C2:F1:29:77:2F:B3:CC:0D:5D:41:DB:70:9F:E3:04:E9:39:22:D6:77:15:4C:56:8E:21:66:C7:0D:D1:35:24:0E
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Inbox server tests (sandboxed, invented data)
+        env:
+          SWITCHBOARD_TEST_SANDBOX: "1"
+        run: |
+          python -m pip install --quiet pyyaml pillow
+          cd system/scripts
+          fail=0
+          for t in test_inbox*.py test_phone_*.py test_owner_reminders.py test_owner_time.py test_app_push.py; do
+            [ -f "$t" ] || continue
+            if python -m unittest "${t%.py}" > "$RUNNER_TEMP/$t.log" 2>&1; then echo "$t: $(tail -1 "$RUNNER_TEMP/$t.log")"
+            else echo "$t: FAILED"; tail -40 "$RUNNER_TEMP/$t.log"; fail=1; fi
+          done
+          exit $fail
+      - name: Fetch the public app release and its source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/app"
+          gh release download "$APP_TAG" -R "${APP_URL#https://github.com/}" -p "*.apk" -D "$RUNNER_TEMP/app"
+          ls -la "$RUNNER_TEMP/app"
+          git clone --depth 1 --branch "$APP_TAG" "$APP_URL.git" app-src
+      - name: The app's Gradle wrapper is the real one
+        uses: gradle/actions/wrapper-validation@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+        with:
+          min-wrapper-count: 1
+      - name: The release APK carries the app's published signing key
+        run: |
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          got=$("$APKSIGNER" verify --print-certs "$RUNNER_TEMP"/app/*.apk | sed -n 's/.*SHA-256 digest: //p' | head -1 | tr 'a-f' 'A-F')
+          want=$(echo "$APP_CERT_SHA256" | tr -d ':')
+          echo "signing key $got"
+          [ "$got" = "$want" ] || { echo "the release APK is not signed with the published key"; exit 1; }
+      - name: Build the sandbox test build of the same version
+        working-directory: app-src
+        run: chmod +x gradlew && ./gradlew --no-daemon assembleDebug -PsbSandbox=true -PsbTestBuild=true
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Emulator run
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
+          script: python3 system/remote-access/android_e2e.py --release-dir "$RUNNER_TEMP/app" --sandbox-apk "app-src/app/build/outputs/apk/debug" --out "$RUNNER_TEMP/android-e2e"
+      - name: Screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: android-e2e
+          path: ${{ runner.temp }}/android-e2e

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pins the phone inbox (rt-9ec7257b48de): inbox.py's live list and codes, and inbox_server.py's checks.
+"""Pins the phone inbox: inbox.py's live list and codes, and inbox_server.py's checks.
 
 Wrong impls these catch: questions on finished tasks, old items, drafts or stuck tasks listed as live asks; a summary
 that carries task ids or paths; an option without its exact reply; a code that sends after its ask was answered or
@@ -20,6 +20,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parent
 FIX = SCRIPTS / "fixtures"
@@ -103,7 +104,7 @@ class Collect(Env):
     def test_list_text(self) -> None:
         text = self.inbox.render_list(self.inbox.collect(), "now")
         self.assertIn("**1a · Alfama guesthouse** (default)", text)
-        self.assertIn("Sends “Answer to your question: (a) Alfama guesthouse”, goes to the running worker", text)
+        self.assertIn("Sends “Answer to your question q1: (a) Alfama guesthouse”, goes to the running worker", text)
         self.assertIn("records it, starts nothing", text)   # drop on a blocked task
         self.assertIn("1 follow-up step on your to-do list", text)
         self.assertNotIn("Recipe App", text)
@@ -134,6 +135,74 @@ class Safety(Env):
         self.inbox.deliver(item, "my private words about the hotel", record_only=False, via="phone-inbox")
         self.assertTrue(lines)
         self.assertFalse(any("private words" in line for line in lines))
+
+
+class CodeCard(Env):
+    """ask-cos.sh --code: the code goes to the one-time hand-off, never into the steer or a record. The hand-off
+    (signin_code.py) is optional; an install without it refuses a typed code. The code here is invented."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        os.environ.update(SWITCHBOARD_SIGNIN_CODE_DIR=str(Path(self.tmp) / "codes"),
+                          SWITCHBOARD_SIGNIN_CODE_LOG=str(Path(self.tmp) / "codes.jsonl"))
+        import inbox_server
+        try:
+            import signin_code
+        except ImportError:
+            signin_code = None
+        self.srv, self.codes = inbox_server, signin_code
+
+    def need_hand_off(self) -> None:
+        if self.codes is None:
+            self.skipTest("signin_code.py is not part of this install")
+
+    def test_without_the_hand_off_a_code_is_refused_and_kept_nowhere(self) -> None:
+        with mock.patch.dict(sys.modules, {"signin_code": None}):
+            status, out = self.srv.code_answer(self.code_question(), "482913", False, "")
+        self.assertEqual((status, out["state"]), (400, "refused"))
+        self.assertNotIn("482913", json.dumps(out))
+        self.assertFalse((Path(self.tmp) / "codes").exists())
+
+    def code_question(self, expires: str = "2026-12-09T02:50:00Z", status: str = "active") -> dict:
+        def mutate(data):
+            row = data["tasks"][0]
+            row["status"] = status
+            row["worker_questions"][0].update(code={"site": "example.com", "expires_at": expires},
+                                              summary="Code needed for example.com")
+        self.set_ledger(mutate)
+        return next(i for i in self.inbox.collect()["items"] if i.get("code"))
+
+    def test_item_carries_the_site_expiry_and_a_code_composer(self) -> None:
+        item = self.code_question()
+        self.assertEqual(item["code"], {"site": "example.com", "expires_at": "2026-12-09T02:50:00Z", "open": True})
+        self.assertEqual(item["composer"]["mode"], "code")
+        self.assertEqual(self.srv.api_item(item)["code"]["site"], "example.com")
+
+    def test_code_goes_to_the_hand_off_and_the_steer_only_says_ready(self) -> None:
+        self.need_hand_off()
+        item = self.code_question()
+        started: list[dict] = []
+        real = self.srv.start_answer
+        self.srv.start_answer = lambda it, **kw: started.append(kw) or {"state": "accepted", "id": "j1"}
+        try:
+            status, out = self.srv.code_answer(item, "482 913", False, "")
+        finally:
+            self.srv.start_answer = real
+        self.assertEqual((status, out["state"]), (202, "accepted"))
+        [kw] = started
+        self.assertNotIn("482", json.dumps(kw))
+        self.assertIn("signin_code.py take --task-id rt-aaaaaaaaaaa1 --qid q1", kw["reply"])
+        self.assertNotIn("482", (Path(self.tmp) / "codes.jsonl").read_text(encoding="utf-8"))
+        taken = self.codes.take("rt-aaaaaaaaaaa1", "q1")
+        self.assertEqual((taken["ok"], taken["code"], taken["site"]), (True, "482913", "example.com"))
+        self.assertFalse(self.codes.take("rt-aaaaaaaaaaa1", "q1")["ok"])   # read once
+
+    def test_closed_window_stopped_worker_and_images_send_nothing(self) -> None:
+        self.need_hand_off()
+        self.assertEqual(self.srv.code_answer(self.code_question(expires="2026-12-09T02:40:00Z"), "482913", False, "")[0], 409)
+        self.assertEqual(self.srv.code_answer(self.code_question(), "482913", True, "")[0], 400)
+        self.assertEqual(self.srv.code_answer(self.code_question(), "not a code!", False, "")[0], 400)
+        self.assertFalse((Path(self.tmp) / "codes").exists() and any((Path(self.tmp) / "codes").iterdir()))
 
 
 class Answer(Env):
@@ -178,7 +247,7 @@ class Answer(Env):
 
 
 class Closure(Env):
-    """rt-0e76a278cda6. Wrong impls
+    """. Wrong impls
     these catch: a question answered by a steer on a continuation, a record-only ruling, or an answer to a later
     question still listed; a finished task's question kept after a later task on its workstream ran; a worker's own
     annotate or an auto-answered browser question counted as the owner's answer; a follow-up a later task covered,
@@ -207,16 +276,16 @@ class Closure(Env):
 
     def test_continuation_after_the_question_answers_it(self) -> None:
         self.assertTrue(self.q2_live())
-        self.add_row(id="rt-bbbbbbbbbbb1", status="done", workstream="home-server", continuation_of="rt-aaaaaaaaaaa2",
+        self.add_row(id="rt-bbbbbbbbbbb1", status="done", workstream="home-network", continuation_of="rt-aaaaaaaaaaa2",
                      created_at="2026-12-09T01:30:00Z")   # started before the question: answers nothing
         self.assertTrue(self.q2_live())
-        self.add_row(id="rt-bbbbbbbbbbb2", status="active", workstream="home-server", continuation_of="rt-bbbbbbbbbbb1",
+        self.add_row(id="rt-bbbbbbbbbbb2", status="active", workstream="home-network", continuation_of="rt-bbbbbbbbbbb1",
                      created_at="2026-12-09T02:00:00Z")   # anywhere in the chain, after the question
         self.assertFalse(self.q2_live())
         self.assertEqual(self.inbox.collect()["folded"]["closed"], 1)
 
     def test_supplemental_row_answers_nothing(self) -> None:
-        self.add_row(id="rt-bbbbbbbbbbb3", status="active", workstream="home-server", continuation_of="rt-aaaaaaaaaaa2",
+        self.add_row(id="rt-bbbbbbbbbbb3", status="active", workstream="home-network", continuation_of="rt-aaaaaaaaaaa2",
                      supplemental=True, created_at="2026-12-09T02:00:00Z")
         self.assertTrue(self.q2_live())
 
@@ -242,12 +311,32 @@ class Closure(Env):
         self.assertFalse(self.q2_live())
 
     def test_finished_task_superseded_by_a_later_one(self) -> None:
-        self.add_row(id="rt-bbbbbbbbbbb4", status="done", workstream="old-task", created_at="2026-12-02T00:00:00Z")
+        # a later done task on the workstream settles the question only when its report says this
+        # task's step was done. Merely finishing later on a busy workstream settles nothing.
+        self.add_row(id="rt-bbbbbbbbbbb4", status="done", workstream="old-task", created_at="2026-12-02T00:00:00Z",
+                     summary="Unrelated work on the same workstream is finished.")
+        data = self.inbox.collect()
+        self.assertEqual((data["folded"]["finished_questions"], data["folded"]["closed"]), (1, 0))
+        self.set_ledger(lambda d: [r.update(summary="The rt-aaaaaaaaaaa9 step is done.") for r in d["tasks"]
+                                   if r["id"] == "rt-bbbbbbbbbbb4"])
         data = self.inbox.collect()
         self.assertEqual((data["folded"]["finished_questions"], data["folded"]["closed"]), (0, 1))
         # a blocked row is not finished: another task on its workstream does not answer its question
-        self.add_row(id="rt-bbbbbbbbbbb5", status="done", workstream="home-server", created_at="2026-12-09T02:00:00Z")
+        self.add_row(id="rt-bbbbbbbbbbb5", status="done", workstream="home-network", created_at="2026-12-09T02:00:00Z")
         self.assertTrue(self.q2_live())
+
+    def test_question_on_a_task_that_finished_after_it_is_settled(self) -> None:
+        # a worker goes on with its default; once its task finished done or was cancelled, the
+        # question waits on nobody. Wrong impls: still counted as open; a failed task's question settled too; a
+        # task that ended before the question (or at the same moment) settles it.
+        led = lambda: self.inbox.collect()["folded"]
+        self.assertEqual((led()["finished_questions"], led()["closed"]), (1, 0))   # ended when it asked
+        for status, closed in (("done", 1), ("cancelled", 1), ("failed", 0)):
+            self.set_ledger(lambda d: [r.update(status=status, finished_at="2026-12-01T02:00:00Z")
+                                       for r in d["tasks"] if r["id"] == "rt-aaaaaaaaaaa9"])
+            self.assertEqual(led()["closed"], closed, status)
+        rc, out = self.run_cli("sweep")
+        self.assertEqual(out["questions"], [])   # failed: nothing to sweep
 
     def followup_live(self) -> bool:
         return any(i["key"] == "f:task:rt-aaaaaaaaaaa5:1" for i in self.inbox.collect()["items"])
@@ -290,8 +379,8 @@ class Closure(Env):
     def test_sibling_continuation_answers_nothing(self) -> None:
         # code review: a question on continuation C1 stayed live when another continuation of the same parent began
         self.set_ledger(lambda d: [r.update(continuation_of="rt-root00000000") for r in d["tasks"] if r["id"] == "rt-aaaaaaaaaaa2"])
-        self.add_row(id="rt-root00000000", status="done", workstream="home-server", created_at="2026-12-08T00:00:00Z")
-        self.add_row(id="rt-bbbbbbbbbbc2", status="active", workstream="home-server", continuation_of="rt-root00000000",
+        self.add_row(id="rt-root00000000", status="done", workstream="home-network", created_at="2026-12-08T00:00:00Z")
+        self.add_row(id="rt-bbbbbbbbbbc2", status="active", workstream="home-network", continuation_of="rt-root00000000",
                      created_at="2026-12-09T02:00:00Z")
         self.assertTrue(self.q2_live())
 
@@ -314,7 +403,7 @@ class Closure(Env):
         # code review: one report raised two steps; dismissing one closed both to-dos
         import owner_action_capture as capture
         todos = [{"title": "Upload the lasagna photos to the shared recipe album"},
-                 {"title": "Pick the recipe app icon, which unblocks the store listing"}]
+                 {"title": "Pick the personal website hosting, which unblocks public pages"}]
         picked = self.inbox.matching_todos(todos, "The owner uploads the lasagna photos to the shared recipe album.",
                                            capture.same_action)
         self.assertEqual([t["title"] for t in picked], [todos[0]["title"]])
@@ -390,7 +479,7 @@ class Closure(Env):
         self.assertIn("no open follow-up", out["results"][0]["line"])
 
     def test_sweep_writes_back_once(self) -> None:
-        self.add_row(id="rt-bbbbbbbbbbb2", status="active", workstream="home-server", continuation_of="rt-aaaaaaaaaaa2",
+        self.add_row(id="rt-bbbbbbbbbbb2", status="active", workstream="home-network", continuation_of="rt-aaaaaaaaaaa2",
                      created_at="2026-12-09T02:00:00Z")
         self.add_row(id="rt-bbbbbbbbbbb6", status="done", workstream="recipe-app", created_at="2026-12-09T01:30:00Z",
                      summary="The step rt-aaaaaaaaaaa5 raised is done.")
@@ -416,6 +505,68 @@ class Closure(Env):
         row["continuation_of"] = None
         led = inbox_closure.Ledger([row])
         self.assertEqual(inbox_closure.question_closed(row, row["worker_questions"][0], led), "")
+
+
+class Later(Env):
+    """. Wrong impls
+    these catch: a step seen long ago still a card; a step that changed kept in Later; Later on an ask; the cached
+    list not seeing a ledger change."""
+
+    def steps(self) -> list[dict]:
+        return [i for i in self.inbox.collect()["items"] if i["kind"] in self.inbox.STEP_KINDS]
+
+    def test_seen_then_later(self) -> None:
+        steps = self.steps()
+        self.assertEqual(len(steps), 1)
+        self.assertEqual(self.inbox.later_keys(steps), set())
+        self.inbox.note_seen(steps)
+        self.assertEqual(self.inbox.later_keys(steps), set())                  # just seen: still a card
+        os.environ["INBOX_NOW"] = "2026-12-09T03:16:00Z"                        # 31 minutes on
+        self.assertEqual(self.inbox.later_keys(steps), {steps[0]["key"]})
+        self.inbox.note_seen(steps)                                             # seeing it again keeps the first time
+        self.assertEqual(self.inbox.later_keys(steps), {steps[0]["key"]})
+        changed = [dict(steps[0], version="v-new")]
+        self.assertEqual(self.inbox.later_keys(changed), set())                # a changed step shows again
+
+    def test_a_new_step_keeps_the_folded_ones_folded(self) -> None:
+        # Code review: pruning to the shown steps brought every folded step back whenever a new one arrived.
+        a = self.steps()[0]
+        b = dict(a, key="f:task:rt-bbbbbbbbbbbb:1", version="vb")
+        self.inbox.note_seen([a], {a["key"]})
+        os.environ["INBOX_NOW"] = "2026-12-09T03:16:00Z"
+        self.assertEqual(self.inbox.later_keys([a, b]), {a["key"]})
+        self.inbox.note_seen([b], {a["key"], b["key"]})                          # B is new and on screen
+        self.assertEqual(self.inbox.later_keys([a, b]), {a["key"]})
+
+    def test_two_devices_write_at_once(self) -> None:
+        # Code review: every thread shared one temp file name, so two held requests made /api/inbox fail.
+        import threading as th
+        a = self.steps()[0]
+        errors = []
+
+        def run(n: int) -> None:
+            for i in range(60):
+                try:
+                    self.inbox.note_seen([dict(a, version=f"v{n}-{i}")], {a["key"]})
+                    if i % 10 == 0:
+                        self.inbox.mark_later(dict(a, version=f"v{n}-{i}"))
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+        threads = [th.Thread(target=run, args=(n,)) for n in range(3)]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        self.assertEqual(errors, [])
+
+    def test_later_button(self) -> None:
+        steps = self.steps()
+        self.inbox.mark_later(steps[0])
+        self.assertEqual(self.inbox.later_keys(steps), {steps[0]["key"]})
+
+    def test_signature_follows_the_ledger(self) -> None:
+        before = self.inbox.inputs_signature()
+        self.assertEqual(before, self.inbox.inputs_signature())
+        self.set_ledger(lambda d: d["tasks"][0].update(status="done"))
+        self.assertNotEqual(before, self.inbox.inputs_signature())
 
 
 class Server(Env):
@@ -493,7 +644,7 @@ class Server(Env):
         self.assertNotIn("script-src", csp)
         self.assertNotIn("<script", page.text)
         self.assertIn("Alfama guesthouse", page.text)
-        self.assertIn("Answer to your question: (a) Alfama guesthouse", page.text)
+        self.assertIn("Answer to your question q1: (a) Alfama guesthouse", page.text)
         self.assertEqual(page.getheader("Referrer-Policy"), "same-origin")   # no-referrer sends Origin: null on POST
         self.assertIn("&amp;v=", page.text)
         confirm = self.req("GET", link(self.inbox, "q:rt-aaaaaaaaaaa1:q1", "b"), cookie=cookie)
@@ -511,7 +662,7 @@ class Server(Env):
         self.assertIn("Trip Planning: Chiado hotel, from the phone", after)   # sent lately, so a stray send shows
 
     def test_dismiss_followup_needs_its_confirm(self) -> None:
-        # rt-0e76a278cda6: a follow-up card carries Dismiss; only the confirm screen's button closes it
+        # a follow-up card carries Dismiss; only the confirm screen's button closes it
         cookie = self.pair()
         page = self.req("GET", "/", cookie=cookie).text
         self.assertEqual(page.count("Dismiss, it is done"), 1)   # the follow-up card only, never an ask
@@ -568,7 +719,7 @@ class Server(Env):
         self.assertEqual(conn.getresponse().status, 303)   # answered at once, no thread left reading
 
     def test_pair_link_fills_the_code(self) -> None:
-        # rt-8b37fec7be6f: the app's QR scan opens /pair?code=..., so pairing is one tap with nothing typed
+        # the app's QR scan opens /pair?code=..., so pairing is one tap with nothing typed
         page = self.req("GET", "/pair?code=abcd-2345").text
         self.assertIn('value="ABCD-2345"', page)
         hostile = self.req("GET", "/pair?code=%22%3E%3Cscript%3E").text
@@ -577,7 +728,7 @@ class Server(Env):
         self.assertEqual(self.req("GET", "/pair?code=ABCD2345", login="").status, 403)   # still tailnet only
 
     def test_api_events(self) -> None:
-        # rt-8b37fec7be6f: the Inbox app's held request for new push events
+        # the Inbox app's held request for new push events
         import app_push
         os.environ["SWITCHBOARD_APP_PUSH_ROOT"] = self.tmp
         os.environ["SWITCHBOARD_APP_PUSH"] = "on"
@@ -590,7 +741,8 @@ class Server(Env):
         app_push.add("question", 1, Path(self.tmp), "Trip Planning", "Pick a hotel")
         got = json.loads(self.req("GET", "/api/events?after=0&wait=5", cookie=cookie).text)
         self.assertEqual([e["kind"] for e in got["events"]], ["question"])
-        self.assertIn("Trip Planning", got["events"][0]["body"])
+        self.assertEqual(got["events"][0]["title"], "Trip Planning · question")   # descriptive title
+        self.assertIn("Pick a hotel", got["events"][0]["body"])
         self.assertNotIn("rt-", json.dumps(got))                                # no task ids reach the phone
         self.assertGreater(got["latest"], 0)
         import time as _t
@@ -606,7 +758,7 @@ class Server(Env):
         from unittest import mock
         srv = self.srv_mod
         self.assertEqual((srv.protocol_version("switchboard-inbox 2"), srv.protocol_version("junk")), (2, 0))
-        with mock.patch.object(srv, "health", return_value="switchboard-inbox 9"), \
+        with mock.patch.object(srv, "health", return_value="switchboard-inbox 99"), \
              mock.patch.object(srv, "listener_info") as info:
             self.assertEqual(srv.replace_older(1), "")                            # newer: never stopped
             info.assert_not_called()
@@ -617,7 +769,7 @@ class Server(Env):
             run.assert_not_called()
 
     def test_health_probe_reads_past_the_headers(self) -> None:
-        # rt-8b37fec7be6f: one recv() saw only the headers on Windows, so ensure started a second server each tick
+        # one recv saw only the headers on Windows, so ensure started a second server each tick
         import inbox_server
         from http.server import ThreadingHTTPServer
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), inbox_server.Handler)
@@ -634,6 +786,266 @@ class Server(Env):
         import argparse
         self.assertEqual(self.srv_mod.command_pair(argparse.Namespace(label="Phone", port=0)), 2)
         self.assertEqual(self.srv_mod.command_revoke(argparse.Namespace(label="all")), 2)
+
+
+class ReminderCards(Env):
+    """Owner reminders (owner_reminders.py): a reminder that went out is a card first in the inbox,
+    and Done goes to the to-do list, never to a worker."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        tmp = Path(self.tmp)
+        os.environ.update(SWITCHBOARD_OWNER_REMINDERS_TODO=str(tmp / "todo.json"), SWITCHBOARD_OWNER_REMINDERS_STATE=str(tmp / "rem.json"),
+                          SWITCHBOARD_APP_PUSH_ROOT=str(tmp), SWITCHBOARD_OWNER_ZONE_FILE=str(tmp / "zone.json"), SWITCHBOARD_TZ="",
+                          SWITCHBOARD_OWNER_REMINDERS="on", SWITCHBOARD_APP_PUSH="on", SWITCHBOARD_PHONE_PUSH_QUIET="22-7",
+                          INBOX_NOW="2026-12-10T17:05:00Z", SWITCHBOARD_OWNER_REMINDERS_NOW="2026-12-10T17:05:00Z")
+        # The times below are 9 AM Pacific, so the home zone is pinned to it, whatever this computer's own zone is.
+        import owner_time
+        if owner_time._zone_named("America/Los_Angeles") is None:
+            self.skipTest("no time zone database here (pip install tzdata)")
+        os.environ["SWITCHBOARD_TZ"] = "America/Los_Angeles"
+        (tmp / "todo.json").write_text(json.dumps({"items": [
+            {"id": "todo-flight", "title": "Check in for the flight", "priority": "P1", "status": "open",
+             "due": "2026-12-10", "remind": True}]}), encoding="utf-8")
+        import owner_reminders
+        from datetime import datetime, timezone
+        owner_reminders.tick(now=datetime(2026, 12, 10, 17, 1, tzinfo=timezone.utc))   # 9:01 AM PT
+
+    def test_card_first_with_done_and_snooze(self) -> None:
+        card = self.inbox.collect()["items"][0]
+        self.assertEqual((card["kind"], card["summary"], card["context"]),
+                         ("reminder", "Reminder: Check in for the flight", "Due today, all day"))
+        self.assertEqual([o["label"] for o in card["options"]], ["Done", "Snooze 1 hour", "Snooze until tomorrow"])
+        self.assertEqual(self.inbox.option_effect(card, card["options"][0]), "closes the to-do")
+        import inbox_server
+        self.assertEqual(inbox_server.api_item(card)["emoji"], "⏰")
+        self.assertFalse(inbox_server.api_item(card)["dismissable"])
+
+    def test_done_closes_the_todo_and_the_card(self) -> None:
+        os.environ["INBOX_DRY_RUN"] = "0"
+        card = self.inbox.collect()["items"][0]
+        out = self.inbox.deliver(card, card["options"][0]["reply"], record_only=False, via="phone-inbox", label="Done")
+        self.assertTrue(out["ok"], out)
+        todo = json.loads((Path(self.tmp) / "todo.json").read_text(encoding="utf-8"))["items"][0]
+        self.assertEqual(todo["status"], "done")
+        self.assertEqual([i for i in self.inbox.collect()["items"] if i["kind"] == "reminder"], [])
+
+    def test_a_free_text_reply_is_refused(self) -> None:
+        card = self.inbox.collect()["items"][0]
+        out = self.inbox.deliver(card, "please do it for me", record_only=False, via="phone-inbox")
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["state"], "refused")
+
+
+class CosDecisions(Env):
+    """CoS's own owner decisions (cos_decisions.py): in Needs you and the CoS list, answered as a steer
+    on their task or as a recorded ruling, gone once answered, closed or steered. The rest of that task's tests are in
+    test_inbox_decisions.py."""
+    TASK = "rt-cccccccccc01"
+    QUESTION = "When should the archive merge run: Sunday, or next week?"
+    OPTIONS = ("Keep Sunday: the worker merges Sun Dec 13 and you click Continue once from the trip.",
+               "Wait until you're home: the same plan after Dec 27, clicked in person.")
+
+    def setUp(self) -> None:
+        super().setUp()
+        os.environ["INBOX_REMINDERS"] = "off"
+
+    def needs(self) -> list[dict]:
+        return self.inbox.needs_you(self.inbox.collect())
+
+    def cli(self, *argv: str) -> tuple[int, dict]:
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = self.inbox.main(list(argv))
+        return rc, json.loads(buf.getvalue())
+
+    def add_task(self, status: str) -> None:
+        row = {"id": self.TASK, "status": status, "workstream": "alpha", "created_at": "2026-12-09T00:30:00Z",
+               "updated_at": "2026-12-09T01:10:00Z", "summary": "Queued.", "worker_questions": []}
+        self.set_ledger(lambda d: d["tasks"].append(row))
+
+    def add(self, *extra: str) -> dict:
+        argv = ["decision", "add", "--question", self.QUESTION, "--lean", "a", "--reason", "The folders get tidied now."]
+        for o in self.OPTIONS:
+            argv += ["--option", o]
+        rc, out = self.cli(*argv, *extra)
+        self.assertEqual(rc, 0, out)
+        return out
+
+    def item(self) -> dict | None:
+        return next((i for i in self.needs() if str(i["key"]).startswith("o:")), None)
+
+    def test_shows_in_needs_you_and_the_cos_list(self) -> None:
+        out = self.add()
+        self.assertTrue(out["shown"])
+        item = self.item()
+        self.assertEqual(item["kind"], "ruling")
+        self.assertIn(self.QUESTION, item["summary"])
+        self.assertEqual([o["label"] for o in item["options"]], ["Keep Sunday", "Wait until you're home"])
+        self.assertEqual([o["lean"] for o in item["options"]], [True, False])
+        self.assertEqual(item["options"][0]["reason"], "The folders get tidied now.")
+        text = self.inbox.render_list(self.inbox.collect(), "now")
+        self.assertIn(self.QUESTION, text)
+        self.assertIn("(lean)", text)
+
+    def test_answer_with_no_task_records_a_ruling(self) -> None:
+        self.add()
+        item = self.item()
+        out = self.inbox.deliver(item, item["options"][1]["reply"], record_only=False, via="cos-list", label="Wait")
+        self.assertEqual((out["ok"], out["state"]), (True, "recorded"))
+        self.assertIsNone(self.item())
+        import cos_decisions
+        entry = cos_decisions.load()[-1]
+        self.assertEqual(entry["status"], "answered")
+        self.assertIn("(b) Wait until you're home", entry["answer"])
+
+    def test_answer_with_a_task_steers_it(self) -> None:
+        self.add_task("queued")
+        self.add("--task-id", self.TASK, "--record-only", "a")
+        item = self.item()
+        self.assertEqual((item["task_id"], item["workstream"]), (self.TASK, "alpha"))
+        self.assertTrue(item["options"][0]["record_only"])
+        self.assertFalse(item["options"][1]["record_only"])
+        out = self.inbox.deliver(item, item["options"][1]["reply"], record_only=False, via="phone-inbox", label="Wait")
+        self.assertEqual((out["ok"], out["state"]), (True, "dry-run"))   # router-dispatch steer, dry run in tests
+        self.assertIsNone(self.item())
+
+    def test_only_a_steer_carrying_it_settles_it(self) -> None:
+        # Code review: the answer to the task's own worker question is a steer too, and settles nothing here.
+        self.add_task("queued")
+        self.add("--task-id", self.TASK)
+        steer = lambda text: self.set_ledger(lambda d: [r.update(pending_steers=[
+            {"queued_at": "2026-12-09T02:50:00Z", "text": text}]) for r in d["tasks"] if r["id"] == self.TASK])
+        os.environ["INBOX_NOW"] = "2026-12-09T02:55:00Z"
+        steer("Answer to your question: (b) Hotel B")
+        self.assertIsNotNone(self.item())
+        steer(f'The owner\'s pick on "{self.QUESTION}": (b) Wait until you\'re home.')
+        self.assertIsNone(self.item())
+
+    def test_same_question_twice_keeps_the_open_one(self) -> None:
+        first = self.add()
+        second = self.add()
+        self.assertEqual(first["id"], second["id"])
+        self.assertIsNotNone(self.item())
+
+    def test_never_ages_out(self) -> None:
+        self.add()
+        os.environ["INBOX_NOW"] = "2026-12-20T00:00:00Z"
+        self.assertIsNotNone(self.item())
+
+    def test_close_and_validation(self) -> None:
+        out = self.add()
+        rc, _ = self.cli("decision", "close", out["id"], "--reason", "answered in chat")
+        self.assertEqual(rc, 0)
+        self.assertIsNone(self.item())
+        for bad in (["--option", "Only one: x"], ["--option", "A: x", "--option", "B: y", "--lean", "d"],
+                    ["--option", "A: x", "--option", "B: y", "--task-id", "rt-ffffffffffff"]):
+            with self.subTest(bad=bad):
+                rc, _ = self.cli("decision", "add", "--question", "Q?", *bad)
+                self.assertEqual(rc, 2)
+
+    def test_chat_ask_with_the_same_options_shows_once(self) -> None:
+        self.add()
+        import cos_decisions
+        import inbox_more
+        rows = [{"type": "assistant", "timestamp": "2026-12-09T02:40:00Z", "uuid": "u1", "message": {"content":
+                 "Sunday or home?\n> 1. **Keep Sunday:** tidy now (I'd pick this)\n> 2. **Wait until you're home:** later"}}]
+        at = self.inbox.now()
+        self.assertEqual(len(inbox_more.cos_asks(at, [], set(), rows)), 1)
+        self.assertEqual(inbox_more.cos_asks(at, cos_decisions.option_labels(), set(), rows), [])
+
+
+class FilesRoutes(Server):
+    """Switchboard 1.5.4 Files view and share routes (phone_files.py). Here because the guard lets only
+    this file start the server's handler. Wrong impls: /api/files or /api/files/share answering without the paired
+    cookie or the Tailscale login; a refused file shared; a /view that is not logged as the time and the path only."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        vault = Path(self.tmp) / "vault"
+        for rel, text in {"workstreams/alpha/config.yaml": "name: Alpha Work\n",
+                          "workstreams/alpha/2026-12-10-viewer-plan.md": "# Viewer plan\n\nBody.\n",
+                          "local/notes.md": "# local\n", "system/config/private-workstreams.txt": "hidden-slug\n"}.items():
+            (vault / rel).parent.mkdir(parents=True, exist_ok=True)
+            (vault / rel).write_text(text, encoding="utf-8")
+        os.environ.update(PHONE_ROOT=str(vault), PHONE_NO_GIT="1", PHONE_ARTIFACTS_DIR=str(Path(self.tmp) / "art"),
+                          SWITCHBOARD_PRIVATE_IDENTIFIERS=str(vault / "local" / "private-identifiers.txt"),
+                          SWITCHBOARD_WORKTREES_DIR=str(Path(self.tmp) / "worktrees"))
+        import phone_files
+        phone_files._cache.update(at=0.0, root="", items=[], refreshing=False)
+        self.cookie = self.pair()
+
+    def test_files_routes(self) -> None:
+        self.assertEqual(self.req("GET", "/api/files").status, 401)
+        self.assertEqual(self.req("GET", "/api/files", cookie=self.cookie, login="").status, 403)
+        data = json.loads(self.req("GET", "/api/files", cookie=self.cookie).text)
+        self.assertIn("today", data)
+        found = json.loads(self.req("GET", "/api/files?q=viewer%20plan", cookie=self.cookie).text)
+        self.assertEqual(found["results"][0]["ref"], "workstreams/alpha/2026-12-10-viewer-plan.md")
+        share = self.req("GET", "/api/files/share?ref=2026-12-10-viewer-plan.md", cookie=self.cookie)
+        self.assertEqual((share.status, json.loads(share.text)["kind"]), (200, "note"))
+        self.assertEqual(self.req("GET", "/api/files/share?ref=local%2Fnotes.md", cookie=self.cookie).status, 403)
+        self.assertEqual(self.req("GET", "/api/files/share?ref=x").status, 401)
+
+    def test_view_logs_time_and_path(self) -> None:
+        resp = self.req("GET", "/view?ref=workstreams%2Falpha%2F2026-12-10-viewer-plan.md", cookie=self.cookie)
+        self.assertEqual(resp.status, 200)
+        text = (Path(self.tmp) / "private" / "phone-files.log").read_text(encoding="utf-8").strip()
+        self.assertRegex(text, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\tworkstreams/alpha/2026-12-10-viewer-plan\.md$")
+
+
+# --- trip hardening: kept here because the guardrail exempts this file for server tests ---
+
+class Steer(Env):
+    def item(self) -> dict:
+        return {"key": "q:rt-aaaaaaaaaaa1:q1", "task_id": "rt-aaaaaaaaaaa1", "kind": "question",
+                "workstream_name": "Alpha"}
+
+    def test_a_steer_that_times_out_is_unconfirmed_not_failed(self) -> None:
+        os.environ.pop("INBOX_DRY_RUN", None)
+        import bounded_run
+        with mock.patch.object(bounded_run, "run_status", return_value=("timeout", None)):
+            out = self.inbox._deliver(self.item(), "yes", record_only=False, via="test")
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["state"], "unconfirmed")
+        self.assertIn("check the task", out["message"])
+
+    def test_a_steer_that_worked_stays_sent_when_the_marker_cannot_be_saved(self) -> None:
+        os.environ.pop("INBOX_DRY_RUN", None)
+        import bounded_run
+        import subprocess
+        done = subprocess.CompletedProcess([], 0, '{"status": "delivered", "message": "ok"}\n', "")
+        with mock.patch.object(bounded_run, "run_status", return_value=("ok", done)), \
+                mock.patch.object(self.inbox, "mark_answered", side_effect=PermissionError(13, "denied")):
+            out = self.inbox._deliver(self.item(), "yes", record_only=False, via="test")
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["state"], "delivered")
+
+
+class LivePort(unittest.TestCase):
+    def setUp(self) -> None:
+        import inbox_server
+        self.srv = inbox_server
+
+    def test_a_worktree_never_serves_the_live_port(self) -> None:
+        with mock.patch.object(self.srv, "main_checkout", return_value=False), \
+                mock.patch.dict(os.environ, {"SWITCHBOARD_TEST_SANDBOX": "0"}):
+            self.assertTrue(self.srv.live_port_refusal(9791))
+            self.assertEqual(self.srv.live_port_refusal(59999), "")
+        with mock.patch.object(self.srv, "main_checkout", return_value=True), \
+                mock.patch.dict(os.environ, {"SWITCHBOARD_TEST_SANDBOX": "0"}):
+            self.assertEqual(self.srv.live_port_refusal(9791), "")
+
+    def test_main_owns_a_server_a_worktree_started(self) -> None:
+        wt = r'"python3.exe" C:\Users\x\AppData\Local\switchboard\worktrees\rt-0123456789ab\system\scripts\inbox_server.py serve'
+        other = r'"python3.exe" C:\elsewhere\inbox_server.py serve'
+        with mock.patch.object(self.srv, "main_checkout", return_value=True):
+            self.assertTrue(self.srv.same_script(wt))
+            self.assertFalse(self.srv.same_script(other))
+        with mock.patch.object(self.srv, "main_checkout", return_value=False):
+            self.assertFalse(self.srv.same_script(wt))
 
 
 if __name__ == "__main__":

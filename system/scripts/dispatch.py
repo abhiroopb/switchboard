@@ -6454,6 +6454,11 @@ def mark_worker_question_answered(task_id: str, answer: str) -> None:
     def mutate(payload):
         row = ledger.find_task(payload, task_id)
         open_q = [q for q in (row or {}).get("worker_questions") or [] if isinstance(q, dict) and not q.get("answered")]
+        # An answer that names its question ("Answer to your question q1: ...", as the phone Inbox sends it) answers
+        # that question only: a change of an earlier answer never settles a newer question.
+        named = re.match(r"^\s*Answer to your question (q\d+):", answer or "")
+        if named:
+            open_q = [q for q in open_q if str(q.get("id") or "") == named.group(1)]
         if not open_q:
             return None
         stamp = ledger.now_iso()

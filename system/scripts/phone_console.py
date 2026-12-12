@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""phone_console.py: what the Switchboard Remote app reads and sends besides the inbox (rt-3c03453d8fe8).
+"""phone_console.py: what the Switchboard app (switchboard Remote up to 1.1) reads and sends besides the inbox (Dec 9 2026).
 
-A browser view is hard to read and type on, so the app is a native console: a CoS chat tab, a Workers tab and a
-viewer for the notes, compare pages, images and PDFs CoS links, which otherwise open only in Obsidian on the laptop.
+A browser view is hard to read and type on a phone, so the app is a native console: a CoS chat tab, a Workers tab
+and a viewer for the notes, compare pages, images and PDFs CoS links (they otherwise open only on the laptop).
 
 inbox_server.py serves all of this on the same tailnet-only port (8443) behind the same three checks as the inbox:
 the laptop's tailnet Host, the Tailscale login header `tailscale serve` adds, and the paired phone's cookie. This
@@ -12,7 +12,7 @@ module holds the logic, so it can be tested without a server:
   text only: no tool calls, no tool results, no system reminders. Every turn goes through `redact` first.
 * Sending to CoS. The owner's message is typed into the CoS tab through the inject guard
   (lib/cmux-inject-guard.sh, `cig_safe_send`), which never types over a draft or into a running turn. When the guard
-  holds it, the message waits in a small outbox in the private inbox folder (outside any synced folder) and a background loop
+  holds it, the message waits in a small outbox in the private inbox folder (outside Dropbox) and a background loop
   retries it every 10 seconds; the app shows "queued, CoS is busy" until it lands.
 * Workers. Every wmux sidebar tab, in sidebar order, with its ledger row (task summary, age), its agent state
   (Running, Idle, Waiting on you) and an activity line read from the last entry of its session transcript.
@@ -52,9 +52,13 @@ SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(SCRIPTS / "lib"))
 import inbox  # noqa: E402
+import phone_uploads  # noqa: E402
+import phone_files  # noqa: E402
 
 TAIL_BYTES = 6 * 1024 * 1024        # the CoS transcript runs to hundreds of MB; only its tail is read
-TURNS_MAX = 80
+TURNS_MAX = 80                      # what an app before 1.4 gets
+HISTORY_MAX = 400                   # turns kept for paging back (Switchboard 1.4)
+PAGE = 50
 TEXT_MAX = 12_000
 SEND_MAX = 4000
 OUTBOX_MAX = 10
@@ -68,6 +72,14 @@ REFUSED = "Not available on the phone"
 NOTE_MAX = 400_000                  # characters of a note the viewer renders
 LINE_MAX = 4000                     # characters of one note line (keeps the inline regexes linear enough)
 
+# Folders whose .html pages are review pages the phone shows (review_surface.REVIEW_PAGE_DIRS).
+REVIEW_PAGE_DIRS = frozenset({"compare", "assets", "artifacts", "reviews"})
+PAGE_BODY_MAX = 15 * 1024 * 1024    # what the app's viewer reads of one page (it stops at 16 MB)
+REMOTE_IMAGE_MAX = 8 * 1024 * 1024
+# Hosted images a review page may show through /remote-img (a README's own GitHub screenshots and badges).
+REMOTE_IMAGE_HOSTS = frozenset({"raw.githubusercontent.com", "camo.githubusercontent.com", "github.com",
+                                "user-images.githubusercontent.com", "private-user-images.githubusercontent.com",
+                                "avatars.githubusercontent.com", "objects.githubusercontent.com"})
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
                ".webp": "image/webp"}
 BLOCKED_TOP = {"local", "people", ".state", ".git", ".obsidian", ".claude", ".agents", "graphify-out"}
@@ -141,9 +153,33 @@ def fold_code(text: str) -> str:
     return CODE_FENCE.sub(fold, text)
 
 
+_ids_cache: dict[str, Any] = {}
+_ids_lock = threading.Lock()
+
+
 def _identifier_list(base: Path):
+    """The private identifier list, kept while its file is unchanged (size and mtime). Dec 9 2026:
+    every CoS feed build read the list once per chat turn (78 times) and, because each load is a new object, lost
+    its hash memo, so one build ran about 2,200 PBKDF2 hashes and took 5 to 14 s. Held requests rebuild every second,
+    which starved the server: answers and sends took 30 to 55 s. A file that changes, disappears or cannot be read
+    goes back through load_list, which still fails closed."""
     import private_identifiers  # noqa: PLC0415
-    return private_identifiers, private_identifiers.load_list(base)
+    path = private_identifiers.list_path(base)
+    try:
+        st = os.stat(path)
+        stamp = (str(path), st.st_size, st.st_mtime_ns)
+    except OSError:
+        stamp = None
+    with _ids_lock:
+        if stamp is not None and _ids_cache.get("stamp") == stamp:
+            return private_identifiers, _ids_cache["list"]
+    listed = private_identifiers.load_list(base)
+    with _ids_lock:
+        if stamp is not None and listed is not None:
+            _ids_cache.update(stamp=stamp, list=listed)
+        else:
+            _ids_cache.clear()
+    return private_identifiers, listed
 
 
 def scrub_keys(text: str) -> str:
@@ -182,6 +218,52 @@ def redact(text: str, base: Path | None = None, limit: int = TEXT_MAX) -> str:
     return text
 
 
+# Nothing is hidden from the owner's own paired phones. Inbox cards and to-dos keep their real titles and context
+# on the paired phones, private workstreams included. The one limit: no secret values on any surface (passwords,
+# keys, MFA codes, full account or card numbers, the street address): the value is masked and the step stays.
+CARD_NUMBER = re.compile(r"(?<![\w-])\d(?:[ -]?\d){11,}(?![\w-])")
+LABELLED_NUMBER = re.compile(r"\b((?:account|acct|card|routing|iban|member|policy)\s*(?:number|no\.?|#)?\s*(?:is\s+|:\s*)?)"
+                             r"[\d][\d -]{3,}\d\b", re.I)
+SIGNIN_CODE = re.compile(r"\b((?:code|otp|2fa|mfa|passcode|pin|token|authy)\s*(?:is\s+|:\s*|#\s*)?)\d{4,8}\b", re.I)
+HEX_KEY = re.compile(r"\b[0-9a-f]{32,}\b", re.I)
+SECRET_AFTER = re.compile(r"\b((?:password|passcode|passphrase|pin|api key|secret|token)\s+(?:is|to|=|:)\s*)\S+", re.I)
+
+
+def mask_values(text: str) -> str:
+    """Secret values out, words kept: card and account numbers, labelled numbers, sign-in codes, hex keys, and the
+    value after "password is" or "token to"."""
+    text = CARD_NUMBER.sub("[number hidden]", str(text or ""))
+    text = LABELLED_NUMBER.sub(lambda m: m.group(1) + "[number hidden]", text)
+    text = HEX_KEY.sub("[hidden]", text)
+    text = SECRET_AFTER.sub(lambda m: m.group(1) + "[hidden]", text)
+    return SIGNIN_CODE.sub(lambda m: m.group(1) + "[code hidden]", text)
+
+
+def phone_text(text: str, base: Path | None = None, limit: int = TEXT_MAX) -> str:
+    """Card and to-do text for the phone under the Dec 11 ruling: the real words, private workstream names included,
+    with keys, private identifier values (the street address, account numbers) and sign-in codes masked. Fails
+    closed to WITHHELD_TEXT only when the identifier list exists but cannot be read."""
+    text = str(text or "")[:limit]
+    if not text.strip():
+        return ""
+    return mask_values(redact_owner(text, base, limit))
+
+
+def redact_owner(text: str, base: Path | None = None, limit: int = NOTE_MAX) -> str:
+    """Text of a people/ profile or a private workstream note the owner let the phone show (phone_files.owner_scope):
+    keys hidden and private identifier lines withheld, as in `redact`, but private workstream names stay. Fails
+    closed when the identifier list exists but cannot be read."""
+    base = base or root()
+    text = scrub_keys(str(text or "")[:limit])
+    try:
+        mod, listed = _identifier_list(base)
+    except Exception:
+        return WITHHELD_TEXT
+    if listed is not None:
+        text, _ = mod.redact_text(text, listed)
+    return text
+
+
 def pdf_text(raw: bytes) -> str | None:
     """The PDF's bytes with every Flate stream inflated, as text to scan; None when a stream will not inflate
     (the caller refuses the file: text it cannot read is text it cannot check)."""
@@ -199,6 +281,72 @@ def pdf_text(raw: bytes) -> str | None:
     text = "\n".join(parts)
     # Text-showing operators keep words in (...) runs: join them so a value split across runs is still found.
     return text + "\n" + "".join(re.findall(r"\(((?:[^()\\]|\\.){0,200})\)", text))
+
+
+# Image bytes only: a data: blob of any other type is text the scan must see, and the run stops at the first
+# character that is not base64 (a security review found "\s" let the match run on into plain text).
+_DATA_URI = re.compile(rb"data:image/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+(?:\r?\n[A-Za-z0-9+/=]+)*")
+_verdict_lock = threading.Lock()
+VERDICTS_KEEP = 400
+
+
+def _verdicts_path() -> Path:
+    import inbox_server  # noqa: PLC0415
+    return inbox_server.private_dir() / "scan-verdicts.json"
+
+
+def holds_private_file(real: Path, base: Path | None = None, raw: bytes | None = None) -> bool:
+    """holds_private for a file the viewer serves, fast enough for a 15 MB review page.
+
+    The identifier check hashes every candidate word run once (PBKDF2), about 11 s for a 180 KB page and minutes
+    for an 8 MB one, longer than the app waits. Two changes, neither weaker: an HTML page's base64 data: blobs are
+    image bytes, not text, so they are left out of the scan; and the identifier verdict is kept per content hash
+    and identifier-list version in the inbox's private folder, so a page is checked once, not on every open. The
+    key and private-workstream checks still run on every open, and anything unreadable fails closed."""
+    base = base or root()
+    raw = real.read_bytes() if raw is None else raw   # page_body scans the very bytes it serves
+    if real.suffix.lower() in (".html", ".htm"):
+        raw = _DATA_URI.sub(b"data:", raw)
+    if raw[:4] == b"%PDF":
+        return holds_private(raw, base)
+    text = raw.decode("utf-8", "replace")
+    if scrub_keys(text) != text or names_private(text, base):
+        return True
+    try:
+        mod, listed = _identifier_list(base)
+        st = os.stat(mod.list_path(base))
+        stamp = f"{st.st_size}:{st.st_mtime_ns}"
+    except OSError:
+        stamp = "none"
+    except Exception:
+        return True
+    if listed is None:
+        return False
+    key = hashlib.sha256(raw).hexdigest() + ":" + stamp
+    with _verdict_lock:
+        try:
+            seen = json.loads(_verdicts_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            seen = {}
+    if isinstance(seen, dict) and isinstance(seen.get(key), bool):
+        return seen[key]
+    verdict = bool(listed.kinds_in(text))
+    with _verdict_lock:
+        try:
+            seen = json.loads(_verdicts_path().read_text(encoding="utf-8"))
+            seen = seen if isinstance(seen, dict) else {}
+        except (OSError, ValueError):
+            seen = {}
+        seen[key] = verdict
+        seen = dict(list(seen.items())[-VERDICTS_KEEP:])
+        try:
+            _verdicts_path().parent.mkdir(parents=True, exist_ok=True)
+            tmp = _verdicts_path().with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(seen), encoding="utf-8")
+            tmp.replace(_verdicts_path())
+        except OSError:
+            pass
+    return verdict
 
 
 def holds_private(raw: bytes, base: Path | None = None) -> bool:
@@ -249,34 +397,49 @@ def transcript_for(session_id: str) -> Path | None:
             if cand.is_file() and (best is None or cand.stat().st_mtime > best.stat().st_mtime):
                 best = cand
         return best
-    return cached(f"transcript:{session_id}", 60, find)
-
-
-_tail_cache: dict[str, tuple[tuple[int, float, int], list[dict[str, Any]]]] = {}
-_tail_lock = threading.Lock()
-
-
-def tail_lines(path: Path, limit: int = TAIL_BYTES) -> list[dict[str, Any]]:
-    """The parsed JSON lines in the last `limit` bytes of a transcript (the first, cut line is dropped). Cached on
-    size and mtime, so a held request polling once a second costs one stat."""
+    # (Dec 10 11:37 PM PT): the scan stats one file in each of ~700 project folders, and every
+    # request thread whose 60 s cache had just expired ran it at once; under memory pressure three sat in stat() past
+    # 120 s and tripped the stall guard. The known file is checked first (one stat), a full scan runs at most every
+    # 10 minutes, and only one thread scans while the others use the last answer.
+    key = f"transcript:{session_id}"
+    with _cache_lock:
+        hit = _cache.get(key)
+    known = hit[1] if hit else None
+    fresh = hit is not None and hit[0] > time.time() - TRANSCRIPT_RESCAN_S
+    if known is not None and fresh:
+        try:
+            if known.is_file():
+                return known
+        except OSError:
+            pass
+    if hit is not None and hit[0] > time.time() - 60 and known is None:
+        return None
+    if not (_scan_lock.acquire(timeout=10) if hit is None else _scan_lock.acquire(blocking=False)):
+        return known   # another scan runs (a hung one never holds a new session's lookup past 10 s)
     try:
-        st = path.stat()
-    except OSError:
-        return []
-    sig = (st.st_size, st.st_mtime, limit)
-    with _tail_lock:
-        hit = _tail_cache.get(str(path))
-        if hit and hit[0] == sig:
-            return hit[1]
-    with path.open("rb") as fh:
-        start = max(0, st.st_size - limit)
-        fh.seek(start)
-        data = fh.read()
-    lines = data.split(b"\n")
-    if start:
-        lines = lines[1:]
+        best = find()
+        with _cache_lock:
+            _cache[key] = (time.time(), best)
+        return best
+    finally:
+        _scan_lock.release()
+
+
+TRANSCRIPT_RESCAN_S = 600
+_scan_lock = threading.Lock()
+
+
+_tail_cache: dict[str, dict[str, Any]] = {}
+_tail_lock = threading.Lock()
+TAIL_ROWS_MAX = 6000
+# Parsed transcript tails kept in memory: each is up to TAIL_ROWS_MAX rows from a 6 MB tail, tens of MB as Python
+# objects. 40 let a day of opened worker chats grow the server until Windows paged it out.
+TAIL_CACHE_KEEP = 6
+
+
+def _parse_rows(data: bytes) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    for line in lines:
+    for line in data.split(b"\n"):
         if not line.strip():
             continue
         try:
@@ -285,9 +448,55 @@ def tail_lines(path: Path, limit: int = TAIL_BYTES) -> list[dict[str, Any]]:
             continue
         if isinstance(row, dict):
             rows.append(row)
+    return rows
+
+
+def tail_lines(path: Path, limit: int = TAIL_BYTES) -> list[dict[str, Any]]:
+    """The parsed JSON lines in the last `limit` bytes of a transcript (the first, cut line is dropped).
+
+    Read by byte offset ("CoS is still updated very slowly compared to Wmux"): the first read takes
+    the tail, and every later one reads only the bytes appended since, up to the last complete line, so a held request
+    polling every 250 ms costs one stat and the new lines. A file that shrank or was replaced is read again."""
+    try:
+        st = path.stat()
+    except OSError:
+        return []
+    key = f"{path}|{limit}"
     with _tail_lock:
-        _tail_cache[str(path)] = (sig, rows)
-        while len(_tail_cache) > 40:
+        hit = _tail_cache.get(key)
+        if hit and hit["size"] == st.st_size and hit["mtime"] == st.st_mtime:
+            return hit["rows"]
+        grow = hit is not None and st.st_size >= hit["offset"] and hit.get("ino") == getattr(st, "st_ino", 0) \
+            and st.st_size - hit["offset"] <= limit
+    with path.open("rb") as fh:
+        if grow and hit["offset"] > 0:
+            # A file rewritten in place to a larger size: the byte before the old offset is no longer a line end.
+            fh.seek(hit["offset"] - 1)
+            grow = fh.read(1) == b"\n"
+        if grow:
+            fh.seek(hit["offset"])
+            data = fh.read(st.st_size - hit["offset"])
+            first_cut = False
+            rows = list(hit["rows"])
+        else:
+            start = max(0, st.st_size - limit)
+            fh.seek(start)
+            data = fh.read(st.st_size - start)
+            first_cut = start > 0
+            rows = []
+    end = data.rfind(b"\n") + 1          # only whole lines; a line still being written waits for its newline
+    body, consumed = data[:end], end
+    if first_cut:
+        cut = body.find(b"\n") + 1
+        body = body[cut:]
+    rows.extend(_parse_rows(body))
+    if len(rows) > TAIL_ROWS_MAX:
+        rows = rows[-TAIL_ROWS_MAX:]
+    offset = (hit["offset"] if grow else max(0, st.st_size - limit)) + consumed
+    with _tail_lock:
+        _tail_cache[key] = {"size": st.st_size, "mtime": st.st_mtime, "offset": offset, "rows": rows,
+                            "ino": getattr(st, "st_ino", 0)}
+        while len(_tail_cache) > TAIL_CACHE_KEEP:
             _tail_cache.pop(next(iter(_tail_cache)))
     return rows
 
@@ -308,6 +517,28 @@ def _user_text(content: Any) -> str:
         return ""
     return text
 
+
+def file_card_lines(content: list[Any]) -> str:
+    """The files a SendUserFile call in this message sent, as Markdown links the app opens in its viewer (it asks
+    the laptop through /api/resolve, which still decides what the phone may see). The owner, Dec 11 2026: "I can't
+    open that file link." Only the caption and the file name show; the link target is the file:// URL."""
+    lines: list[str] = []
+    for b in content:
+        if not (isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "SendUserFile"):
+            continue
+        args = b.get("input") if isinstance(b.get("input"), dict) else {}
+        files = [str(f) for f in (args.get("files") or []) if isinstance(f, str)][:10]
+        caption = str(args.get("caption") or "").strip()[:300]
+        if not files:
+            continue
+        if caption:
+            lines.append(f"📎 {caption}")
+        for f in files:
+            raw = f.replace("\\", "/")
+            url = "file:///" + quote(raw.lstrip("/"), safe="/:")
+            name = Path(raw).name.replace("[", "(").replace("]", ")")
+            lines.append(f"- [{name}]({url})")
+    return "\n".join(lines)
 
 def visible_turns(rows: list[dict[str, Any]], limit: int = TURNS_MAX, base: Path | None = None,
                   assistant_only: bool = False) -> list[dict[str, Any]]:
@@ -332,13 +563,30 @@ def visible_turns(rows: list[dict[str, Any]], limit: int = TURNS_MAX, base: Path
             if not text:
                 continue
             role = "report" if REPORT_LEAD.match(text) else "user"
-            out.append({"id": str(row.get("uuid") or len(out)), "role": role, "text": text,
-                        "at": str(row.get("timestamp") or "")})
+            turn = {"id": str(row.get("uuid") or len(out)), "role": role, "text": text,
+                    "at": str(row.get("timestamp") or "")}
+            if role == "user":   # a phone message with images: the app shows thumbnails instead of the path lines
+                turn["text"], images = phone_uploads.split_images(text)
+                if images:
+                    turn["images"] = images
+            out.append(turn)
             continue
         if not isinstance(content, list):
             continue
+        tools = [str(b.get("name") or "") for b in content if isinstance(b, dict) and b.get("type") == "tool_use"]
         text = "\n\n".join(str(b.get("text") or "").strip() for b in content
                            if isinstance(b, dict) and b.get("type") == "text" and str(b.get("text") or "").strip())
+        cards = file_card_lines(content)
+        if cards:   # a file card CoS sent shows as a link the app opens
+            text = (text + "\n\n" + cards).strip()
+        if tools and not assistant_only:
+            # One quiet line per run of tool calls between messages ("Ran 3 commands · Edited 2 files"), as wmux
+            # shows them; never the commands, their output or the files themselves.
+            if out and out[-1]["role"] == "activity":
+                out[-1]["_tools"].extend(tools)
+            else:
+                out.append({"id": str(row.get("uuid") or len(out)) + "-act", "role": "activity", "text": "",
+                            "at": str(row.get("timestamp") or ""), "_tools": list(tools)})
         if not text:
             continue
         mid = str(msg.get("id") or "")
@@ -350,9 +598,46 @@ def visible_turns(rows: list[dict[str, Any]], limit: int = TURNS_MAX, base: Path
     out = out[-limit:]
     for turn in out:
         turn.pop("_mid", None)
+        if turn["role"] == "activity":
+            turn["text"] = activity_line(turn.pop("_tools", []))
+            continue
         text = turn["text"][:TEXT_MAX * 2]
-        turn["text"] = redact(fold_code(text) if turn["role"] != "user" else text, base)
+        turn["text"] = _redact_turn(fold_code(text) if turn["role"] != "user" else text, base)
     return out
+
+
+_redacted: dict[tuple, str] = {}
+_redacted_lock = threading.Lock()
+REDACTED_KEEP = 400
+
+
+def _redact_turn(text: str, base: Path | None = None) -> str:
+    """redact, remembered per text while both privacy lists are unchanged. CoS writes its
+    transcript many times a minute, and every write re-redacted all 80 turns (0.2 s warm, 3 s cold); now only new
+    turns are. The key holds the private workstream patterns and the identifier list's file stamp, so a list change
+    redacts everything again. When either list cannot be read, redact runs uncached and fails closed."""
+    base = base or root()
+    try:
+        pats = private_markers(base)
+        _identifier_list(base)
+    except Exception:
+        return redact(text, base)
+    with _ids_lock:
+        stamp = _ids_cache.get("stamp")
+    if stamp is None:
+        return redact(text, base)
+    key = (hashlib.sha1(text.encode("utf-8", "replace")).hexdigest(), str(base), stamp,
+           tuple(p.pattern for p in pats))
+    with _redacted_lock:
+        hit = _redacted.get(key)
+    if hit is not None:
+        return hit
+    value = redact(text, base)
+    with _redacted_lock:
+        _redacted[key] = value
+        while len(_redacted) > REDACTED_KEEP:
+            _redacted.pop(next(iter(_redacted)))
+    return value
 
 
 TOOL_ACTIVITY = (
@@ -365,6 +650,29 @@ TOOL_ACTIVITY = (
     (re.compile(r"^Skill$"), "Loading a skill"),
     (re.compile(r"^mcp__"), "Using a connector"),
 )
+
+
+ACTIVITY_KINDS = (
+    (re.compile(r"^(Bash|PowerShell|BashOutput|KillShell|Monitor)$"), "Ran {n} command", "Ran {n} commands"),
+    (re.compile(r"^(Write|Edit|MultiEdit|NotebookEdit)$"), "Edited {n} file", "Edited {n} files"),
+    (re.compile(r"^(Read|Grep|Glob|LS)$"), "Read {n} file", "Read {n} files"),
+    (re.compile(r"^(WebFetch|WebSearch)$|chrome|browser", re.I), "Browsed {n} page", "Browsed {n} pages"),
+    (re.compile(r"^(Agent|Task|Workflow)$"), "Ran {n} subagent", "Ran {n} subagents"),
+    (re.compile(r"^mcp__"), "Used {n} connector", "Used {n} connectors"),
+)
+
+
+def activity_line(tools: list[str]) -> str:
+    """"Ran 3 commands · Edited 2 files" for a run of tool calls; anything else counts as tools."""
+    counts: dict[str, list[Any]] = {}
+    for name in tools:
+        for pat, one, many in ACTIVITY_KINDS:
+            if pat.search(name):
+                counts.setdefault(one, [0, one, many])[0] += 1
+                break
+        else:
+            counts.setdefault("tool", [0, "Used {n} tool", "Used {n} tools"])[0] += 1
+    return " · ".join((one if n == 1 else many).format(n=n) for n, one, many in counts.values())
 
 
 def activity_of(rows: list[dict[str, Any]]) -> str:
@@ -397,11 +705,13 @@ def _wmux_json(args: list[str], timeout: float = 10.0) -> Any:
     argv, extra = mux.wmux_cli()
     if not argv:
         return None
+    import bounded_run  # noqa: PLC0415  a timeout ends node and anything it started
+    out = bounded_run.run([*argv, *args], timeout, env={**os.environ, **extra})
+    if out is None or out.returncode != 0:
+        return None
     try:
-        out = subprocess.run([*argv, *args], capture_output=True, text=True, timeout=timeout,
-                             stdin=subprocess.DEVNULL, env={**os.environ, **extra})
-        return json.loads(out.stdout) if out.returncode == 0 else None
-    except (OSError, ValueError, subprocess.SubprocessError):
+        return json.loads(out.stdout)
+    except ValueError:
         return None
 
 
@@ -409,23 +719,76 @@ _cache: dict[str, tuple[float, Any]] = {}
 _cache_lock = threading.Lock()
 
 
+_build_locks: dict[str, threading.Lock] = {}
+
+
 def cached(key: str, seconds: float, make):
+    """`make` at most once per `seconds`, and one build per key at a time: a thread that finds the entry expired
+    while another builds it waits for that build, then takes its result if it is new enough (under
+    memory pressure on Dec 10 2026 every held request rebuilt the same wmux and transcript reads at once, and the
+    pile-up tripped the stall guard). Nobody gets a value older than the `seconds` they asked for."""
     with _cache_lock:
         hit = _cache.get(key)
         if hit and hit[0] > time.time() - seconds:
             return hit[1]
-    value = make()
+        build = _build_locks.setdefault(key, threading.Lock())
+    with build:
+        with _cache_lock:
+            hit = _cache.get(key)
+            if hit and hit[0] > time.time() - seconds:
+                return hit[1]
+        value = make()
+        with _cache_lock:
+            _cache[key] = (time.time(), value)
+        return value
+
+
+_last_good: dict[str, tuple[float, Any]] = {}
+LAST_GOOD_S = 600   # how long a good wmux read stands in for a failed one
+
+
+def _keep_good(key: str, value: Any, good: bool) -> Any:
+    """The value when the read was good (and remember it), else the last good one from the last LAST_GOOD_S.
+    Dec 10 2026 ("CoS is just not loading"): while the inject guard typed a phone message into CoS,
+    wmux answered slowly, a 5 s workspace read timed out, and the empty answer was cached for 20 s, again and again:
+    no CoS session, so no CoS turns on the phone and the header read "CoS is unknown"."""
     with _cache_lock:
-        _cache[key] = (time.time(), value)
+        if good:
+            _last_good[key] = (time.time(), value)
+            return value
+        hit = _last_good.get(key)
+    if hit and hit[0] > time.time() - LAST_GOOD_S:
+        return hit[1]
     return value
+
+
+def _read_agent_states() -> dict[str, Any]:
+    data = _wmux_json(["agent-state"])
+    good = isinstance(data, dict) and isinstance(data.get("states"), list)
+    if not good:
+        _note_problem("agent-state", "wmux agent-state did not answer; using the last good read")
+    return _keep_good("agent-state", data if good else {}, good)
 
 
 def agent_states() -> dict[str, dict[str, Any]]:
     """wmux agent-state rows keyed by Claude session id."""
     forced = os.environ.get("PHONE_AGENT_STATE_FILE")
-    data = inbox.load_json(Path(forced), {}) if forced else cached("agent-state", 2, lambda: _wmux_json(["agent-state"]) or {})
+    data = inbox.load_json(Path(forced), {}) if forced else cached("agent-state", 2, _read_agent_states)
     rows = (data or {}).get("states") or []
     return {str(r.get("sessionId")): r for r in rows if isinstance(r, dict) and r.get("sessionId")}
+
+
+_noted: dict[str, float] = {}
+
+
+def _note_problem(key: str, line: str, every: float = 600) -> None:
+    """One log line per problem per 10 minutes (never names a tab or a session)."""
+    now = time.time()
+    with _cache_lock:
+        if _noted.get(key, 0) > now - every:
+            return
+        _noted[key] = now
+    inbox.log(f"phone console: {line}")
 
 
 def workspaces() -> list[dict[str, Any]]:
@@ -443,20 +806,41 @@ def workspaces() -> list[dict[str, Any]]:
     return cached("workspaces", 3, read)
 
 
-def cos_target() -> dict[str, str]:
-    """{"ref", "session"} of the live CoS tab."""
+def cos_target(fresh: bool = False) -> dict[str, str]:
+    """{"ref", "session"} of the live CoS tab. `fresh` (for typing) never takes a read older than 20 s: the longer
+    idle cache is for showing the chat only, so a message never goes to a tab ref that moved (code review)."""
     if os.environ.get("PHONE_COS_REF") is not None:
         return {"ref": os.environ.get("PHONE_COS_REF", ""), "session": os.environ.get("PHONE_COS_SESSION", "")}
 
     def read() -> dict[str, str]:
+        found = {"ref": "", "session": ""}
+        tabs: list[dict[str, Any]] = []
         try:
             import owner_tabs  # noqa: PLC0415
-            tab = owner_tabs.cos_tab(owner_tabs.cmux_workspaces(), owner_tabs.agents_by_workspace(),
-                                     owner_tabs.configured_agent())
-            return {"ref": str(tab.get("ref") or ""), "session": str(tab.get("thread_id") or "")}
+            tabs = owner_tabs.cmux_workspaces()
+            if tabs:
+                tab = owner_tabs.cos_tab(tabs, owner_tabs.agents_by_workspace(), owner_tabs.configured_agent())
+                found = {"ref": str(tab.get("ref") or ""), "session": str(tab.get("thread_id") or "")}
         except Exception:
-            return {"ref": "", "session": ""}
-    return cached("cos", 20, read)
+            tabs = []
+        if found["ref"] and found["session"]:
+            return _keep_good("cos", found, True)
+        if not tabs:
+            _note_problem("cos-tabs", "the wmux tab list did not answer; using the last good CoS tab")
+        kept = _keep_good("cos", found, False)
+        if kept.get("session"):
+            return kept
+        # Nothing good yet: the CoS session the CoS tab registered (owner_tabs claim-cos), while its transcript is
+        # fresh. Enough to show the chat; typing into CoS still needs a tab ref from a good read.
+        try:
+            import owner_tabs  # noqa: PLC0415
+            sid = owner_tabs.registered_cos_session(owner_tabs.read_registration())
+        except Exception:
+            sid = ""
+        return {"ref": found["ref"], "session": found["session"] or sid}
+    # The CoS tab rarely moves. While no phone has CoS open (the background watch asks every 50 s), a good read stands
+    # for COS_IDLE_S, so the server is not starting the wmux CLI every 20 s around the clock.
+    return cached("cos", (20 if fresh or in_demand() else COS_IDLE_S) if _last_good.get("cos") else 3, read)
 
 
 def cos_transcript() -> Path | None:
@@ -480,11 +864,26 @@ TERMINAL = ("done", "failed", "cancelled", "blocked")
 
 
 def cos_status() -> dict[str, str]:
+    """CoS's state from wmux; when wmux has no row for the session, from its transcript: written in the last
+    STATUS_FRESH_S means working, else idle. "unknown" only when no CoS session is found at all."""
     session = cos_target().get("session", "")
     row = agent_states().get(session) if session else None
-    state = str((row or {}).get("state") or "unknown")
-    label = {"working": "working", "idle": "idle", "blocked": "waiting on a prompt"}.get(state, "unknown")
-    return {"state": state, "label": label}
+    state = str((row or {}).get("state") or "")
+    if state not in ("working", "idle", "blocked") and session:
+        path = cos_transcript()
+        try:
+            age = time.time() - path.stat().st_mtime if path else None
+        except OSError:
+            age = None
+        if age is not None:
+            state = "working" if age < STATUS_FRESH_S else "idle"
+    if not session:
+        return {"state": "none", "label": "not found on the laptop"}
+    label = {"working": "working", "idle": "idle", "blocked": "waiting on a prompt"}.get(state, "connected")
+    return {"state": state or "unknown", "label": label}
+
+
+STATUS_FRESH_S = 20
 
 
 def _age(value: Any) -> str:
@@ -591,7 +990,63 @@ def worker_detail(ref: str, base: Path | None = None) -> dict[str, Any] | None:
 
 # --- sending to CoS ------------------------------------------------------------------------------------------------
 
-_outbox_lock = threading.Lock()
+class _OutboxLock:
+    """The outbox's lock across threads and processes (code review). `inbox.py answer` and the Inbox
+    echo can queue a message from their own process; without a file lock, their read-modify-write could write back a
+    row the server had just deleted, and it could be typed. Held only for a read and a write, never while typing."""
+
+    WAIT_S = 15.0
+
+    def __init__(self) -> None:
+        self._thread = threading.Lock()
+        self._fh: Any = None
+
+    def __enter__(self) -> "_OutboxLock":
+        self._thread.acquire()
+        try:
+            path = outbox_path().with_name("cos-outbox.lock")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fh = open(path, "a+b")
+            deadline = time.monotonic() + self.WAIT_S
+            while True:
+                try:
+                    if os.name == "nt":
+                        import msvcrt  # noqa: PLC0415
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl  # noqa: PLC0415
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.monotonic() > deadline:
+                        fh.close()
+                        raise TimeoutError("the phone outbox stayed locked") from None
+                    time.sleep(0.02)
+            self._fh = fh
+        except BaseException:
+            self._thread.release()
+            raise
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        fh, self._fh = self._fh, None
+        try:
+            if fh is not None:
+                if os.name == "nt":
+                    import msvcrt  # noqa: PLC0415
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl  # noqa: PLC0415
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            if fh is not None:
+                fh.close()
+            self._thread.release()
+
+
+_outbox_lock = _OutboxLock()
 
 
 def outbox_path() -> Path:
@@ -646,17 +1101,24 @@ def _type_into_cos(text: str) -> str:
         return SENT
     if os.environ.get("SWITCHBOARD_TEST_SANDBOX") == "1":
         return HELD
-    ref = cos_target().get("ref", "")
+    try:
+        ref = cos_target(fresh=True).get("ref", "")
+    except Exception as error:  # noqa: BLE001  nothing was typed yet, so it is safe to try again later
+        _note_problem("send-target", f"phone console: finding the CoS tab failed ({type(error).__name__}); held")
+        return HELD
     if not ref:
         return HELD
     guard = SCRIPTS / "lib" / "cmux-inject-guard.sh"
+    import bounded_run  # noqa: PLC0415  a timeout ends bash, the shim and node, so _typing_lock always frees
     try:
-        proc = subprocess.run(["bash", "-c", 'source "$1" >/dev/null 2>&1; cig_safe_send "$2" "$3" 4 1', "_",
-                               str(guard), ref, text], capture_output=True, text=True, timeout=60,
-                              stdin=subprocess.DEVNULL)
-    except subprocess.TimeoutExpired:
+        how, proc = bounded_run.run_status(["bash", "-c", 'source "$1" >/dev/null 2>&1; cig_safe_send "$2" "$3" 4 1',
+                                            "_", str(guard), ref, text], 60)
+    except Exception as error:  # noqa: BLE001  it may have typed: the transcript decides (prove_outbox)
+        inbox.log(f"phone console: typing into CoS failed ({type(error).__name__}); checking the transcript")
         return UNSURE
-    except (OSError, subprocess.SubprocessError):
+    if how == "timeout":
+        return UNSURE
+    if proc is None:
         return HELD   # the guard never started, so nothing was typed
     if proc.returncode == 0:
         return SENT
@@ -668,6 +1130,7 @@ def _type_into_cos(text: str) -> str:
 # The outbox file is read and written under _outbox_lock, held only briefly. Typing into CoS (up to a minute) runs
 # under _typing_lock instead, so a phone send never waits behind the flusher: when typing is busy, it queues.
 _typing_lock = threading.Lock()
+_typing_row: dict[str, str] = {}   # the id of the row being typed into CoS right now, if any
 
 
 def send_to_cos(text: str) -> dict[str, Any]:
@@ -690,6 +1153,209 @@ def send_to_cos(text: str) -> dict[str, Any]:
     return {"state": state, "id": row["id"]}
 
 
+# A paired device sends at most this many messages to CoS an hour (security review: a stolen
+# phone past its lock could otherwise type into CoS without limit). Inbox echo lines do not count.
+SEND_PER_HOUR = 60
+_send_times: list[float] = []
+CLIENT_ID_RE = re.compile(r"[A-Za-z0-9_-]{6,64}")
+
+
+def queue_for_cos(text: str, images: list[str] | None = None, echo: bool = False,
+                  client_id: str = "") -> dict[str, Any]:
+    """Switchboard 1.2: queue the message and answer at once; a background thread types it in.
+    The phone used to wait out the whole guarded send (two safety reads 1.3 s apart, typing and its check: about
+    5 to 7 s with CoS idle), which read as "it did not go through". The guard itself is unchanged.
+
+    `images` are the server's own "Image from the phone: <path>" lines, added after the owner's
+    text is cleaned, each after the " ⏎ " new-line marker."""
+    message = clean_message(text)
+    extra = [clean_message(line) for line in (images or []) if line]
+    if extra:
+        message = " ⏎ ".join(([message] if message else []) + extra)
+    if not message:
+        return {"state": "empty"}
+    client_id = client_id if isinstance(client_id, str) and CLIENT_ID_RE.fullmatch(client_id or "") else ""
+    with _outbox_lock:
+        rows = _outbox()
+        if client_id:
+            # The same message sent again after a lost reply (a network switch, a server restart): the app keeps its
+            # client id, so the second Send answers with the first row and CoS never gets it twice.
+            same = next((r for r in rows if r.get("client_id") == client_id and r.get("state") != "deleted"), None)
+            if same:
+                return {"state": "accepted", "id": same["id"], "dup": True}
+        if not echo:
+            now_s = time.time()
+            _send_times[:] = [t for t in _send_times if now_s - t < 3600]
+            if len(_send_times) >= SEND_PER_HOUR:
+                return {"state": "limited"}
+        # Echo callback lines have their own cap, so a busy CoS never lets them crowd out the owner's own sends.
+        if sum(1 for r in rows if r.get("state") == "queued" and bool(r.get("echo")) == echo) >= OUTBOX_MAX:
+            return {"state": "full"}
+        row = {"id": uuid.uuid4().hex[:12], "text": message, "state": "queued",
+               "at": inbox.iso(datetime.now(timezone.utc)), "tries": 0}
+        if echo:
+            row["echo"] = True   # an [INBOX ANSWER] callback (inbox_echo.py): typed like a message, never shown
+        if client_id:
+            row["client_id"] = client_id
+        rows.append(row)
+        _save_outbox(rows)
+        if not echo:
+            _send_times.append(time.time())   # counted once it is queued: a "full" refusal costs no quota
+    inbox.log("phone console: " + ("Inbox answers queued for CoS" if echo else
+                                   "message to CoS from a paired device, accepted"))
+
+    _deliver_soon(row["id"])
+    return {"state": "accepted", "id": row["id"]}
+
+
+def _deliver_soon(row_id: str) -> None:
+    """Type a just-queued row in a background thread, so the phone's request answers at once."""
+    def deliver() -> None:
+        # Another thread may be typing and just about to let go: wait for it (bounded) rather than for the
+        # 10-second flusher, while this row is still queued.
+        for _ in range(240):
+            if _typing_lock.locked():
+                time.sleep(0.25)
+                continue
+            flush_outbox()
+            if not any(r.get("id") == row_id and r.get("state") == "queued" for r in _outbox()) \
+                    or not _typing_lock.locked():
+                return
+    threading.Thread(target=deliver, name="cos-send", daemon=True).start()
+
+
+# --- deleting and retrying unsent messages -------------------------------------------------------
+# Unsent messages to CoS can be deleted from the phone. A message that never reached CoS can be deleted from the phone; a deleted row becomes a tombstone
+# (state "deleted", text cleared) that no path ever types, proves, retries or shows. A delivered message is part of
+# the CoS transcript and cannot be deleted. Retry is offered only where it cannot double-send: a message the
+# transcript shows missing (unconfirmed) or one that expired in the queue.
+
+DELETABLE = ("queued", "sending", "typed", "checking", "unconfirmed", "expired")
+TYPING_MAX_S = 65   # a guarded send is bounded at 60 s (bounded_run), so "sending" younger than this may be typing
+RETRYABLE = ("unconfirmed", "expired")
+MAYBE_IN_COS = ("sending", "typed", "checking")   # typed into CoS, proof still pending
+# Tonight's failed copies (8:05, 8:14 and 9:09 PM PT, Dec 10), cleared once the server runs this code, with no app
+# update: every unconfirmed or expired row sent before the owner's ask. Rows after it are left to the owner.
+CLEAR_BEFORE = "2026-12-11T06:05:00Z"
+
+
+def _tombstone(row: dict[str, Any], why: str) -> None:
+    row["state"] = "deleted"
+    row["deleted_at"] = inbox.iso(datetime.now(timezone.utc))
+    row["deleted_why"] = why
+    row["text"] = ""   # the owner's words go with it
+
+
+def _refusal(row: dict[str, Any] | None) -> str:
+    """Why this row cannot be deleted now, or "" when it can."""
+    if row is None:
+        return ""
+    if row.get("echo"):
+        return "That line is not a message you sent."
+    state = str(row.get("state") or "")
+    if state == "delivered":
+        return "Delivered messages are part of CoS history and can't be deleted."
+    if state == "sending" and (_typing_row.get("id") == row.get("id") or time.time() - inbox.parse_time(
+            row.get("sending_at") or row.get("at")).timestamp() < TYPING_MAX_S):
+        # This process or another one (inbox.py answer) may be typing it: typing is bounded at 60 s.
+        return "It is being typed into CoS right now. Try again in a few seconds."
+    if state not in DELETABLE and state not in ("deleted", "superseded"):
+        return "This message can't be deleted."
+    return ""
+
+
+def delete_outbox(row_id: str) -> dict[str, Any]:
+    """Delete one phone message that never reached CoS. Idempotent: an id already deleted or gone answers deleted.
+    The transcript is read first, so a message that did land turns delivered and is refused (code review)."""
+    prove_outbox(cos_idle=False)
+    with _outbox_lock:
+        rows = _outbox()
+        row = next((r for r in rows if r.get("id") == row_id), None)
+        why = _refusal(row)
+        if why:
+            return {"state": "refused", "text": why}
+        if row is None or row.get("state") in ("deleted", "superseded"):
+            return {"state": "deleted", "count": 0}
+        maybe = row.get("state") in MAYBE_IN_COS
+        _tombstone(row, "owner")
+        _save_outbox(rows)
+    inbox.log("phone console: a message that never reached CoS was deleted from a paired device")
+    out: dict[str, Any] = {"state": "deleted", "count": 1}
+    if maybe:
+        out["text"] = "Deleted from the phone. It was already typed into CoS, so CoS may still have it."
+    return out
+
+
+def clear_unsent(ids: list[str] | None) -> dict[str, Any]:
+    """The CoS tab's "Clear unsent messages": delete the messages the app listed in its confirm (code review: never
+    more than the count it showed), each one only if it never reached CoS and is not being typed this second."""
+    wanted = {str(i) for i in (ids or [])}
+    prove_outbox(cos_idle=False)
+    with _outbox_lock:
+        rows = _outbox()
+        hit = [r for r in rows if str(r.get("id")) in wanted and not r.get("echo") and r.get("state") in DELETABLE
+               and not _refusal(r)]
+        for row in hit:
+            _tombstone(row, "owner-clear")
+        if hit:
+            _save_outbox(rows)
+        busy = any(str(r.get("id")) in wanted and r.get("state") == "sending" and _refusal(r) for r in rows)
+        landed = sum(1 for r in rows if str(r.get("id")) in wanted and r.get("state") == "delivered")
+    if hit:
+        inbox.log(f"phone console: {len(hit)} message(s) that never reached CoS cleared from a paired device")
+    out: dict[str, Any] = {"state": "deleted", "count": len(hit)}
+    notes = []
+    if landed:
+        notes.append(f"{landed} had reached CoS after all and stayed.")
+    if busy:
+        notes.append("One is being typed into CoS right now and was left alone.")
+    if notes:
+        out["text"] = (f"Deleted {len(hit)}. " if hit else "") + " ".join(notes)
+    return out
+
+
+def retry_outbox(row_id: str) -> dict[str, Any]:
+    """Send a missing or expired message again: a new queued row with the same text, at the current time, and the
+    old row deleted. The transcript is read first, so a copy that landed late counts and nothing is sent twice."""
+    prove_outbox(cos_idle=False)   # never retries on its own here; only settles what landed
+    with _outbox_lock:
+        rows = _outbox()
+        row = next((r for r in rows if r.get("id") == row_id), None)
+        if row is not None and row.get("state") == "deleted" and row.get("deleted_why") == "retried":
+            return {"state": "refused", "text": "It was already sent again."}
+        if row is None or row.get("state") == "deleted":
+            return {"state": "refused", "text": "That message was deleted."}
+        state = str(row.get("state") or "")
+        if state == "delivered":
+            return {"state": "refused", "text": "CoS has it after all, so it was not sent again."}
+        if state not in RETRYABLE or row.get("echo"):
+            return {"state": "refused", "text": "It is still on its way. Wait for it to land or fail first."}
+        if sum(1 for r in rows if r.get("state") == "queued" and not r.get("echo")) >= OUTBOX_MAX:
+            return {"state": "full", "text": "Too many messages are waiting for CoS. Try again shortly."}
+        new = {"id": uuid.uuid4().hex[:12], "text": str(row.get("text") or ""), "state": "queued",
+               "at": inbox.iso(datetime.now(timezone.utc)), "tries": 0, "retry_of": row_id}
+        _tombstone(row, "retried")
+        rows.append(new)
+        _save_outbox(rows)
+    inbox.log("phone console: a missing message to CoS was sent again from a paired device")
+    _deliver_soon(new["id"])
+    return {"state": "accepted", "id": new["id"]}
+
+
+def sweep_before(cutoff: str = CLEAR_BEFORE) -> int:
+    """Delete unconfirmed and expired rows sent before `cutoff` (the one-time clear of Dec 10's failed copies)."""
+    limit = inbox.parse_time(cutoff).timestamp()
+    with _outbox_lock:
+        rows = _outbox()
+        hit = [r for r in rows if r.get("state") in RETRYABLE and not r.get("echo") and r.get("at")
+               and 0 < inbox.parse_time(r.get("at")).timestamp() < limit]
+        for row in hit:
+            _tombstone(row, "cleared-dec-10")
+        if hit:
+            _save_outbox(rows)
+    return len(hit)
+
+
 def _next_queued() -> dict[str, Any] | None:
     """Expire stale rows and return the oldest queued one (under the outbox lock)."""
     with _outbox_lock:
@@ -710,17 +1376,230 @@ def _next_queued() -> dict[str, Any] | None:
         return first
 
 
-def _mark(row_id: str, outcome: str) -> None:
+def _claim(row_id: str) -> bool:
+    """queued -> sending, atomically, for the one row about to be typed. False when the row is gone or no longer
+    queued (the owner deleted it between _next_queued and here), so a deleted message is never
+    typed."""
     with _outbox_lock:
         rows = _outbox()
+        row = next((r for r in rows if r.get("id") == row_id), None)
+        if row is None or row.get("state") != "queued":
+            return False
+        row["state"] = "sending"   # each attempt: the stuck-row watchdog and the proof wait count from here
+        row["sending_at"] = inbox.iso(datetime.now(timezone.utc))
+        _typing_row["id"] = row_id
+        _save_outbox(rows)
+        return True
+
+
+def settle_sending() -> int:
+    """At server start: a row left "sending" was being typed when the last server stopped, so it may have landed.
+    It turns "unconfirmed" and is never typed again (code review: a restart mid-send typed it twice)."""
+    with _outbox_lock:
+        rows = _outbox()
+        hit = [r for r in rows if r.get("state") == "sending"]
+        now = inbox.iso(datetime.now(timezone.utc))
+        for row in hit:
+            row["state"] = "checking"   # prove_outbox reads the transcript: delivered, or retried once when safe
+            row["typed_at"] = now       # this attempt's wait starts now, never an earlier attempt's (code review)
+        if hit:
+            _save_outbox(rows)
+    return len(hit)
+
+
+# --- proof from the CoS transcript -------------------------------------------------------------
+# A message once marked Delivered never reached CoS, and two that did reach it were marked "CoS did not confirm". The inject guard's exit code is a
+# guess; the CoS transcript is the record. A row is "delivered" only once its text is there: a user turn, or Claude
+# Code's queue entry for a message typed during a running turn (queue-operation enqueue, attachment queued_command).
+
+PROOF_WAIT_S = 90          # after typing, how long the text may take to show before it counts as missing
+PROOF_SKEW_S = 5           # a transcript line this much older than the row still counts (clock skew only)
+RETRY_MAX = 1              # automatic retries of a message missing from the transcript
+RETRY_FRESH_S = 30 * 60    # never retry a message older than this on its own: the owner may have moved on
+STUCK_SENDING_S = 150      # "sending" with no typing under way this long: a send that died (bounded at 60 s)
+MATCH_CHARS = 60
+SPILL_MARK = re.compile(r"\s*…\s*\[full message, \d+ characters.*$", re.S)
+NOTE_STATES = ("queued", "sending", "typed", "checking", "unconfirmed", "expired")
+
+
+def _norm(text: str) -> str:
+    return " ".join(str(text or "").split())
+
+
+def _landed_texts(path: Path | None = None) -> list[tuple[float, str, bool]]:
+    """(time, normalized text, spilled) for each owner-side line in the CoS transcript tail."""
+    path = path or cos_transcript()
+    if not path:
+        return []
+    out = []
+    for r in tail_lines(path):
+        kind, texts = r.get("type"), []
+        if kind == "user" and not r.get("isSidechain") and not r.get("isMeta"):
+            content = (r.get("message") or {}).get("content")
+            if isinstance(content, str):
+                texts.append(content)
+            elif isinstance(content, list):
+                texts += [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+        elif kind == "queue-operation" and r.get("operation") == "enqueue":
+            texts.append(str(r.get("content") or ""))
+        elif kind == "attachment" and isinstance(r.get("attachment"), dict) \
+                and r["attachment"].get("type") == "queued_command":
+            texts.append(str(r["attachment"].get("prompt") or ""))
+        for text in texts:
+            spilled = bool(SPILL_MARK.search(text))
+            norm = _norm(SPILL_MARK.sub("", text)) if spilled else _norm(text)
+            if norm:
+                out.append((inbox.parse_time(r.get("timestamp")).timestamp(), norm, spilled, kind))
+    return _one_per_message(out)
+
+
+QUEUE_FOLLOW_S = 30 * 60   # a queued message's later attachment or user line, counted as the same message
+
+
+def _one_per_message(lines: list[tuple[float, str, bool, str]]) -> list[tuple[float, str, bool]]:
+    """One message typed during a turn writes an enqueue line, then a queued_command attachment (and sometimes a
+    user line) with the same text. Each enqueue absorbs the first following line of each other kind with the same
+    text, so one landed copy never proves two rows (code review)."""
+    keep, absorbed = [], set()
+    for i, (ts, text, spilled, kind) in enumerate(lines):
+        if i in absorbed:
+            continue
+        keep.append((ts, text, spilled))
+        if kind != "queue-operation":
+            continue
+        took: set[str] = set()
+        for j in range(i + 1, len(lines)):
+            tj, xj, _, kj = lines[j]
+            if tj - ts > QUEUE_FOLLOW_S:
+                break
+            if j not in absorbed and kj not in took and kj != "queue-operation" and xj == text:
+                absorbed.add(j)
+                took.add(kj)
+                if len(took) == 2:
+                    break
+    return keep
+
+
+def _same_message(row_text: str, landed: str, spilled: bool) -> bool:
+    """The typed text against a transcript line: equal, or the same opening when either side is long or the line
+    was spilled to a file by wmux (" … [full message, N characters: …]")."""
+    mine = _norm(row_text)
+    if not mine:
+        return False
+    if mine == landed:
+        return True
+    k = min(MATCH_CHARS, len(mine))
+    if spilled or len(mine) > MATCH_CHARS:
+        return len(landed) >= k and landed[:k] == mine[:k]
+    return False
+
+
+def prove_outbox(path: Path | None = None, cos_idle: bool | None = None) -> dict[str, int]:
+    """Settle typed, checking, unconfirmed and stuck rows against the CoS transcript. Each transcript line proves
+    at most one row, newest row first, so a resend never also proves the copy it replaced. A row still missing after
+    PROOF_WAIT_S goes back to the queue once (RETRY_MAX), only while CoS is idle (a message typed during a turn is
+    in Claude Code's queue, which the transcript records at once) and only when no copy of the text landed later.
+    The guard then retypes it only into an empty box, so a leftover draft holds it instead of sending it twice."""
+    counts = {"delivered": 0, "retry": 0, "missing": 0, "superseded": 0}
+    landed = _landed_texts(path)
+    now = time.time()
+    typing = _typing_lock.locked()
+
+    def ts(value: Any) -> float:
+        return inbox.parse_time(value).timestamp()
+
+    def matches(row: dict[str, Any], used: set[int], exact: float | None = None) -> int | None:
+        # A line can only be this row's if it was written after the row existed (a few seconds of skew allowed):
+        # an earlier identical line belongs to an earlier send (code review: "yes" twice).
+        since = ts(row.get("at")) - PROOF_SKEW_S
+        return next((i for i, (lt, text, spilled) in enumerate(landed)
+                     if i not in used and lt >= since and (exact is None or abs(lt - exact) < 1)
+                     and _same_message(str(row.get("text") or ""), text, spilled)), None)
+
+    with _outbox_lock:
+        rows = _outbox()
+        changed = False
+        used: set[int] = set()
+        # Rows already proven claim their own line first, so it can never prove another row.
         for row in rows:
-            if row.get("id") == row_id:
+            if row.get("state") == "delivered" and row.get("proven_at") and not row.get("echo"):
+                hit = matches(row, used, exact=ts(row.get("proven_at")))
+                if hit is not None:
+                    used.add(hit)
+        for row in sorted(rows, key=lambda r: ts(r.get("at")), reverse=True):
+            state = row.get("state")
+            if state == "sending" and not typing and \
+                    now - ts(row.get("sending_at") or row.get("typed_at") or row.get("at")) > STUCK_SENDING_S:
+                state = row["state"] = "checking"
+                row["typed_at"] = inbox.iso(datetime.now(timezone.utc))
+                changed = True
+            retrying = state == "queued" and int(row.get("retries", 0)) > 0
+            if row.get("echo") or not (retrying or state in ("typed", "checking", "unconfirmed", "delivered")):
+                continue
+            if state == "delivered" and row.get("proven_at"):
+                continue
+            hit = matches(row, used)
+            if hit is not None:
+                used.add(hit)
+                row["state"] = "delivered"
+                row["proven_at"] = inbox.iso(datetime.fromtimestamp(landed[hit][0], timezone.utc))
+                changed = True
+                counts["delivered"] += 1
+                continue
+            if state in ("delivered", "unconfirmed") or retrying:
+                continue   # delivered: an older row whose line scrolled out of the tail; queued: the flusher has it
+            typed = ts(row.get("typed_at") or row.get("at"))
+            if now - typed < PROOF_WAIT_S:
+                continue
+            fresh = now - ts(row.get("at")) < RETRY_FRESH_S
+            if fresh and cos_idle is not False and int(row.get("retries", 0)) < RETRY_MAX:
+                if cos_idle is None:
+                    continue   # CoS's state unknown: wait for a read that says idle
+                row["state"] = "queued"
+                row["retries"] = int(row.get("retries", 0)) + 1
+                changed = True
+                counts["retry"] += 1
+            elif not fresh or int(row.get("retries", 0)) >= RETRY_MAX:
+                row["state"] = "unconfirmed"
+                changed = True
+                counts["missing"] += 1
+        # A missing row whose same text was sent again later and landed is history, not a warning.
+        for row in rows:
+            if row.get("state") != "unconfirmed":
+                continue
+            at = inbox.parse_time(row.get("at")).timestamp()
+            if any(o is not row and o.get("state") == "delivered" and inbox.parse_time(o.get("at")).timestamp() > at
+                   and _norm(o.get("text")) == _norm(row.get("text")) for o in rows):
+                row["state"] = "superseded"
+                changed = True
+                counts["superseded"] += 1
+        if changed:
+            _save_outbox(rows)
+    if counts["retry"]:
+        inbox.log(f"phone console: {counts['retry']} message(s) missing from CoS after typing, queued once more")
+    if counts["missing"]:
+        inbox.log(f"phone console: {counts['missing']} message(s) not in the CoS transcript; the app says so")
+    return counts
+
+
+def _mark(row_id: str, outcome: str) -> None:
+    """After one typing attempt. The guard's word is never the proof (Dec 10 2026: a message marked
+    Delivered never reached CoS, and two that did were marked unconfirmed): SENT is "typed" and UNSURE is "checking"
+    until prove_outbox finds the text in the CoS transcript."""
+    with _outbox_lock:
+        rows = _outbox()
+        now = inbox.iso(datetime.now(timezone.utc))
+        for row in rows:
+            if row.get("id") == row_id and row.get("state") != "deleted":
                 row["tries"] = int(row.get("tries", 0)) + 1
                 if outcome == SENT:
-                    row["state"] = "delivered"
-                    row["delivered_at"] = inbox.iso(datetime.now(timezone.utc))
+                    row["state"] = "typed"
+                    row["typed_at"] = now
                 elif outcome == UNSURE:
-                    row["state"] = "unconfirmed"
+                    row["state"] = "checking"
+                    row["typed_at"] = now
+                else:
+                    row["state"] = "queued"   # held: nothing was typed, so it waits for the next try
         _save_outbox(rows)
 
 
@@ -735,8 +1614,24 @@ def flush_outbox() -> int:
             row = _next_queued()
             if row is None:
                 break
-            outcome = _type_into_cos(str(row.get("text") or ""))
+            if int(row.get("retries", 0)) > 0:
+                # A retry: the first copy may have landed since (a draft left in the box, submitted by hand).
+                prove_outbox(cos_idle=False)
+                if next((r.get("state") for r in _outbox() if r.get("id") == row.get("id")), "") != "queued":
+                    continue
+            started = time.monotonic()
+            if not _claim(str(row.get("id"))):   # a restart from here leaves it "checking", never retyped blind
+                continue   # deleted (or taken) since _next_queued read it: never typed
+            try:
+                outcome = _type_into_cos(str(row.get("text") or ""))
+            except Exception as error:  # noqa: BLE001  an error here left the row "sending" for
+                # 20 minutes, shown as Delivered, while later messages went ahead of it. The transcript decides.
+                inbox.log(f"phone console: a send failed mid-way ({type(error).__name__}); checking the transcript")
+                outcome = UNSURE
+            finally:
+                _typing_row.pop("id", None)
             _mark(str(row.get("id")), outcome)
+            inbox.log(f"phone console: guard {outcome} in {int((time.monotonic() - started) * 1000)} ms")
             if outcome != SENT:
                 break
             landed += 1
@@ -747,34 +1642,138 @@ def flush_outbox() -> int:
     return landed
 
 
-def outbox_view() -> list[dict[str, Any]]:
-    """Recent phone messages and their state, for the app (text included: it is the owner's own)."""
+LEGACY_STATE = {"sending": "queued", "checking": "queued", "typed": "delivered"}   # what apps before 1.5.3 know
+
+
+def outbox_view(timeline: bool = False) -> list[dict[str, Any]]:
+    """Recent phone messages and their state, for the app (text included: it is the owner's own).
+
+    `timeline` (Switchboard 1.5.3): every state as it is (queued, sending, typed, checking, delivered, unconfirmed,
+    expired). Older apps get the states they know, and never a missing or expired row: those go into the turns at
+    their own time instead (outbox_turns), because those apps draw outbox rows below every turn, which pinned three
+    old messages under the CoS replies that came after them."""
     cutoff = datetime.now(timezone.utc).timestamp() - 24 * 3600
-    return [{"id": r.get("id"), "state": r.get("state"), "text": redact(str(r.get("text") or "")), "at": r.get("at")}
-            for r in _outbox() if inbox.parse_time(r.get("at")).timestamp() > cutoff][-20:]
+    out = []
+    for r in _outbox():
+        if inbox.parse_time(r.get("at")).timestamp() <= cutoff or r.get("echo") \
+                or r.get("state") in ("superseded", "deleted"):
+            continue
+        state = str(r.get("state") or "")
+        if not timeline:
+            if state in ("unconfirmed", "expired"):
+                continue
+            state = LEGACY_STATE.get(state, state)
+        text, images = phone_uploads.split_images(str(r.get("text") or ""))
+        out.append({"id": r.get("id"), "state": state, "text": redact(text), "at": r.get("at"), "images": images})
+    return out[-20:]
+
+
+LEGACY_NOTE = {"unconfirmed": "Not in CoS. Send it again if you still need it.",
+               "expired": "Not delivered: CoS stayed busy."}
+
+
+def outbox_turns(turns: list[dict[str, Any]], timeline: bool) -> list[dict[str, Any]]:
+    """The owner's phone messages that CoS has not shown yet, as the owner's own turns at the time they sent them ("Sort chat by time"). 1.5.3 gets every waiting state with a `pending` word for its note; older apps get only the
+    missing and expired ones, with the note in the text. A delivered message is CoS's own user turn already."""
+    states = NOTE_STATES if timeline else ("unconfirmed", "expired")
+    first = inbox.parse_time(turns[0]["at"]) if turns else None
+    cutoff = datetime.now(timezone.utc).timestamp() - 24 * 3600
+    extra = []
+    for r in _outbox():
+        state = str(r.get("state") or "")
+        if r.get("echo") or state not in states:
+            continue
+        at = inbox.parse_time(r.get("at"))
+        if at.timestamp() <= cutoff or (first is not None and at < first and state not in ("queued", "sending",
+                                                                                              "typed", "checking")):
+            continue
+        text, images = phone_uploads.split_images(str(r.get("text") or ""))
+        turn = {"id": "ob-" + str(r.get("id")), "role": "user", "text": redact(text), "at": str(r.get("at") or "")}
+        if images:
+            turn["images"] = images
+        if timeline:
+            turn["pending"] = state
+            turn["outbox_id"] = str(r.get("id"))
+        else:
+            turn["text"] = (turn["text"] + "\n\n*" + LEGACY_NOTE[state] + "*").strip()
+        extra.append(turn)
+    if not extra:
+        return turns
+    return sorted(turns + extra, key=lambda t: inbox.parse_time(t.get("at")).timestamp())
 
 
 _flusher: dict[str, Any] = {}
 
 
+def cos_is_idle() -> bool | None:
+    """True or False from the CoS watch's status when fresh, else one wmux read; None when unknown."""
+    with _watch_cond:
+        status = _watch.get("status") if _watch.get("at", 0) > time.time() - WATCH_FRESH_S else None
+    if status is None:
+        try:
+            status = cos_status()
+        except Exception:  # noqa: BLE001
+            return None
+    state = str((status or {}).get("state") or "")
+    if (status or {}).get("typing") == "1" or state in ("working", "blocked"):
+        return False
+    return True if state == "idle" else None
+
+
 def start_flusher() -> None:
     if _flusher.get("thread"):
         return
+    try:
+        if settle_sending():
+            inbox.log("phone console: a message being typed when the server stopped is checked against the "
+                      "CoS transcript")
+    except Exception:  # noqa: BLE001  the flusher still starts
+        pass
+    try:
+        cleared = sweep_before()
+        if cleared:
+            inbox.log(f"phone console: {cleared} failed message(s) from Dec 10 cleared from the CoS chat")
+    except Exception:  # noqa: BLE001  the flusher still starts
+        pass
 
     def loop() -> None:
         while True:
             time.sleep(OUTBOX_RETRY_S)
             try:
-                if any(r.get("state") == "queued" for r in _outbox()):
+                rows = _outbox()
+                if any(r.get("state") in ("typed", "checking", "sending", "unconfirmed") for r in rows):
+                    prove_outbox(cos_idle=cos_is_idle())
+                    rows = _outbox()
+                if any(r.get("state") == "queued" for r in rows):
                     flush_outbox()
-            except Exception:
-                pass
+            except Exception as error:  # noqa: BLE001  the loop never dies
+                _note_problem("flusher", f"phone console: outbox pass failed ({type(error).__name__})")
     thread = threading.Thread(target=loop, name="cos-outbox", daemon=True)
     thread.start()
     _flusher["thread"] = thread
 
 
 _turns_cache: dict[str, Any] = {}
+_path_turns: dict[str, tuple[Any, list[dict[str, Any]]]] = {}
+_path_turns_lock = threading.Lock()
+
+
+def turns_for(path: Path | None, base: Path | None = None) -> list[dict[str, Any]]:
+    """A session's chat turns (with activity lines), re-read and re-redacted only when its transcript changed."""
+    if not path or not path.is_file():
+        return []
+    st = path.stat()
+    sig = (st.st_size, st.st_mtime, str(base or ""))
+    with _path_turns_lock:
+        hit = _path_turns.get(str(path))
+        if hit and hit[0] == sig:
+            return hit[1]
+    turns = visible_turns(tail_lines(path), limit=HISTORY_MAX, base=base)
+    with _path_turns_lock:
+        _path_turns[str(path)] = (sig, turns)
+        while len(_path_turns) > 12:
+            _path_turns.pop(next(iter(_path_turns)))
+    return turns
 
 
 def cos_turns(base: Path | None = None) -> list[dict[str, Any]]:
@@ -786,18 +1785,281 @@ def cos_turns(base: Path | None = None) -> list[dict[str, Any]]:
     sig = (str(path), st.st_size, st.st_mtime)
     if _turns_cache.get("sig") == sig:
         return _turns_cache["turns"]
-    turns = visible_turns(tail_lines(path), base=base)
+    turns = [t for t in turns_for(path, base) if not INBOX_ECHO_LEAD.match(t.get("text") or "")]
     _turns_cache.update(sig=sig, turns=turns)
     return turns
 
 
-def cos_view(base: Path | None = None) -> dict[str, Any]:
-    turns = cos_turns(base)
-    status = cos_status()
-    outbox = outbox_view()
+INBOX_ECHO_LEAD = re.compile(r"^\s*\[INBOX ANSWER\]")
+
+
+def page_of(turns: list[dict[str, Any]], n: int, activity: bool, before: str = "") -> tuple[list[dict[str, Any]], bool]:
+    """The last n turns (before the turn `before`, when given), activity lines only for apps that show them."""
+    shown_turns = turns if activity else [t for t in turns if t.get("role") != "activity"]
+    if before:
+        idx = next((i for i, t in enumerate(shown_turns) if t.get("id") == before), None)
+        shown_turns = shown_turns[:idx] if idx is not None else []
+    n = max(1, min(n, HISTORY_MAX))
+    return shown_turns[-n:], len(shown_turns) > n
+
+
+_watch: dict[str, Any] = {}
+_watch_cond = threading.Condition()
+# The watch runs only while a device has a CoS view open (Dec 10 2026, "Looks like switchboard still
+# can't reach"): it used to start `wmux agent-state` (node) every 2 s and the tab list every 20 s around the clock,
+# about 2,000 program starts an hour with nobody looking. That kept memory tight, Windows paged the server out, and
+# the first request after a quiet spell took 23 s. A CoS request marks demand; DEMAND_S after the last one the
+# thread stops reading wmux and the transcript until the next.
+DEMAND_S = 90
+COS_IDLE_S = 300
+_demand = {"at": 0.0}
+_watch_wake = threading.Event()
+
+
+def note_demand() -> None:
+    """A device opened or polled a CoS view: keep the watch running, and wake it at once if it was resting."""
+    was = in_demand()
+    _demand["at"] = time.time()
+    if not was:
+        _watch_wake.set()
+
+
+def in_demand() -> bool:
+    return time.time() - _demand["at"] < DEMAND_S
+WATCH_EVERY_S = 0.25
+WATCH_FRESH_S = 30
+STATUS_EVERY_S = 2.0
+
+
+def _cos_parts(base: Path | None = None) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    turns, status = cos_turns(base), cos_status()
+    # The same "thinking…/responding…" status the watch builds, so the version does not flip when it takes over.
+    return turns, (_writing(status) if base is None else status)
+
+
+TURN_OPEN_S = 600
+
+
+def _writing(status: dict[str, str], path: Path | None = None) -> dict[str, str]:
+    """What the agent is doing inside an open turn, for a typing-style bubble and the header. Read from the transcript's last entry:
+    after the owner's message, a tool call or a tool result, "thinking…"; after a text reply while the turn is still
+    open, "responding…". A message newer than the last reply also counts as an open turn when wmux is slow to say
+    so (within TURN_OPEN_S). Claude Code writes each text block only once it is complete, so the words of a reply
+    show when it lands; this is what fills the gap."""
+    path = path or cos_transcript()
+    rows = tail_lines(path) if path else []
+    last = next((r for r in reversed(rows) if r.get("type") in ("user", "assistant") and not r.get("isSidechain")
+                 and not r.get("isMeta")), None)
+    if not last:
+        return status
+    content = (last.get("message") or {}).get("content")
+    blocks = content if isinstance(content, list) else [{"type": "text", "text": content}]
+    tail = blocks[-1] if blocks and isinstance(blocks[-1], dict) else {}
+    if status.get("state") != "working":
+        if last.get("type") == "user" and tail.get("type") != "tool_result":
+            age = (datetime.now(timezone.utc) - inbox.parse_time(last.get("timestamp"))).total_seconds()
+            if 0 <= age < TURN_OPEN_S and status.get("state") in ("idle", "", "unknown", None):
+                return {**status, "state": "working", "label": "thinking…", "activity": "thinking", "typing": "1"}
+        return status
+    activity = "responding" if last.get("type") == "assistant" and tail.get("type") == "text" else "thinking"
+    return {**status, "label": f"{activity}…", "activity": activity, "typing": "1"}
+
+
+WATCH_WAKE_WAIT_S = 3.0
+_watch_stop = threading.Event()   # tests only: ends the watch thread
+
+
+def start_cos_watch() -> None:
+    """Keep the CoS turns and status built in the background ("CoS is taking too long to load", then
+    "CoS is still updated very slowly compared to Wmux"). Every WATCH_EVERY_S the thread stats the transcript and
+    reads only new bytes; the wmux reads (tab list, agent state) run every STATUS_EVERY_S. A change wakes every held
+    phone request at once through _watch_cond, so a CoS reply reaches the phone within the network's round trip of
+    reaching the transcript. A request finds no build younger than WATCH_FRESH_S only when this thread is stuck, and
+    then builds inline as before."""
+    if _watch.get("thread"):
+        return
+
+    def loop() -> None:
+        status: dict[str, str] = {}
+        status_at = 0.0
+        last_sig: Any = None
+        while not _watch_stop.is_set():
+            if not in_demand():
+                _watch_wake.wait(1.0)   # resting: no wmux, no transcript reads until a device asks for CoS
+                _watch_wake.clear()
+                continue
+            started = time.time()
+            try:
+                path = cos_transcript()
+                try:
+                    st = path.stat() if path else None
+                    sig = (str(path), st.st_size, st.st_mtime) if st else None
+                except OSError:
+                    sig = None
+                if started - status_at >= STATUS_EVERY_S or sig != last_sig:
+                    status = _writing(cos_status())
+                    status_at = started
+                turns = cos_turns()
+                key = (turns[-1]["id"] if turns else "", len(turns), json.dumps(status, sort_keys=True))
+                with _watch_cond:
+                    changed = key != _watch.get("key")
+                    was_fresh = _watch.get("at", 0) > started - WATCH_FRESH_S
+                    _watch.update(turns=turns, status=status, at=time.time(), took=time.time() - started)
+                    if changed:
+                        _watch["key"] = key
+                        _watch["seq"] = int(_watch.get("seq", 0)) + 1
+                    if changed or not was_fresh:   # also the first build after resting: a request may be waiting on it
+                        _watch_cond.notify_all()
+                last_sig = sig
+            except Exception as error:  # noqa: BLE001  the thread never dies; the request path still works
+                _note_problem("watch", f"CoS feed build failed ({type(error).__name__})")
+            time.sleep(WATCH_EVERY_S)
+    thread = threading.Thread(target=loop, name="cos-watch", daemon=True)
+    thread.start()
+    _watch["thread"] = thread
+
+
+def wait_cos_change(seq: int, timeout: float) -> int:
+    """Block until the watch builds something new after `seq` (or `timeout` seconds); returns the current seq."""
+    with _watch_cond:
+        if int(_watch.get("seq", 0)) == seq:
+            _watch_cond.wait(timeout)
+        return int(_watch.get("seq", 0))
+
+
+def watch_seq() -> int:
+    with _watch_cond:
+        return int(_watch.get("seq", 0))
+
+
+def wake_cos_watch() -> None:
+    """The outbox changed (a delete, retry or clear): wake every held CoS request so each device redraws at once."""
+    with _watch_cond:
+        _watch["seq"] = int(_watch.get("seq", 0)) + 1
+        _watch_cond.notify_all()
+
+
+_lag: list[int] = []
+_lag_seen: set[str] = set()
+
+
+def note_delivery(view: dict[str, Any], waiting_since: float = 0.0) -> None:
+    """Log how long the newest CoS turn took from the transcript to a device (once per turn): the live-stream number
+    (target under 2 s). Only reply turns count; the time is the turn's own transcript timestamp."""
+    turns = view.get("turns") or []
+    last = next((t for t in reversed(turns) if t.get("role") == "assistant"), None)
+    if not last or last["id"] in _lag_seen:
+        return
+    written = inbox.parse_time(last.get("at"))
+    if written.year < 2000 or written.timestamp() < waiting_since:
+        return   # the device was not waiting when CoS wrote it (the tab opened later): not a stream timing
+    ms = int((datetime.now(timezone.utc) - written).total_seconds() * 1000)
+    _lag_seen.add(last["id"])
+    if 0 <= ms < 120_000:
+        _lag.append(ms)
+        del _lag[:-50]
+        inbox.log(f"phone console: a CoS reply reached a device {ms} ms after CoS wrote it")
+
+
+def cos_view(base: Path | None = None, n: int = TURNS_MAX, activity: bool = False,
+             timeline: bool = False) -> dict[str, Any]:
+    """The CoS chat. `timeline` (Switchboard 1.5.3) puts the owner's unshown phone messages among the turns at their
+    own times with their state, instead of leaving the app to draw them below everything."""
+    if any(r.get("state") in ("typed", "checking") for r in _outbox()):
+        try:
+            prove_outbox(cos_idle=None)   # a landed message shows once, with no pending copy beside it
+        except Exception as error:  # noqa: BLE001  the chat still shows
+            _note_problem("prove", f"phone console: transcript proof failed ({type(error).__name__})")
+    with _watch_cond:
+        snap = dict(_watch) if base is None and _watch.get("at", 0) > time.time() - WATCH_FRESH_S else {}
+        if not snap and base is None and in_demand() and _watch.get("thread"):
+            # The watch was resting and the request woke it: wait briefly for its build rather than starting the
+            # same wmux reads twice (code review).
+            deadline = time.time() + WATCH_WAKE_WAIT_S
+            while not snap and time.time() < deadline:
+                _watch_cond.wait(max(0.05, deadline - time.time()))
+                if _watch.get("at", 0) > time.time() - WATCH_FRESH_S:
+                    snap = dict(_watch)
+    if snap:
+        turns, status = snap["turns"], snap["status"]
+    else:
+        turns, status = _cos_parts(base)
+    turns = outbox_turns(merge_echo(turns, activity), timeline)
+    turns, has_older = page_of(turns, n, activity)
+    outbox = outbox_view(timeline)
     digest = hashlib.sha1(json.dumps([turns[-1]["id"] if turns else "", len(turns), status, outbox],
                                      sort_keys=True).encode()).hexdigest()[:16]
-    return {"version": digest, "status": status, "turns": turns, "outbox": outbox}
+    return {"version": digest, "status": status, "turns": turns, "outbox": outbox, "has_older": has_older}
+
+
+def cos_older(before: str, n: int = PAGE, activity: bool = True, timeline: bool = False) -> dict[str, Any]:
+    turns, has_older = page_of(outbox_turns(merge_echo(cos_turns(), activity), timeline), n, activity, before)
+    return {"turns": turns, "has_older": has_older}
+
+
+def merge_echo(turns: list[dict[str, Any]], activity: bool) -> list[dict[str, Any]]:
+    """The owner's Inbox sends as the owner's own turns at their times ("Show the sends from Inbox in the main
+    CoS thread"): role "inbox" for apps that label them, "user" before 1.4."""
+    try:
+        import inbox_echo  # noqa: PLC0415
+        echoes = inbox_echo.timeline()
+    except Exception:  # noqa: BLE001  the chat shows without them
+        return turns
+    if not echoes:
+        return turns
+    first = inbox.parse_time(turns[0]["at"]) if turns else None
+    extra = []
+    for e in echoes:
+        at = inbox.parse_time(e.get("at"))
+        if first is not None and at < first:
+            continue
+        extra.append({"id": "inbox-" + str(e.get("id")), "role": "inbox" if activity else "user",
+                      "text": redact(str(e.get("text") or "")), "at": str(e.get("at") or ""),
+                      **({"images": e["images"]} if e.get("images") else {})})
+    if not extra:
+        return turns
+    return sorted(turns + extra, key=lambda t: inbox.parse_time(t.get("at")))
+
+
+# --- a worker's session as a chat ("I need the CoS and workers tab to replicate the outputs from
+# Wmux") -----------------------------------------------------------------------------------------------------------
+
+def session_target(ref: str, base: Path | None = None) -> dict[str, Any] | None:
+    """{ref, session, task_id, title, private, status} for a wmux tab, or None when no such tab."""
+    base = base or root()
+    ws = next((w for w in workspaces() if str(w.get("ref")) == ref), None)
+    if not ws:
+        return None
+    row = _row_for(ws, ledger_rows())
+    emoji, name = _split_title(str(ws.get("title") or ""))
+    cos = cos_target()
+    is_cos = ref == cos.get("ref")
+    session = cos.get("session", "") if is_cos else str(row.get("session_id") or row.get("thread_id") or "")
+    slug = str(row.get("workstream") or "")
+    private = names_private(f"{slug} {name}", base)
+    task_id = "" if is_cos else str(row.get("id") or "")
+    return {"ref": ref, "session": session, "task_id": task_id if re.fullmatch(r"rt-[0-9a-f]{12}", task_id) else "",
+            "title": "Private workstream" if private else f"{emoji} {name}".strip(), "private": private,
+            "status": str(row.get("status") or ""), "is_cos": is_cos, "workstream_name": name}
+
+
+def session_view(ref: str, n: int = PAGE, activity: bool = True, before: str = "") -> dict[str, Any] | None:
+    target = session_target(ref)
+    if target is None:
+        return None
+    if target["private"]:
+        return {"version": "private", "status": {"state": "", "label": ""}, "turns": [], "has_older": False,
+                "title": target["title"], "can_send": False}
+    path = transcript_for(target["session"])
+    turns, has_older = page_of(turns_for(path), n, activity, before)
+    st = agent_states().get(target["session"]) if target["session"] else None
+    state = str((st or {}).get("state") or "")
+    label = {"working": "working", "idle": "idle", "blocked": "waiting on you"}.get(state, "")
+    status = _writing({"state": state, "label": label}, path) if state == "working" and path else {"state": state, "label": label}
+    digest = hashlib.sha1(json.dumps([turns[-1]["id"] if turns else "", len(turns), status],
+                                     sort_keys=True).encode()).hexdigest()[:16]
+    return {"version": digest, "status": status, "turns": turns, "has_older": has_older, "title": target["title"],
+            "can_send": bool(target["task_id"])}
 
 
 def workers_view(base: Path | None = None) -> dict[str, Any]:
@@ -883,7 +2145,8 @@ def _from_absolute(raw: str) -> Target | None:
         return None
     base = root().resolve()
     plain = Path(os.path.abspath(raw))
-    roots = [base, *live_checkouts(), worktrees_dir()]
+    artifacts = phone_files.artifact_roots()
+    roots = [base, *live_checkouts(), worktrees_dir(), *artifacts]
     if not any(_under(plain, r) for r in roots):
         return None   # checked on the plain path first: nothing outside the vault is ever opened
     try:
@@ -892,6 +2155,9 @@ def _from_absolute(raw: str) -> Target | None:
         return None
     if _under(path, base):
         return Target(base, path.relative_to(base).as_posix())
+    for art in artifacts:   # a named switchboard artifact folder (phone_files.artifact_roots), such as ios-ports
+        if _under(path, art) and _under(plain, art):
+            return Target(art, path.relative_to(art).as_posix())
     for checkout in live_checkouts():
         if _under(path, checkout):
             rel = path.relative_to(checkout).as_posix()
@@ -967,6 +2233,11 @@ def resolve(ref: str) -> Target | str:
     rel = ref.replace("\\", "/")
     if not Path(rel).suffix:
         rel += ".md"
+    if "/" not in rel and not (root() / rel).is_file():
+        # A bare file name a report writes ("Note: 2026-12-10-x.md"): the newest listed file with that name.
+        found = phone_files.by_file_name(rel)
+        if found:
+            return Target(root(), found)
     return Target(root(), rel)
 
 
@@ -1010,6 +2281,8 @@ def refusal(target: Target) -> str:
     parts = tuple(p.lower() for p in rel.split("/") if p)
     if not parts or any(p in ("..", ".") or ":" in p for p in parts):
         return "path"
+    if target.checkout.resolve() == root().resolve() and phone_files.owner_scope(rel):
+        return _owner_refusal(target)
     if parts[0] in BLOCKED_TOP or parts[:2] in BLOCKED_PAIRS:
         return "private folder"
     try:
@@ -1031,8 +2304,8 @@ def refusal(target: Target) -> str:
     kind = kind_of(rel)
     if kind == "other":
         return "file type"
-    if kind == "compare" and (len(parts) < 2 or parts[-2] != "compare"):
-        return "file type"
+    if kind == "compare" and not any(p in REVIEW_PAGE_DIRS for p in parts[:-1]):
+        return "file type"   # review pages only: compare/, assets/, artifacts/, reviews/
     if in_amp and kind == "pdf":
         return "scratch file"
     checkout = target.checkout.resolve()
@@ -1044,8 +2317,18 @@ def refusal(target: Target) -> str:
         return "outside the vault"
     if real.relative_to(checkout).as_posix().lower() != "/".join(parts):
         return "link"
+    denied = phone_files.hard_deny(real) or phone_files.hard_deny(target.path)
+    if denied:
+        return denied
     if real.stat().st_size > FILE_MAX:
         return "too large"
+    if any(_under(checkout, art) for art in phone_files.artifact_roots()):
+        # A named artifact folder outside the vault has no git to ask: notes and images only, each still scanned.
+        if kind not in ("note", "image"):
+            return "file type"
+        if kind == "note" and holds_private(real.read_bytes()):
+            return "holds a private identifier or key"
+        return ""
     if in_amp:
         if not named_in_reports(rel):
             return "scratch file no report names"
@@ -1054,13 +2337,35 @@ def refusal(target: Target) -> str:
     if kind == "pdf" and not _git_tracked(checkout, rel):
         return "PDF git does not track"
     if kind in ("note", "compare") or (kind == "pdf" and real.stat().st_size <= PDF_SCAN_MAX):
-        if holds_private(real.read_bytes()):
+        if holds_private_file(real):
             return "holds a private identifier or key"
         side = real.with_suffix(".md")
-        if kind == "compare" and side.is_file() and holds_private(side.read_bytes()):
+        if kind == "compare" and side.is_file() and holds_private_file(side):
             return "holds a private identifier or key"
     elif kind == "pdf":
         return "PDF too large to check"
+    return ""
+
+
+def _owner_refusal(target: Target) -> str:
+    """A people/ profile or private workstream note the owner let the phone show: a real note inside the vault, no
+    link out, not hard-denied. Gitignored by design, and its identifier lines are withheld when rendered."""
+    checkout = target.checkout.resolve()
+    try:
+        real = target.path.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return "missing"
+    if not _under(real, checkout) or not real.is_file():
+        return "outside the vault"
+    if real.relative_to(checkout).as_posix().lower() != target.rel.lower():
+        return "link"
+    denied = phone_files.hard_deny(real)
+    if denied:
+        return denied
+    if not phone_files.owner_name_ok(target.rel):
+        return "private identifier"   # the path itself is printed on the page and in the share name
+    if real.stat().st_size > FILE_MAX:
+        return "too large"
     return ""
 
 
@@ -1139,7 +2444,7 @@ def inline(text: str, note: Target) -> str:
 
 def markdown_html(text: str, note: Target) -> str:
     """A small, safe Markdown renderer: no raw HTML passes, every character is escaped."""
-    text = redact(text, limit=NOTE_MAX)
+    text = redact_owner(text) if phone_files.owner_scope(note.rel) else redact(text, limit=NOTE_MAX)
     lines = [ln[:LINE_MAX] for ln in text.replace("\r\n", "\n").split("\n")]
     if lines and lines[0].strip() == "---":
         end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), 0)
@@ -1329,16 +2634,136 @@ def render_view(target: Target) -> bytes:
     """HTML for a note, a compare page or an image. (PDFs go to the app's own PDF viewer through /file.)"""
     if target.kind == "note":
         text = target.path.read_text(encoding="utf-8", errors="replace")
-        return page(redact(Path(target.rel).stem), f'<p class="path">{esc(target.rel)}</p>' + markdown_html(text, target))
+        title = redact_owner(Path(target.rel).stem) if phone_files.owner_scope(target.rel) else redact(Path(target.rel).stem)
+        return page(title, f'<p class="path">{esc(target.rel)}</p>' + markdown_html(text, target))
     if target.kind == "compare":
         title, body = compare_html(target)
-        return page(title, body)
+        return page(title, body)   # (a page with no compare note is served by page_body instead)
     if target.kind == "image":
         name = Path(target.rel).name
         return page(name, f'<p class="path">{esc(target.rel)}</p><div class="single">'
                           f'<img src="{esc(file_href(target))}" alt="{esc(name)}"></div>')
     return refused_page()
 
+
+
+# --- review pages as they are ---------------------------------------------------------------------
+#
+# The owner, Dec 11 2026: "In the future (with links like this) I need something clickable. I can't
+# open that file link." A compare page image_compare built (a compare note sits beside it) still opens as the
+# swipeable image carousel above. Any other review page (the README before and after, the Pictures cleanup pilot)
+# opens as the page itself: its local images inlined when the phone may see them, its GitHub images through
+# /remote-img, served under a sandbox policy that lets it fetch nothing else and reach no cookie or API.
+
+def faithful(target: Target) -> bool:
+    """True for a review page shown as it is: an .html page with no compare note beside it."""
+    return target.kind == "compare" and not target.path.with_suffix(".md").is_file()
+
+
+def page_csp(origin: str) -> str:
+    # No scripts: the app's viewer runs none anyway, and a script could navigate the page away with what it read.
+    return ("default-src 'none'; style-src 'unsafe-inline'; "
+            f"img-src data: blob: {origin}; font-src data:; media-src data: blob:; connect-src 'none'; "
+            "frame-ancestors 'none'; base-uri 'none'; form-action 'none'; sandbox")
+
+
+def remote_href(url: str) -> str:
+    return "/remote-img?u=" + quote(url, safe="")
+
+
+def remote_ok(url: str) -> bool:
+    try:
+        parts = urlsplit(url)
+        port = parts.port   # raises on a port out of range: one bad <img> must never fail the whole page
+    except ValueError:
+        return False
+    return (parts.scheme == "https" and (parts.hostname or "").lower() in REMOTE_IMAGE_HOSTS
+            and port in (None, 443) and not parts.username and not parts.password and len(url) <= 2000)
+
+
+_IMG_SRC = re.compile(r'(<img\b[^>]*?\bsrc\s*=\s*)(["\'])(https://[^"\'<>\s]+)\2', re.I)
+_page_cache: dict[tuple, bytes] = {}
+_page_lock = threading.Lock()
+
+
+def page_body(target: Target) -> bytes:
+    """The review page as the phone shows it (see above). Cached per file version; never over PAGE_BODY_MAX."""
+    real = target.path.resolve()
+    raw = real.read_bytes()
+    key = (str(real).lower(), hashlib.sha256(raw).hexdigest())
+    with _page_lock:
+        if key in _page_cache:
+            return _page_cache[key]
+    if holds_private_file(real, target.checkout, raw):   # the bytes served are the bytes scanned (a page rewritten
+        return refused_page()                            # after refusal() checked it is checked again here)
+    import image_compare  # noqa: PLC0415
+    text = raw.decode("utf-8", errors="replace")
+
+    def allow(path: Path) -> bool:
+        img = _from_absolute(str(path))
+        return isinstance(img, Target) and kind_of(img.rel) == "image" and not refusal(img)
+
+    budget = max(0, PAGE_BODY_MAX - len(text.encode("utf-8")))
+    text = image_compare.inline_images(text, real.parent, only_images=True, allow=allow, max_total=budget)
+    text = _IMG_SRC.sub(lambda m: m.group(1) + m.group(2) + (html.escape(remote_href(html.unescape(m.group(3))))
+                        if remote_ok(html.unescape(m.group(3))) else m.group(3)) + m.group(2), text)
+    body = text.encode("utf-8")
+    if len(body) > PAGE_BODY_MAX:
+        body = page("Too large for the phone", '<h1>Too large for the phone</h1><p class="hint">This page is over '
+                    '15 MB. It opens on the laptop.</p>')
+    with _page_lock:
+        _page_cache.clear()   # one page at a time: these run to 15 MB
+        _page_cache[key] = body
+    return body
+
+
+_remote_lock = threading.Lock()
+
+
+def _remote_dir() -> Path:
+    import inbox_server  # noqa: PLC0415
+    return inbox_server.private_dir() / "remote-img"
+
+
+def remote_image(url: str) -> tuple[str, bytes] | None:
+    """(content type, bytes) of an allowlisted hosted image, fetched once and kept a week; None for anything else.
+    Redirects are followed only to allowlisted hosts; only image types under REMOTE_IMAGE_MAX are kept."""
+    if not remote_ok(url):
+        return None
+    import urllib.request  # noqa: PLC0415
+    name = hashlib.sha256(url.encode("utf-8")).hexdigest()
+    folder = _remote_dir()
+    meta, blob = folder / (name + ".json"), folder / (name + ".bin")
+    try:
+        if blob.is_file() and blob.stat().st_mtime > time.time() - 7 * 86400:
+            return str(json.loads(meta.read_text(encoding="utf-8"))["type"]), blob.read_bytes()
+    except (OSError, ValueError, KeyError):
+        pass
+
+    class Guard(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: N802, ANN001
+            if not remote_ok(newurl):
+                return None
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    opener = urllib.request.build_opener(Guard)
+    req = urllib.request.Request(url, headers={"User-Agent": "switchboard-viewer", "Accept": "image/*"})
+    try:
+        with opener.open(req, timeout=15) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            data = resp.read(REMOTE_IMAGE_MAX + 1)
+    except Exception:  # noqa: BLE001 - offline, a refused redirect, a 404: the image shows as missing
+        return None
+    if not ctype.startswith("image/") or len(data) > REMOTE_IMAGE_MAX:
+        return None
+    with _remote_lock:
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            blob.write_bytes(data)
+            meta.write_text(json.dumps({"type": ctype}), encoding="utf-8")
+        except OSError:
+            pass
+    return ctype, data
 
 def resolve_payload(ref: str) -> dict[str, Any]:
     """What the app should do with a tapped link: open the viewer, the PDF viewer, the phone browser, or say no."""

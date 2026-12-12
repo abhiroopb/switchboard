@@ -1,0 +1,14 @@
+{
+ "provider": "bitwarden",
+ "sites": {
+  "example": {
+   "hosts": ["login.example.com"],
+   "start_url": "https://login.example.com/signin"
+  },
+  "example-store": {
+   "hosts": ["accounts.example-store.com", "www.example-store.com"],
+   "start_url": "https://accounts.example-store.com/login",
+   "login_domain": "example-store.com"
+  }
+ }
+}

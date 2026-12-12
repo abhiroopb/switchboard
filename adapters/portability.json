@@ -3,7 +3,7 @@
   "adapter": 162,
   "amp-only": 113,
   "cmux-only": 77,
-  "portable": 978
+  "portable": 1023
  },
  "files": {
   ".agents/skills/asd-ste100/LICENSE": {
@@ -390,6 +390,14 @@
    "class": "portable",
    "reason": "no harness dependency found"
   },
+  ".github/workflows/browser-signin.yml": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  ".github/workflows/remote-access.yml": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   ".github/workflows/windows-kit.yml": {
    "class": "adapter",
    "reason": "no harness dependency found"
@@ -522,6 +530,10 @@
    "class": "adapter",
    "reason": "mentions Amp or cmux in prose; the harness adapter supplies the equivalent"
   },
+  "docs/browser-signin.md": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "docs/chief-of-staff-setup.md": {
    "class": "adapter",
    "reason": "mentions Amp or cmux in prose; the harness adapter supplies the equivalent"
@@ -545,6 +557,18 @@
   "docs/images/architecture.svg": {
    "class": "portable",
    "reason": "no harness dependency found"
+  },
+  "docs/images/browser-signin/1-developer-mode.png": {
+   "class": "portable",
+   "reason": "binary asset"
+  },
+  "docs/images/browser-signin/2-load-unpacked.png": {
+   "class": "portable",
+   "reason": "binary asset"
+  },
+  "docs/images/browser-signin/3-extension-loaded.png": {
+   "class": "portable",
+   "reason": "binary asset"
   },
   "docs/images/chief-of-staff.svg": {
    "class": "portable",
@@ -573,6 +597,10 @@
   "docs/profiles.md": {
    "class": "adapter",
    "reason": "mentions Amp or cmux in prose; the harness adapter supplies the equivalent"
+  },
+  "docs/remote-access.md": {
+   "class": "portable",
+   "reason": "no harness dependency found"
   },
   "docs/runbooks/agents-md-detail.md": {
    "class": "adapter",
@@ -1146,6 +1174,46 @@
    "class": "portable",
    "reason": "uses the Amp plugin API, amp-mem or the amp CLI"
   },
+  "system/browser-signin/README.md": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/browser-signin/browser_signin.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/browser-signin/deny-default.json": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/browser-signin/extension/background.js": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/browser-signin/extension/manifest.json": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/browser-signin/providers.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/browser-signin/signin_host.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/browser-signin/sites.example.json": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/browser-signin/test_background.js": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/browser-signin/test_browser_signin.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/chief-of-staff-prompt.md": {
    "class": "adapter",
    "reason": "mentions Amp or cmux in prose; the harness adapter supplies the equivalent"
@@ -1574,6 +1642,30 @@
    "class": "adapter",
    "reason": "mentions Amp or cmux in prose; the harness adapter supplies the equivalent"
   },
+  "system/remote-access/RustDeskConfig.ps1": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/remote-access/android_e2e.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/remote-access/remote-access.ps1": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/remote-access/tailscale-watchdog.ps1": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/remote-access/test_remote_access.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/remote-access/travel-light.ps1": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scheduled-jobs.yaml": {
    "class": "amp-only",
    "reason": "no harness dependency found"
@@ -1620,6 +1712,10 @@
   },
   "system/scripts/backup-to-drive.py": {
    "class": "adapter",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/bounded_run.py": {
+   "class": "portable",
    "reason": "no harness dependency found"
   },
   "system/scripts/build-daily-knowledge.py": {
@@ -1767,6 +1863,10 @@
    "reason": "no harness dependency found"
   },
   "system/scripts/cos_autobind.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/cos_decisions.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },
@@ -1918,11 +2018,35 @@
    "class": "portable",
    "reason": "no harness dependency found"
   },
+  "system/scripts/inbox_cards.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/inbox_closure.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },
+  "system/scripts/inbox_echo.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/inbox_format.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/inbox_more.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/inbox_server.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/inbox_testbed.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/inbox_todo.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },
@@ -2114,6 +2238,10 @@
    "class": "portable",
    "reason": "no harness dependency found"
   },
+  "system/scripts/owner_reminders.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/owner_tabs.py": {
    "class": "cmux-only",
    "reason": "no harness dependency found"
@@ -2143,6 +2271,18 @@
    "reason": "drives cmux or wmux workspaces"
   },
   "system/scripts/phone_console.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/phone_files.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/phone_uploads.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/phone_workers.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },
@@ -2184,6 +2324,10 @@
   },
   "system/scripts/publish-workspace-status.sh": {
    "class": "amp-only",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/push_scrub.py": {
+   "class": "portable",
    "reason": "no harness dependency found"
   },
   "system/scripts/py_floor_check.py": {
@@ -2650,6 +2794,30 @@
    "class": "portable",
    "reason": "no harness dependency found"
   },
+  "system/scripts/test_inbox_budget.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_inbox_cards.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_inbox_decisions.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_inbox_needs_you.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_inbox_stall.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_inbox_todo.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/test_inject_guard_labelled_rule.py": {
    "class": "portable",
    "reason": "no harness dependency found"
@@ -2754,6 +2922,10 @@
    "class": "portable",
    "reason": "no harness dependency found"
   },
+  "system/scripts/test_owner_reminders.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/test_owner_tabs_cos_session.py": {
    "class": "portable",
    "reason": "no harness dependency found"
@@ -2771,6 +2943,14 @@
    "reason": "no harness dependency found"
   },
   "system/scripts/test_phone_console.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_phone_files.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_phone_uploads.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },

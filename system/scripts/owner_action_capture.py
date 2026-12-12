@@ -533,6 +533,14 @@ def retry_pending() -> list[dict[str, Any]]:
     return done
 
 
+def owner_answered(question: dict[str, Any] | None) -> bool:
+    """Answered by the owner, a steer or CoS. The inbox sweep's close is no answer (it can close a question on its
+    default, and this module must not then close the owner's "(q1)" to-do too). Nor is `inbox.py close`: CoS clears a
+    stale card, and the owner's to-do for that step keeps its own state."""
+    return bool(isinstance(question, dict) and question.get("answered")
+                and question.get("closed_by") not in ("inbox-sweep", "cos-close"))
+
+
 def question_answered(task_id: str, qid: str) -> bool:
     if not qid:
         return False
@@ -540,7 +548,7 @@ def question_answered(task_id: str, qid: str) -> bool:
         row = row_for(task_id) or {}
     except Exception:  # noqa: BLE001
         return False
-    return any(isinstance(q, dict) and q.get("id") == qid and q.get("answered") for q in row.get("worker_questions") or [])
+    return any(isinstance(q, dict) and q.get("id") == qid and owner_answered(q) for q in row.get("worker_questions") or [])
 
 
 def capture_action(action: Action, task_id: str, workstream: str) -> dict[str, Any]:
@@ -723,7 +731,7 @@ def close_reason(item: dict[str, Any], kind: str, key: str, row: dict[str, Any] 
     asked = key if kind == "question" else key_qid(key)
     if kind in {"followup", "must"} and asked:
         question = next((q for q in row.get("worker_questions") or [] if isinstance(q, dict) and q.get("id") == asked), None)
-        if question and question.get("answered"):
+        if owner_answered(question):
             return "answered in CoS"
     if kind in {"ruling", "waiting"} and row.get("_continued"):
         return "CoS dispatched a continuation, which carries the answer"

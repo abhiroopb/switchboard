@@ -1,5 +1,5 @@
 {
- "count": 1333,
+ "count": 1378,
  "files": {
   ".agents/skills/asd-ste100/LICENSE": {
    "sha256": "d3c674e8592076c9021a59b55177adbcba6fd7e1710082becb922522b22ec672",
@@ -385,6 +385,14 @@
    "sha256": "c9ded513c34a508478579da6ca634e8f380b9a0798c9ddb99488c0b19ac0ad63",
    "source": "repo"
   },
+  ".github/workflows/browser-signin.yml": {
+   "sha256": "012bbc5e34b60313499321e5d8719a184732cc82735c1d3fc39a4c5742104b53",
+   "source": "repo"
+  },
+  ".github/workflows/remote-access.yml": {
+   "sha256": "ef3a7e2b32244e776a6226129d8e11f08f8dcd6b253e2d86c380c1b39dfcd920",
+   "source": "repo"
+  },
   ".github/workflows/windows-kit.yml": {
    "sha256": "07cfadff8e751734dcf04b6d0547548a09750b807747cc4005bb0c955de689c2",
    "source": "repo"
@@ -422,7 +430,7 @@
    "source": "repo"
   },
   "CHANGES.md": {
-   "sha256": "353a41c756eadf4cafd87bbdc338654f6e51ae1aa89e1e7f019f5b6c40ceac5f",
+   "sha256": "85cfe47ef6ab1638aedb893219994100b73ea00b6e4dd30607a291c79f29638c",
    "source": "repo"
   },
   "CLAUDE.md": {
@@ -438,11 +446,11 @@
    "source": "repo"
   },
   "INSTALL.md": {
-   "sha256": "cf91c24808499816d5993bce4f9b75541068bb8ddbfdbb0b28302d2ec1bf4c8a",
+   "sha256": "3911eae2692c859ed2abefe297cd206e6b5fd703e72d7295eebaf7cbe5a90cdd",
    "source": "repo"
   },
   "KIT_VERSION": {
-   "sha256": "a9ac5a202394f902860c2a5c050e3ddca943dc0490362b6219c27351784696d8",
+   "sha256": "b4334c31b51c63fd5318baad53c83df45c487bf91ba6a7a3cfb579f6b81679da",
    "source": "repo"
   },
   "LICENSE.md": {
@@ -454,7 +462,7 @@
    "source": "repo"
   },
   "README.md": {
-   "sha256": "39153b7b169d1d69218c44ad097a469feb17034976e3e06609d4ad83e1715092",
+   "sha256": "a00679428f8e99aaf91c890448106926b2814bc6674dd590dc75f62ffc797780",
    "source": "repo"
   },
   "SECURITY.md": {
@@ -466,7 +474,7 @@
    "source": "repo"
   },
   "adapters/PORTABILITY.md": {
-   "sha256": "18ed8ab3997c9dc149d697962b273c54b14349b552f4da602c81f418c1ef2561",
+   "sha256": "2a3720e9440e34b7a6fb5211099ff6d5cbab2236d0053b9dea446aea0fecfcbe",
    "source": "repo"
   },
   "adapters/README.md": {
@@ -486,7 +494,7 @@
    "source": "repo"
   },
   "adapters/portability.json": {
-   "sha256": "b7198449684dc829a08a57ee6fa9a909077c8e8401cb97a030495f9c85edc488",
+   "sha256": "bbc90674f0fd18aef65286683e23ed7f23681d39056946934c609e05502d537a",
    "source": "repo"
   },
   "daemon/amp-mem-weekly-distill.sh": {
@@ -529,6 +537,10 @@
    "sha256": "a75a18cb2dc7698f3fb60c391944a14ff4f0867e0242977c0db4ec982040a1b7",
    "source": "repo"
   },
+  "docs/browser-signin.md": {
+   "sha256": "a939bd9213b7367c529bd328cd25286e239d39484876673550e270c5f70d83dd",
+   "source": "repo"
+  },
   "docs/chief-of-staff-setup.md": {
    "sha256": "1eec0ced7f9e7819c6e2e943226088af89a732445ec98b305c3d7258008e907d",
    "source": "repo"
@@ -551,6 +563,18 @@
   },
   "docs/images/architecture.svg": {
    "sha256": "350c670b4ef6e6b5aacc5c5495c8bf52c6ad0c3309d2dc02cf763c9af91a579c",
+   "source": "repo"
+  },
+  "docs/images/browser-signin/1-developer-mode.png": {
+   "sha256": "1c4baf21a8a524eb0e0ffac55b44381567171565fb5b281e268aaeaba9c062ae",
+   "source": "repo"
+  },
+  "docs/images/browser-signin/2-load-unpacked.png": {
+   "sha256": "6201c03133139aae5c1e39522164873396c303e16ad506fd63fc444e7b7a3acb",
+   "source": "repo"
+  },
+  "docs/images/browser-signin/3-extension-loaded.png": {
+   "sha256": "1021fcfab64d064e3434c149d6d09e90e4de585fb7695d173c2266f27bf09426",
    "source": "repo"
   },
   "docs/images/chief-of-staff.svg": {
@@ -581,12 +605,16 @@
    "sha256": "5e531a5e338959e0bccaddf4f1b99a3c9bef21d711814f9f71622a63153aced8",
    "source": "repo"
   },
+  "docs/remote-access.md": {
+   "sha256": "6a88d8cfd1bfefc7d80e55c59349e7c40dccfafe914f1d17b7fe83f07fc62b8a",
+   "source": "repo"
+  },
   "docs/runbooks/agents-md-detail.md": {
    "sha256": "674ecf243cca8bc2143d208304569dc7984ef56ac7784aff700fba6066d84ced",
    "source": "repo"
   },
   "install.py": {
-   "sha256": "1dab0c7c1e5df4c7f926a786bcb38c7dbb36945b6ec69a18cf741d52ca8ca04e",
+   "sha256": "0f116d9bbf6dd0be872bbe671359c89a6bd24116bfdb2ba52f9fbd95b9d324b0",
    "source": "repo"
   },
   "install.sh": {
@@ -1153,6 +1181,46 @@
    "sha256": "60d325cbe5fedcf4ed0faf69322396b7fe021a6c9749477e61034ad59533b14d",
    "source": "repo"
   },
+  "system/browser-signin/README.md": {
+   "sha256": "1b96565e47087640c5aa7f37807358e43095961767aa70ae5cd00cf316ad066e",
+   "source": "repo"
+  },
+  "system/browser-signin/browser_signin.py": {
+   "sha256": "d087b01445b559156b0faf870cddca0cb61df70e3ad467cb8c01db9475310dd6",
+   "source": "repo"
+  },
+  "system/browser-signin/deny-default.json": {
+   "sha256": "9786a92a2a3d124d48fb90bdcc4126dd691ede8c85fe41df31a97bfd3d8db1f1",
+   "source": "repo"
+  },
+  "system/browser-signin/extension/background.js": {
+   "sha256": "8ade6d30361adc3113efb3ec836b509a70f30ad05506bd6799078558dd0e5271",
+   "source": "repo"
+  },
+  "system/browser-signin/extension/manifest.json": {
+   "sha256": "7e2e7098a18c718e5d1a9bf798167ddfe7b916e93164f8b21bcdd72a80cbf972",
+   "source": "repo"
+  },
+  "system/browser-signin/providers.py": {
+   "sha256": "82017849b490a64024f08a7472824921c194ff2c44072d1295b43e059f646401",
+   "source": "repo"
+  },
+  "system/browser-signin/signin_host.py": {
+   "sha256": "b68baa66d942bb361eee8f3e24d3895253dc6c71acaf2d3c73b3915a6133ff16",
+   "source": "repo"
+  },
+  "system/browser-signin/sites.example.json": {
+   "sha256": "791f54eeea3192d6ecb43628c4e425f9cf85ed09645d8bdbdb23422b482909ca",
+   "source": "repo"
+  },
+  "system/browser-signin/test_background.js": {
+   "sha256": "d31a5a7476d41bd8497fffb276058906a9e934f6a31eca424111a554956b454f",
+   "source": "repo"
+  },
+  "system/browser-signin/test_browser_signin.py": {
+   "sha256": "73529d70de5382ab4b466137af6cc0ae6d6cddbd1637f53e1173c0fc1b30ce79",
+   "source": "repo"
+  },
   "system/chief-of-staff-prompt.md": {
    "sha256": "c2bee26bcabba35b303ed37f7f16936bac7070f4df1a511898dc66deb2511fd4",
    "source": "repo"
@@ -1581,6 +1649,30 @@
    "sha256": "e048fe4a44c3415e5f805010455a153cfce1ac336c24f65b6aa66b31a7291357",
    "source": "repo"
   },
+  "system/remote-access/RustDeskConfig.ps1": {
+   "sha256": "61510f9ada020c9538a9bb51856e8e4e43dbb8ad36cf2fb9fabf8bd09d2b9c46",
+   "source": "repo"
+  },
+  "system/remote-access/android_e2e.py": {
+   "sha256": "6bb61b72c2f4b19a659c67b507e70dc63bb967d8aae015f8b7ef3d0fb590ec22",
+   "source": "repo"
+  },
+  "system/remote-access/remote-access.ps1": {
+   "sha256": "f112bf2a12e06ea1c7300048e34a21d31592e52b294249ea18e502d4cfe0e6ca",
+   "source": "repo"
+  },
+  "system/remote-access/tailscale-watchdog.ps1": {
+   "sha256": "f8f74f4cef7a7f05747635b23f17a36e584d53cdb63438853d703d99066a6620",
+   "source": "repo"
+  },
+  "system/remote-access/test_remote_access.py": {
+   "sha256": "4997a350f341fa9367a4b60fff865d9bc1af01b00a0e94393271914c317560e4",
+   "source": "repo"
+  },
+  "system/remote-access/travel-light.ps1": {
+   "sha256": "099bdee3a21b82b291652a1e7e339254cffea3ef42436425ac9b3b4787adbed6",
+   "source": "repo"
+  },
   "system/scheduled-jobs.yaml": {
    "sha256": "6c8cbaad3c71b7874d6c116d5c836c5fb62ee7e535bd902c953ccaf1574a0511",
    "source": "repo"
@@ -1602,7 +1694,7 @@
    "source": "repo"
   },
   "system/scripts/app_push.py": {
-   "sha256": "b128cff493cba04edff6ef395b51ee192661caf30378903d78895044f5b86a20",
+   "sha256": "a1e1d2870ccd00c5c4ba6f1deeacef4ba48897d423a3250f9b44c1d156fd475c",
    "source": "repo"
   },
   "system/scripts/apply-profile.py": {
@@ -1627,6 +1719,10 @@
   },
   "system/scripts/backup-to-drive.py": {
    "sha256": "1f4bdbbd8f6f7866a7d06ee15034e850a8daa855c62e1b1d8cca1ddbfceea2fb",
+   "source": "repo"
+  },
+  "system/scripts/bounded_run.py": {
+   "sha256": "2bc04ebf9a5009d045ea62e2e826d80dd197a7c3caa16f284c8fab18ee3a66ee",
    "source": "repo"
   },
   "system/scripts/build-daily-knowledge.py": {
@@ -1777,6 +1873,10 @@
    "sha256": "a1b476b8072523f9ef3d98adb2751741f411146ab395b4ef578ed18722918d88",
    "source": "repo"
   },
+  "system/scripts/cos_decisions.py": {
+   "sha256": "0587700a622cfc83652ac8a0f8072065b69ad5d6c5dd31d6dc3f03132f53c193",
+   "source": "repo"
+  },
   "system/scripts/cos_outbox.py": {
    "sha256": "a716408c204b396cccea1b8ae73856d7494d87e2a3985632f78253660c53da72",
    "source": "repo"
@@ -1810,7 +1910,7 @@
    "source": "repo"
   },
   "system/scripts/dispatch.py": {
-   "sha256": "61dfd4c707d4ba325bd24819515466edf33d89914611e616234c73b3d827cbbe",
+   "sha256": "d4285e141ebafe67d465d70fd305b4b19e514069f6d7065ec14c8348dea7aa0a",
    "source": "repo"
   },
   "system/scripts/dispatch_hold.py": {
@@ -1922,15 +2022,39 @@
    "source": "repo"
   },
   "system/scripts/inbox.py": {
-   "sha256": "6bdfbb1dc2f67741e31d442953f714d3efd8a5cdc3ad8d0500d7e2184048d048",
+   "sha256": "f40bdaf15bd5c93cc1206a7da739af32f65ae2dce336cbc1f3121c13822278de",
+   "source": "repo"
+  },
+  "system/scripts/inbox_cards.py": {
+   "sha256": "d84985d35d3701676ce6fe4bafb510cf28b422eedc001a3a30ca62825611b3b1",
    "source": "repo"
   },
   "system/scripts/inbox_closure.py": {
-   "sha256": "af200018f07d9707924c2d19f7ed64191838fd48221fb4706c4742f02c32dd41",
+   "sha256": "2b95b1b4d7b840f24f070c2e2cffb1bacee15d34fcc4fa338d6f1679b460e5d3",
+   "source": "repo"
+  },
+  "system/scripts/inbox_echo.py": {
+   "sha256": "e0dddf9ade161cc87b1becc594b0c98f0a3f1761d1a80635e43da5b9c683e6d4",
+   "source": "repo"
+  },
+  "system/scripts/inbox_format.py": {
+   "sha256": "ff2b2224a8b2c5dc6438979e45a1545fc237c4c95bf36d38bd88b7346217aa54",
+   "source": "repo"
+  },
+  "system/scripts/inbox_more.py": {
+   "sha256": "67d8db7b834d0e04163160b0c4337dcc7ddafa476b2e3434dc80641164b3dd72",
    "source": "repo"
   },
   "system/scripts/inbox_server.py": {
-   "sha256": "22c99927a7aedbcbd2fcec2d536cfc0fe1a53f8c0f521d66f3334fe5ab321ee9",
+   "sha256": "b7e962acf0039182b53adb8a5c63bfcef513f566b6379f22b342caa191dec5fd",
+   "source": "repo"
+  },
+  "system/scripts/inbox_testbed.py": {
+   "sha256": "fc4b05597a188ae740045f6ad6d785bf0b937b6ece23fe0c01848c9d705632d4",
+   "source": "repo"
+  },
+  "system/scripts/inbox_todo.py": {
+   "sha256": "cddbdaa01b9e6be1b43e3ff333ecb170c11d2bcb259870b80e74a1bdc7284497",
    "source": "repo"
   },
   "system/scripts/install-all.sh": {
@@ -2110,7 +2234,7 @@
    "source": "repo"
   },
   "system/scripts/owner_action_capture.py": {
-   "sha256": "669232aa5580490b22d1e9c62fcb722e8c59dbbcddd060f389234299667e110a",
+   "sha256": "fd1a1b8d35f6989e10463b65101abd40dba6ef061caa87536c2d2b9aa8a1993f",
    "source": "repo"
   },
   "system/scripts/owner_browser.py": {
@@ -2121,12 +2245,16 @@
    "sha256": "c1eb137616751c891e71acd70b12543b0bdee28b6ded93379593a1e815e9d3a8",
    "source": "repo"
   },
+  "system/scripts/owner_reminders.py": {
+   "sha256": "b773f643996b9ea7cd25152cb24b7593790225a324d69ffef6cd278dd3529603",
+   "source": "repo"
+  },
   "system/scripts/owner_tabs.py": {
    "sha256": "0408b2c4dd7267e1ac3381a431ef00009be7a92acb5b7c6a414e772ac0eb26a9",
    "source": "repo"
   },
   "system/scripts/owner_time.py": {
-   "sha256": "b8b3e146322d6e532e315552142b0695980134f5264f5da5db8402421d4169d0",
+   "sha256": "c84af5f3ea00ff5e430230fde91db696f8c6931e181f063e83bad12e163b28c9",
    "source": "repo"
   },
   "system/scripts/pending-calendar-invites.py": {
@@ -2150,7 +2278,19 @@
    "source": "repo"
   },
   "system/scripts/phone_console.py": {
-   "sha256": "e0f24d20ecfa24f5380db34c49ff2d02ab3a4eb204b2359e7725449e78b36c5e",
+   "sha256": "9cc612d3355d4263504bf4c48545df358ab71747fcdf2d35b7c251b7861491fc",
+   "source": "repo"
+  },
+  "system/scripts/phone_files.py": {
+   "sha256": "1aa9fa511f1cd4c99dd52e382a115fbe9110cf99afc626c3f129f4ac51741c5b",
+   "source": "repo"
+  },
+  "system/scripts/phone_uploads.py": {
+   "sha256": "b5f84092f0d766343cd17092c7790774ed95c6b3e48c025ddab1d16f6c098805",
+   "source": "repo"
+  },
+  "system/scripts/phone_workers.py": {
+   "sha256": "2e3d51d44b7dbe499871848560ce637101119a15d8b2dd960666958f4849bf85",
    "source": "repo"
   },
   "system/scripts/pick-workstream-emoji.py": {
@@ -2191,6 +2331,10 @@
   },
   "system/scripts/publish-workspace-status.sh": {
    "sha256": "467a4721bc042b3912fe55d32e014837e1f79eb50478799761817d8fd31d2083",
+   "source": "repo"
+  },
+  "system/scripts/push_scrub.py": {
+   "sha256": "6bea86acc64f0a1f2c96e8cbdbd0dd39e1b653b48d7c8a67ca593b7e4a0e1bc6",
    "source": "repo"
   },
   "system/scripts/py_floor_check.py": {
@@ -2466,7 +2610,7 @@
    "source": "repo"
   },
   "system/scripts/test_app_push.py": {
-   "sha256": "b45e6368a7919b50ec84ca5f916866c7b3a2284a81234d26cb30416c7c203607",
+   "sha256": "d729e735ada42eecbb997e4194c5a7e22dcd8851884e38da043f6018118c55de",
    "source": "repo"
   },
   "system/scripts/test_archived_context_writes.py": {
@@ -2654,7 +2798,31 @@
    "source": "repo"
   },
   "system/scripts/test_inbox.py": {
-   "sha256": "5c86dab6eb54791a13b2cfe776e7bf4999239791e7e01d76df652edac7d1b94a",
+   "sha256": "56a529d9fe80ac439fb122958763bcc96e85f59f04759738239c02d4fbb6fba0",
+   "source": "repo"
+  },
+  "system/scripts/test_inbox_budget.py": {
+   "sha256": "870b800aa0573042705ef57f029c9c47ef406922ba9f2cdaebd93e646e7d4ec0",
+   "source": "repo"
+  },
+  "system/scripts/test_inbox_cards.py": {
+   "sha256": "eebbffae71d24748d272627a51cd5fdcc741c05ac857bda48e13615335df7d66",
+   "source": "repo"
+  },
+  "system/scripts/test_inbox_decisions.py": {
+   "sha256": "c081d1d08fea22fdd935b3884ed3ea1856a2f2b1558247d3cf6b846431c39bc8",
+   "source": "repo"
+  },
+  "system/scripts/test_inbox_needs_you.py": {
+   "sha256": "3949fffab793ba5cf15323bdd29f7d7439a3be57efccb093a860d9094c2e37ec",
+   "source": "repo"
+  },
+  "system/scripts/test_inbox_stall.py": {
+   "sha256": "cf6977e0cd1549782d1d5772457b79432cbc8307dd584b4045218a6d12d5a945",
+   "source": "repo"
+  },
+  "system/scripts/test_inbox_todo.py": {
+   "sha256": "297a5c4b62adccebd35e9e3714be0496977f16ae2578812212f27680d38d135e",
    "source": "repo"
   },
   "system/scripts/test_inject_guard_labelled_rule.py": {
@@ -2761,6 +2929,10 @@
    "sha256": "34c858d83f66c65f87a7a990a850829599d1b7216d0f43aed4b072deaf1880b2",
    "source": "repo"
   },
+  "system/scripts/test_owner_reminders.py": {
+   "sha256": "457397dffaab6ec5d1da6442e406c32d5a3b9bc105190056e6a20833f061fd9c",
+   "source": "repo"
+  },
   "system/scripts/test_owner_tabs_cos_session.py": {
    "sha256": "614ae997b27de2e7e8db4d0be3e8d82d45479e0b314d8182030ca91c0c2573fa",
    "source": "repo"
@@ -2770,7 +2942,7 @@
    "source": "repo"
   },
   "system/scripts/test_owner_time.py": {
-   "sha256": "e3bff2b70211c933543a8498b19d1f7a3778138b7c496aa28457615aef9bdc18",
+   "sha256": "eebb22aff35bb90744572178aa42d01c25bfd17f37f77e2c67df99254f885947",
    "source": "repo"
   },
   "system/scripts/test_permission_relay.py": {
@@ -2778,7 +2950,15 @@
    "source": "repo"
   },
   "system/scripts/test_phone_console.py": {
-   "sha256": "4888200b76c9da89836e294c062b2198abbf835ff8d43405e1ead73766bcfc26",
+   "sha256": "8bb57e97a2e16989f44123c310ae8d5e8ef1bb87f0c50bab42ab6910d73b6127",
+   "source": "repo"
+  },
+  "system/scripts/test_phone_files.py": {
+   "sha256": "ef13f0920c7ede2fc51ce5ea363294d78b2bc3c4fef88e2dfcf561738bc8db17",
+   "source": "repo"
+  },
+  "system/scripts/test_phone_uploads.py": {
+   "sha256": "565ac98f3a742c35b88b808139e11b7db4a14c962c22697165a20e5100c33a2e",
    "source": "repo"
   },
   "system/scripts/test_portable_date.py": {

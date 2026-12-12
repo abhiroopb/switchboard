@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
-"""app_push.py: phone pushes for the Switchboard Remote Android app, over Tailscale, with no third-party push service
-(rt-8b37fec7be6f).
+"""app_push.py: phone pushes for the switchboard Inbox Android app, over Tailscale, with no third-party push service.
 
-cos_phone_push.py still decides when to push (away only, quiet hours 10 PM to 7 AM PT, one push per 10 minutes).
+Notifications reach the phone through the companion Android app's own inbox, with no third-party push service.
+
+cos_phone_push.py still decides when to push (away only, quiet hours 10 PM to 7 AM, one push per 10 minutes).
 Each push it decides is appended here as one event. inbox_server.py hands new events to the paired phone app on
 `GET /api/events` (a held request over Tailscale, paired-phone cookie required), and the app shows each one as a
-native Android notification. Nothing leaves the tailnet, but a notification shows on a locked screen, so the text
-stays short: the workstream name, with a private workstream shown only as "Private workstream" and people's names
-and any word with a digit taken out, and no summary of the ask (the app shows the live inbox once opened).
+native Android notification. Nothing leaves the tailnet, so the text can name the workstream and a short summary;
+it is still scrubbed (push_scrub.py): a private workstream shows
+only as "Private workstream", and names, emails, money, paths, links and identifiers are taken out.
 
 The event file is .state/phone-push/app-events.jsonl (gitignored), capped at KEEP rows. An event carries no task
 id and no reply: a notification only opens the app, and the app shows the live inbox, where every send has its own
 confirm screen. So a forged event can at worst show a misleading line; it cannot send anything.
 
 Kill switch: SWITCHBOARD_APP_PUSH=off (environment or local/machines/<MACHINE>.env). SWITCHBOARD_TEST_SANDBOX=1 writes only
-under SWITCHBOARD_APP_PUSH_ROOT.
+under SWITCHBOARD_APP_PUSH_ROOT. remote-check alerts (the optional remote_access_check.py) ignore the switch.
 
   app_push.py status                 switch, event count, the last few events (kind and time only)
   app_push.py test                   add one test event now (the phone shows it within a minute)
@@ -62,6 +63,9 @@ def events_path(root: Path) -> Path:
 
 
 def now_iso() -> str:
+    forced = os.environ.get("SWITCHBOARD_APP_PUSH_NOW") if os.environ.get("SWITCHBOARD_TEST_SANDBOX") == "1" else None
+    if forced:   # tests only: an event stamped at the test's clock (test_nudges.py)
+        return forced
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
@@ -81,25 +85,47 @@ def enabled(root: Path) -> bool:
     return switch(root) not in {"off", "0", "false", "no"}
 
 
-def message_for(kind: str, held: int = 0, workstream: str = "", summary: str = "") -> dict[str, str]:
-    """{title, body, priority} for one event. Asks are high priority; a finished task is default."""
+def message_for(kind: str, held: int = 0, workstream: str = "", summary: str = "", generic: bool = False) -> dict[str, str]:
+    """{title, body, priority} for one event. Asks are high priority; a finished task is default.
+
+    Descriptive, never a bare "something needs you": an ask is titled "<emoji> <workstream> · <kind>" with the scrubbed one-line summary (and the lean) as the
+    body; a finished task is "✅ <workstream>" with the first line of its result. `generic` (a private workstream, or
+    text naming money, accounts, identifiers or secrets) gives "<emoji> <workstream> needs you" with no body."""
     if kind == "test":
         return {"title": "switchboard test push", "body": summary or "The inbox app gets pushes over Tailscale.",
                 "priority": "default"}
-    if kind == "cos-stuck":   # cos_stuck_watch.py: CoS has sat on a dialog for 10 minutes (rt-7ba64c748b09)
-        body = "Answer it at the laptop. Callbacks wait until then."
+    if kind == "remote-check":
+        return {"title": "Remote access check failed", "body": "Open CoS at the laptop or RustDesk to look.",
+                "priority": "high"}
+    if kind == "cos-stuck":   # cos_stuck_watch.py: CoS has sat on a dialog for 10 minutes
+        body = "Answer it at the laptop or over RustDesk. Callbacks wait until then."
         if held:
             body += f"\n({int(held)} waiting)"
         return {"title": "CoS is waiting on a prompt", "body": body, "priority": "high"}
+    if kind == "push-broken":   # cos_phone_push.hook_health: CoS callbacks are no longer pushing
+        return {"title": "Phone alerts may be missing", "body": summary or "CoS alerts stopped reaching the push "
+                "check. Needs you in Switchboard still lists every open ask.", "priority": "high"}
     ask = kind in ASK_KINDS
-    title = "CoS needs you" if ask else "A task finished"
-    head = workstream or "A worker"
-    if kind in KIND_LABEL and kind != "done":
-        head += f" · {KIND_LABEL[kind]}"
-    body = head + (f"\n{summary}" if summary else "")
+    who = (workstream or "A worker").strip()
+    if ask:
+        title = f"{who} needs you" if generic else f"{who} · {KIND_LABEL.get(kind, 'needs you')}"
+    else:
+        title = f"✅ {who.split(' ', 1)[1] if _leads_with_emoji(who) else who}" + (" finished" if generic else "")
+    body = "" if generic else summary
+    if ask and body:   # "You answer ..." rather than "the owner answers ..."
+        try:
+            import inbox_format  # noqa: PLC0415
+            body = inbox_format.second_person(body)
+        except Exception:  # noqa: BLE001
+            pass
     if held:
-        body += f"\n(plus {int(held)} more)"
-    return {"title": title, "body": body, "priority": "high" if ask else "default"}
+        body = (body + "\n" if body else "") + f"Plus {int(held)} more."
+    return {"title": title[:120], "body": body, "priority": "high" if ask else "default"}
+
+
+def _leads_with_emoji(label: str) -> bool:
+    first = label.split(" ", 1)[0]
+    return " " in label and bool(first) and not any(c.isalnum() for c in first)
 
 
 class Unreadable(Exception):
@@ -135,7 +161,7 @@ def _read_rows(path: Path, strict: bool = False) -> list[dict[str, Any]]:
 
 
 class _FileLock:
-    """A lock across processes (cos_phone_push hooks, cos_stuck_watch, the CLI): an O_EXCL lock file next to the
+    """A lock across processes (cos_phone_push hooks, the drift check, the CLI): an O_EXCL lock file next to the
     event file. A lock older than STALE_S is a crashed writer's and is taken over. Raises TimeoutError."""
     STALE_S = 10.0
 
@@ -190,28 +216,61 @@ def _trim(path: Path, rows: list[dict[str, Any]]) -> None:
                 pass
 
 
-def add(kind: str, held: int = 0, root: Path | None = None, workstream: str = "", summary: str = "") -> dict[str, Any]:
+def add(kind: str, held: int = 0, root: Path | None = None, workstream: str = "", summary: str = "",
+        generic: bool = False) -> dict[str, Any]:
     """Append one event. Never raises. Returns {"result": "added"|"off"|"error", "id": ...}.
     Appending (no rewrite) keeps the add working while the server holds the file open to read it."""
+    root = repo_root(root)
+    if kind not in ("remote-check", "push-broken") and not enabled(root):
+        return {"result": "off"}
+    try:
+        return _append(root, kind, message_for(kind, held, workstream, summary, generic))
+    except Exception as exc:
+        return {"result": "error", "error": type(exc).__name__}
+
+
+def add_reminder(title: str, body: str, root: Path | None = None) -> dict[str, Any]:
+    """One owner reminder (owner_reminders.py): its own "⏰ <title>" and one line of when, high priority, so a tap
+    opens the Inbox tab behind the app lock, where the reminder's card has Done and Snooze. owner_reminders.py
+    decides what is safe to say (a sensitive to-do arrives as "⏰ Reminder: a to-do is due"). Never raises."""
     root = repo_root(root)
     if not enabled(root):
         return {"result": "off"}
     try:
-        msg = message_for(kind, held, workstream, summary)
-        path = events_path(root)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with _FileLock(path):
-            rows = _read_rows(path)
-            last = max((r["id"] for r in rows), default=0)
-            event_id = max(last + 1, int(time.time() * 1000))
-            row = {"id": event_id, "at": now_iso(), "kind": kind, **msg}
-            with path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(row, sort_keys=True) + "\n")
-            if len(rows) + 1 > KEEP * 2:
-                _trim(path, rows + [row])
-        return {"result": "added", "id": event_id}
+        msg = {"title": " ".join(str(title).split())[:120] or "⏰ Reminder", "body": " ".join(str(body).split())[:400],
+               "priority": "high"}
+        return _append(root, "reminder", msg)
     except Exception as exc:
         return {"result": "error", "error": type(exc).__name__}
+
+
+def add_nudge(title: str, body: str, priority: str = "high", root: Path | None = None) -> dict[str, Any]:
+    """One proactive nudge (nudges.py). nudges.py has already made the text safe (a sensitive nudge
+    arrives as "💡 A nudge is waiting"). A tap opens the Inbox, where the nudge's card has its answers. Never raises."""
+    root = repo_root(root)
+    if not enabled(root):
+        return {"result": "off"}
+    try:
+        msg = {"title": " ".join(str(title).split())[:120] or "💡 Nudge", "body": " ".join(str(body).split())[:400],
+               "priority": "high" if priority == "high" else "default"}
+        return _append(root, "nudge", msg)
+    except Exception as exc:
+        return {"result": "error", "error": type(exc).__name__}
+
+
+def _append(root: Path, kind: str, msg: dict[str, str]) -> dict[str, Any]:
+    path = events_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _FileLock(path):
+        rows = _read_rows(path)
+        last = max((r["id"] for r in rows), default=0)
+        event_id = max(last + 1, int(time.time() * 1000))
+        row = {"id": event_id, "at": now_iso(), "kind": kind, **msg}
+        with path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row, sort_keys=True) + "\n")
+        if len(rows) + 1 > KEEP * 2:
+            _trim(path, rows + [row])
+    return {"result": "added", "id": event_id}
 
 
 def latest_id(root: Path | None = None) -> int:
@@ -223,43 +282,88 @@ def after(event_id: int, root: Path | None = None, limit: int = 10) -> list[dict
     """Events newer than `event_id`, oldest first, at most `limit` (the newest ones when more are waiting).
     Raises Unreadable when the file cannot be read."""
     rows = [r for r in _read_rows(events_path(repo_root(root)), strict=True) if r["id"] > event_id]
-    return [{k: r.get(k) for k in ("id", "at", "kind", "title", "body", "priority")} for r in rows[-limit:]]
+    keep = [{k: r.get(k) for k in ("id", "at", "kind", "title", "body", "priority")} for r in rows[-limit:]]
+    skipped = rows[:-limit] if len(rows) > limit else []
+    if skipped:
+        # After a flight or a long outage: the older events never notify one by one, so one line
+        # says how many there were, and how many needed the owner, instead of dropping them without a word.
+        asks = sum(1 for r in skipped if r.get("priority") == "high")
+        keep = keep[1:]
+        missed = len(skipped) + 1
+        asks += 1 if rows[-limit].get("priority") == "high" else 0
+        keep.insert(0, {"id": rows[-limit]["id"], "at": rows[-limit].get("at"), "kind": "summary",
+                        "title": f"{missed} more while you were away",
+                        "body": (f"{asks} of them needed you. " if asks else "") + "Open Switchboard to see them.",
+                        "priority": "high" if asks else "default"})
+    return keep
 
 
-def _people_names(root: Path) -> list[str]:
-    """First and full names from the people/ profiles (people/<first>-<last>.md), longest first."""
-    names: set[str] = set()
-    for folder in (root / "people", root / "people" / "_archive"):
-        try:
-            for f in folder.glob("*.md"):
-                parts = [p for p in f.stem.split("-") if p and not p.startswith("_")]
-                if 2 <= len(parts) <= 4:
-                    names.add(" ".join(p.capitalize() for p in parts))
-                    names.add(parts[0].capitalize())
-        except OSError:
-            continue
-    return sorted((n for n in names if len(n) > 2), key=len, reverse=True)
+# Text that names money, accounts, identifiers or secrets: the notification stays generic, with no body at all
+# (the scrubber would only blank the numbers and leave the topic).
+SENSITIVE_RE = re.compile(
+    r"[$£€₹¥]|\b(?:usd|eur|gbp|inr)\b|\b\d[\d,.]*\s*(?:k|m|bn|dollars?|bucks)\b|"
+    r"\b(?:balance|balances|bank|banking|brokerage|account(?:s| number)?|routing|iban|swift|card|credit|debit|"
+    r"loan|mortgage|payment|payroll|salary|invoice|tax(?:es)?|ssn|social security|passport|licen[cs]e|vin|"
+    r"password|passcode|passphrase|pin|otp|2fa|token|api key|secret|credential|private key|seed phrase)\b", re.I)
 
 
-def detail(root: Path, task_id: str, name: str, text: str, kind: str) -> tuple[str, str]:
-    """(workstream label, summary) for a cos_phone_push lead. A private workstream gives ("Private workstream", ""),
-    an unknown one ("A worker", ""). The summary is always "": the ask's text stays in the inbox, off the lock screen."""
+def describe(root: Path, task_id: str, name: str, text: str, kind: str) -> tuple[str, str, bool]:
+    """("<emoji> <workstream>", body, generic) for a cos_phone_push lead. The body is the scrubbed first
+    sentence (a finished task: the first line of its result) plus the lean when the inbox has one. Generic, with no
+    body, for a private workstream, an unknown task, or text that names money, accounts, identifiers or secrets.
+    Never raises: anything unexpected is generic."""
     try:
         sys.path.insert(0, str(SCRIPTS))
         import cos_phone_push  # noqa: PLC0415
-        import private_workstreams  # noqa: PLC0415
+        import push_scrub  # noqa: PLC0415
+        import owner_tabs  # noqa: PLC0415
         slug = str(cos_phone_push.ledger_row(root, task_id).get("workstream") or "")
-        if not slug.strip():
-            return "A worker", ""
-        if private_workstreams.is_private_slug(slug, root):
-            return "Private workstream", ""
-        label = re.sub(r"[^\w &()'-]", "", str(name or ""))
-        for person in _people_names(root):
-            label = re.sub(rf"\b{re.escape(person)}(?:'s)?\b", "someone", label, flags=re.I)
-        label = re.sub(r"\s+", " ", re.sub(r"\S*\d\S*", " ", label)).strip()[:40]
-        return label or "A worker", ""
+        if not slug:
+            return "A worker", "", True
+        emoji = owner_tabs.owner_title(slug, root).split(" ", 1)[0] or "📁"
+        first = str(text or "").strip().splitlines()[0] if str(text or "").strip() else ""
+        label, summary = push_scrub.detail_for(root, slug, name, "" if kind == "waiting" else first)
+        import private_workstreams  # noqa: PLC0415
+        private = private_workstreams.is_private_slug(slug, root)
+        if label == "A worker":
+            return f"{emoji} A worker", "", True
+        if private:
+            clean = push_scrub._drop_names(re.sub(r"[^\w &()'-]", "", str(name or "")), root).strip()[:40]
+            return f"{emoji} {clean or 'Private workstream'}", "", True
+        if SENSITIVE_RE.search(str(text or "")):
+            return f"{emoji} {label}", "", True
+        letter, lean = _lean(root, task_id, kind)
+        if lean and not SENSITIVE_RE.search(lean):
+            # An option label opens with a capitalized verb, which the scrubber would drop as a possible name; the
+            # profile names are still taken out.
+            lean = push_scrub.scrub_summary(lean[:1].lower() + lean[1:], root, limit=60)
+            lean = lean[:1].upper() + lean[1:]
+            if lean:
+                summary = (summary + "\n" if summary else "") + f"Lean: {letter} · {lean}"
+        return f"{emoji} {label}", summary.strip(), False
     except Exception:
-        return "A worker", ""
+        return "A worker", "", True
+
+
+def _lean(root: Path, task_id: str, kind: str) -> tuple[str, str]:
+    """(letter, label) of the lean option on this task's live inbox ask, or ("", "")."""
+    if kind not in ASK_KINDS or not task_id:
+        return "", ""
+    try:
+        import inbox  # noqa: PLC0415
+        for item in inbox.collect().get("items", []):
+            if item.get("task_id") == task_id:
+                lean = next((o for o in item.get("options") or [] if o.get("lean")), None)
+                return (str(lean["letter"]), str(lean["label"])) if lean else ("", "")
+    except Exception:
+        return "", ""
+    return "", ""
+
+
+def detail(root: Path, task_id: str, name: str, text: str, kind: str) -> tuple[str, str]:
+    """(workstream label, scrubbed summary): the older two-part form of describe()."""
+    label, summary, _generic = describe(root, task_id, name, text, kind)
+    return label, summary
 
 
 def status(root: Path) -> dict[str, Any]:
