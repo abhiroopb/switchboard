@@ -1105,12 +1105,18 @@ OWNER_ANSWER_CODE_RE = re.compile(
     r"\bdispatch\s*\.\s*(?:command_cap_decide|_cap_decide|cap_narrow|settle_cap)\s*\(|"
     r"ask_cos\.py[\"',\s]+answered\b|inbox\.py[\"',\s]+(?:answer|done|dismiss)\b|inbox_server(?:\.py)?[\"',\s]+(?:pair|serve|ensure|revoke)\b|"
     r"\binbox\.(?:deliver|command_answer|dismiss|command_done)\s*\(|\binbox_server\.(?:pair|serve|issue_code|Handler)\b|"
-    r"\bmark_worker_question_answered\s*\(|\bcommand_answered\s*\(|:9791\b|\.ts\.net:8443\b", re.I)
+    r"\bmark_worker_question_answered\s*\(|\bcommand_answered\s*\(|:9791\b|\.ts\.net:8443\b|"
+    # A dialog in the CoS pane is answered only by the owner's tap (security review: a worker could call the
+    # dialog module's answer path and approve whatever CoS holds, a guardrail ask included).
+    r"\bcos_dialog\s*\.\s*(?:answer|deliver_item)\s*\(|\bfrom\s+cos_dialog\s+import\b[^\n]*\b(?:answer|deliver_item)\b", re.I)
 OWNER_ANSWER_SCAN_EXEMPT = frozenset((
     "switchboard-guardrails.py", "inbox.py", "inbox_server.py", "cos_review_reply.py", "dispatch.py", "ask_cos.py",
     "router-dispatch.sh", "cos-ack.sh", "test_inbox.py", "test_inbox_server.py", "test_owner_answer_guard.py",
     "test_dispatch.py", "test_cos_review_reply.py", "test_ask_cos.py", "report-to-cos.sh", "ask-cos.sh",
-    "owner_browser.py", "test_owner_browser.py", "force_push_grant.py", "test_force_push_guard.py"))
+    "owner_browser.py", "test_owner_browser.py", "force_push_grant.py", "test_force_push_guard.py",
+    # The dialog tests drive the answer path against a fake pane, under SWITCHBOARD_TEST_SANDBOX=1 only. The phone
+    # feed module and its test name the feed folder.
+    "test_cos_dialog.py", "phone_feed.py", "test_phone_feed.py"))
 # The grant module under another name (`import force_push_grant as f` ... `f.save(...)`): importing it and calling a
 # writer, in one piece of code, is writing a grant.
 GRANT_IMPORT_RE = re.compile(r"\bimport\s+force_push_grant\b|"
@@ -1118,6 +1124,10 @@ GRANT_IMPORT_RE = re.compile(r"\bimport\s+force_push_grant\b|"
                              r"import_module\(\s*[\"']force_push_grant|"
                              r"spec_from_file_location\([^)]*force_push_grant", re.I)
 GRANT_WRITER_CALL_RE = re.compile(r"\.\s*(?:save|write_grant|grant_from_steer)\s*\(|\b(?:save|write_grant|grant_from_steer)\s*\(")
+# cos_dialog under another name (`import cos_dialog as d`, or by import_module) followed by its answer path.
+DIALOG_IMPORT_RE = re.compile(r"\bimport\s+cos_dialog\b|import_module\(\s*[\"']cos_dialog|"
+                              r"spec_from_file_location\([^)]*cos_dialog", re.I)
+DIALOG_ANSWER_CALL_RE = re.compile(r"\.\s*(?:answer|deliver_item)\s*\(|\bgetattr\s*\([^)]*[\"'](?:answer|deliver_item)[\"']")
 
 
 def _owner_code(text: str):
@@ -1125,12 +1135,17 @@ def _owner_code(text: str):
     found = OWNER_ANSWER_CODE_RE.search(text)
     if found:
         return found
-    return GRANT_IMPORT_RE.search(text) and GRANT_WRITER_CALL_RE.search(text)
+    return (GRANT_IMPORT_RE.search(text) and GRANT_WRITER_CALL_RE.search(text)) or \
+        (DIALOG_IMPORT_RE.search(text) and DIALOG_ANSWER_CALL_RE.search(text))
 
 
 # The private folder by its path, in pieces (os.path.join(..., "switchboard", "inbox")), or by its two file names.
+# The phone feed's stored notifications too (security review): other people's message text, never an agent's to
+# read. Only phone_feed.py's own verbs (summary, health, purge) print counts from it.
 INBOX_PRIVATE_RE = re.compile(r"switchboard[\\/]+inbox(?:[\\/]|\b)|switchboard[\"']?\s*[,+]\s*[\"']?inbox\b|"
-                              r"\binbox[\"']?\s*[,+/\\]+\s*[\"']?(?:devices|pairing)\.json\b", re.I)
+                              r"\binbox[\"']?\s*[,+/\\]+\s*[\"']?(?:devices|pairing)\.json\b|"
+                              r"phone-feed\b|\bphone_feed\s*\.\s*(?:folder|_load_counts)\s*\(|"
+                              r"\bfrom\s+phone_feed\s+import\b[^\n]*\bfolder\b", re.I)
 # Interpreter options that take the next word as their value, so that word is not the script.
 OPTION_VALUES = {"-x", "-w", "-o", "--opt-level", "-r", "--require", "--import", "--loader", "-i", "--config"}
 NET_WORDS = {"curl", "wget", "invoke-webrequest", "iwr", "invoke-restmethod", "irm", "http", "xh"}
@@ -1151,7 +1166,8 @@ def _owner_answer_tokens(seg: list[str], depth: int, scripts: list[str], here: s
     if word in ("git", "report-to-cos.sh", "ask-cos.sh"):
         return None
     if any(INBOX_PRIVATE_RE.search(a) for a in seg):
-        return "the phone inbox's pairing files are the inbox server's alone; agents never read or change them."
+        return ("the phone inbox's pairing files and the phone feed's stored notifications are the inbox server's "
+                "alone; agents never read or change them (phone_feed.py summary prints the counts).")
     if word in ("echo", "printf", "grep", "rg", "cat", "head", "tail", "less", "select-string", "sls", "write-host",
                 "write-output"):
         return None
@@ -1299,7 +1315,8 @@ def owner_answer_violation(command: str, cwd: str = "") -> str | None:
         # Whole statements, not single lines: a subprocess list over several lines still names both pieces.
         if _owner_code(code) or _owner_code(" ".join(code.split())) or \
                 INBOX_PRIVATE_RE.search(code):
-            return f"{name} answers an ask in the owner's name or reaches the phone inbox's pairing files."
+            return (f"{name} answers an ask in the owner's name, or reaches the phone inbox's pairing files or the "
+                    "phone feed's stored notifications.")
     return None
 
 

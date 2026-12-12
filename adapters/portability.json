@@ -3,7 +3,7 @@
   "adapter": 162,
   "amp-only": 113,
   "cmux-only": 77,
-  "portable": 1023
+  "portable": 1031
  },
  "files": {
   ".agents/skills/asd-ste100/LICENSE": {
@@ -1870,6 +1870,10 @@
    "class": "portable",
    "reason": "no harness dependency found"
   },
+  "system/scripts/cos_dialog.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/cos_outbox.py": {
    "class": "portable",
    "reason": "no harness dependency found"
@@ -2274,7 +2278,15 @@
    "class": "portable",
    "reason": "no harness dependency found"
   },
+  "system/scripts/phone_feed.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/phone_files.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/phone_read.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },
@@ -2690,6 +2702,14 @@
    "class": "portable",
    "reason": "no harness dependency found"
   },
+  "system/scripts/test_cos_delivery.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_cos_dialog.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/test_cos_outbox.py": {
    "class": "portable",
    "reason": "no harness dependency found"
@@ -2807,6 +2827,10 @@
    "reason": "no harness dependency found"
   },
   "system/scripts/test_inbox_needs_you.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_inbox_settle.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },
@@ -2946,7 +2970,15 @@
    "class": "portable",
    "reason": "no harness dependency found"
   },
+  "system/scripts/test_phone_feed.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
   "system/scripts/test_phone_files.py": {
+   "class": "portable",
+   "reason": "no harness dependency found"
+  },
+  "system/scripts/test_phone_read.py": {
    "class": "portable",
    "reason": "no harness dependency found"
   },

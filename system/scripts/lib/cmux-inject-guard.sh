@@ -166,7 +166,14 @@ cig_composer_state() {
     # (─)*, not a brace interval, so it holds in a byte locale and in mawk.
     /^[[:space:]]*(❯|>([^>]|$))/ { if (NR > 1 && cig_rule(line[NR-1])) { if (ctop && (cbot == NR - 1 || (!cbot && line[NR-1] !~ /^[[:space:]]*──────────(─)*[[:space:]]*$/) || (cbot && (line[cbot] ~ /^[[:space:]]/ || line[NR-1] ~ /^[[:space:]]/)))) extra = 1; else { ctop = NR; cbot = 0; extra = 0 } } }
     cig_rule($0) { if (ctop && NR > ctop && !cbot) cbot = NR }
+    { if ($0 ~ /[^[:space:]]/) { nb++; if (tolower($0) ~ /enter to (confirm|select|continue)|esc to (cancel|go back|close)/) fnb = nb; if (cig_rule($0)) rnb = nb } }
     END {
+      # A Claude Code dialog (a permission prompt, the auto-mode setup offer, a trust or survey choice) ends with
+      # "enter to confirm" or "esc to cancel" near the bottom, and the composer can stay on screen above it. Its
+      # keys answer the dialog, so the state is unknown and nothing is typed (a guarded send once went into the CoS
+      # pane while the auto-mode setup offer was up, and /auto-mode-setup ran two seconds later). The footer counts among the last 3 non-blank lines with no
+      # rule under it: footer words in a reply or a draft sit above the composer bottom rule and change nothing.
+      if (fnb && nb - fnb < 3 && rnb < fnb) { print "none"; exit }
       if (top) {
         if (!bot || bot <= top) { print "none"; exit }
         for (i = top + 1; i < bot; i++) {

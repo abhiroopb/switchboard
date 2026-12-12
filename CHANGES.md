@@ -1,5 +1,23 @@
 # Changes
 
+## 2026-12-12 (1.2.0)
+
+### Phone Inbox server
+
+- **Everything Switchboard Remote 1.7.0 calls.** The Inbox server now answers `/api/read` (a shared read point per chat, so the phone and the tablet open a chat at the same unread line), `/api/wmux/scroll` (Page Up and Page Down in a pane), `/api/cos/dialog` (a Claude Code dialog in the CoS pane, answered from the phone) and `/api/feed` (the phone feed below). The protocol is `switchboard-inbox 12`.
+- **CoS dialogs reach the phone.** `cos_dialog.py` reads the CoS pane when its transcript goes quiet and finds a Claude Code dialog: a block of options above an "enter to confirm" or "esc to cancel" footer at the bottom of the screen. The dialog shows in the CoS tab and in Needs you with each option as a button, secret values masked, and one push. A tap re-reads the screen, sends nothing when the dialog changed or left, and presses Enter only after the marker lands on the chosen option. A dialog too long to show whole allows only its "no" options from the phone. `SWITCHBOARD_COS_DIALOG=off` stops the watch.
+- **Phone messages wait behind a dialog.** The inject guard and the cmux shim count a dialog footer in the last three non-blank lines, with no input rule under it, as a held composer. A phone message is never typed into a dialog, and the phone says it is waiting on one.
+- **Phone feed, log only.** `phone_feed.py` keeps notifications from the apps you allow (Google Home and Nest by default, or the package names in `SWITCHBOARD_PHONE_FEED_APPS`) for 14 days in the server's private folder, purged every hour, with daily counts per app and channel and the app's own health numbers. A resent batch is stored once, and the rate limit counts per paired device. It makes no cards, pushes or CoS messages, and no notification text reaches the log. `SWITCHBOARD_PHONE_FEED=off` refuses every post. Read it at the computer with `phone_feed.py summary`, `health` and `purge`.
+- **One delivery per message.** A long phone message that Claude Code wraps in pasted-content tags counts as delivered, so it is never typed a second time. An answer on a Needs you card reaches CoS once and whole, and a CoS chat ask about a reported task no longer shows beside that task's own card.
+- **Answers in the CoS chat close their cards.** A CoS chat reply that names one option closes that ask, and `inbox.py settle` closes a task's rulings and linked asks after a steer. A CoS message with no options or question never becomes a card.
+- **Decisions stay until answered.** A done report with options and a lean, and every decision CoS records, shows in Needs you titled by its question until it is answered, closed or steered. A step that names a later date waits until then.
+- **CoS tab.** Phone messages sit at the time they were sent, the outbox follows the transcript, notice lines are shorter, and the header names the reason a message waits.
+- **Workers tab.** The worker lists are cached and kept on disk, so the first request after a restart answers at once, and the wire copy drops empty fields.
+
+### Guardrails
+
+- **Only the owner answers a CoS dialog.** The guardrails hook refuses an agent command that calls the dialog module's answer path, under its own name or another.
+
 ## 2026-12-11 (1.1.0)
 
 ### Remote access (optional, Windows)

@@ -211,8 +211,12 @@ class PhoneOnly(Base):
         self.assertIn("g:rt-aaaaaaaaaaa1:q0", done)             # worker progress: done for you, still changeable
         self.assertIn("d:task:rt-aaaaaaaaaaa5", done)           # the follow-up task's report
         self.assertEqual(view["counts"]["done_for_you"], len(done))
+        # No "Not in this list" line on the phone (the key stays, empty,
+        # because every app prints it when it is not blank). The counts still exist for the CLI.
+        self.assertEqual(view["folded"], "")
+        folded = inbox_server.phone_folded(data, data["items"])
         for words in ("1 follow-up step on your to-do list", "1 to-do due today or yesterday", "1 CoS chat ask"):
-            self.assertIn(words, view["folded"])
+            self.assertIn(words, folded)
         with mock.patch.object(inbox_server, "inbox_view", lambda: view), \
                 mock.patch.object(inbox_server, "_generic", lambda item: False):
             self.assertEqual(inbox_server.waiting_summary()["count"], len(view["asks"]))

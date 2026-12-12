@@ -120,5 +120,39 @@ class LabelledRuleTests(unittest.TestCase):
         self.assertEqual(guard("cig_composer_state", text)[1], "none")
 
 
+    def test_a_dialog_under_an_empty_composer_is_never_read_as_empty(self) -> None:
+        # The auto-mode setup offer sat under the CoS composer, a guarded
+        # send read the box as empty, and its keys answered the dialog.
+        rows = ["Claude Code", "", "✻ Baked for 14s · done 7:32 PM", "", RULE, "❯ ", RULE, FOOTER, "",
+                " Teach auto mode about your environment?", "", " ❯ 1. Yes", "   2. Not now", "   3. Don't show again",
+                "", " Enter to confirm · Esc to cancel"]
+        self.assertEqual(guard("cig_composer_state", "\n".join(rows) + "\n")[1], "none")
+        rc, _ = guard("input_box_is_empty", "\n".join(rows) + "\n")
+        self.assertNotEqual(rc, 0)
+        # The same screen with the dialog gone reads empty again.
+        self.assertEqual(guard("cig_composer_state", "\n".join(rows[:8]) + "\n")[1], "claude-empty")
+
+    def test_the_shim_agrees_on_a_dialog_under_the_composer(self) -> None:
+        from test_cmux_shim import load_shim
+        shim = load_shim().Shim
+        rows = [RULE, "> ", RULE, FOOTER, "", " > No, exit", "   Yes, I trust this folder", "",
+                " enter to confirm · esc to cancel"]
+        self.assertEqual(shim.composer("\n".join(rows))[0], "none")
+        self.assertEqual(shim.composer("\n".join(rows[:4]))[0], "claude-empty")
+
+    def test_footer_words_above_the_composer_change_nothing(self) -> None:
+        # Code review: CoS quoting "Enter to confirm · Esc to cancel" in a reply above an idle
+        # composer held every phone message. A footer counts only with no rule under it.
+        from test_cmux_shim import load_shim
+        shim = load_shim().Shim
+        rows = ["● The offer said:", "  1. Yes", "  2. Not now", "  Enter to confirm · Esc to cancel", "",
+                RULE, "❯ ", RULE, FOOTER]
+        self.assertEqual(guard("cig_composer_state", "\n".join(rows) + "\n")[1], "claude-empty")
+        self.assertEqual(shim.composer("\n".join(rows))[0], "claude-empty")
+        # A draft that ends in footer words stays a draft, never a dialog.
+        draft = [RULE, "❯ the offer said Teach auto mode?", "  Enter to confirm · Esc to cancel", RULE, FOOTER]
+        self.assertEqual(guard("cig_composer_state", "\n".join(draft) + "\n")[1], "claude-text")
+        self.assertEqual(shim.composer("\n".join(draft))[0], "claude-text")
+
 if __name__ == "__main__":
     unittest.main()

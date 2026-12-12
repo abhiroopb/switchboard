@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """inbox_server.py: the phone inbox page, served on 127.0.0.1 and reached only through its own tailscale serve port.
 
-Phase 2 of workstreams/claude-remote-access/2026-12-07-phone-asks-inbox-options.md.
 The page shows the same live asks as `inbox.py list`, as cards: a one-line summary, the options as labelled
 buttons with the default or lean marked and the exact reply each sends, and the context folded below. A tap opens
 a confirm screen that repeats the exact reply and what it does; only its Send button changes anything. A follow-up
@@ -77,7 +76,8 @@ sys.path.insert(0, str(SCRIPTS))
 CODE_FILES = ("inbox_server.py", "inbox.py", "inbox_closure.py", "phone_console.py", "app_push.py", "owner_tabs.py",
               "private_identifiers.py", "owner_reminders.py", "owner_time.py", "phone_uploads.py", "inbox_format.py",
               "inbox_echo.py", "cos_review_asks.py", "cos_phone_push.py", "bounded_run.py", "inbox_more.py",
-              "cos_decisions.py", "phone_files.py", "inbox_todo.py", "inbox_cards.py")
+              "cos_decisions.py", "phone_files.py", "inbox_todo.py", "inbox_cards.py", "phone_workers.py",
+              "phone_read.py", "cos_dialog.py", "phone_feed.py")
 
 
 def code_fingerprint() -> str:
@@ -98,6 +98,7 @@ import phone_console  # noqa: E402
 import phone_uploads  # noqa: E402
 import phone_files  # noqa: E402
 import phone_workers  # noqa: E402
+import phone_read  # noqa: E402
 import inbox_echo  # noqa: E402
 import inbox_cards  # noqa: E402
 import inbox_todo  # noqa: E402
@@ -130,7 +131,9 @@ TS_PORT = int(os.environ.get("INBOX_TS_PORT") or 8443)
 # 11: Workers Running, Finished and Queue: /api/workers carries `running`, `finished`, `queue` and
 #    `cap` (phone_workers.py), GET /api/workers/report a finished task's full report, POST /api/workers/dismiss hides
 #    or unhides one row on every device. Apps up to 1.5.5 ignore the new keys.
-PROTOCOL = "switchboard-inbox 11"
+# 12: read points (Switchboard 1.6.0): GET /api/read?chat=cos and POST /api/read {"chat", "id", "at"}
+#    share where the owner stopped reading a chat between their devices (phone_read.py). Older apps never call them.
+PROTOCOL = "switchboard-inbox 12"
 # The companion app's protocol names are fixed by the published app, so they are written in pieces here: the app's
 # JSON POSTs carry APP_HEADER (a cross-site form cannot set a custom header), and pairing sets COOKIE.
 APP_HEADER = "X-" + "PM" + "OS-App"
@@ -152,13 +155,19 @@ AGENT_VARS = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "AMP_THREAD_ID", "SWITCHBO
 CSP = ("default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; "
        "base-uri 'none'")
 GZIP_MIN = 64 * 1024
+# JSON feeds compress from 1 KB: on a slow link the Inbox would not load while its notification had
+# arrived. /api/inbox went out as about 110 KB of plain JSON, which gzips to about 18 KB. Android's HttpURLConnection asks for gzip and inflates it on its own, so every Switchboard
+# version gets it with no app change.
+GZIP_JSON_MIN = 1024
 CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 # The link scheme the companion Android app registers for pairing: <scheme>://pair?... The app keeps the scheme it
 # shipped with, so it is written in two pieces here.
 APP_SCHEME = "pm" + "osinbox"
 ZONE_HEADER = "X-Switchboard-TZ"   # the device's IANA zone (Switchboard 1.3+): owner_time.record_report
 WAIT_MAX = 50                     # seconds /api/events holds a request open when nothing is new
-ACTIVE_SKIP = {"/api/events", "/healthz", "/healthz/code", "/pair", "/app.css", "/view.css"}  # not owner use
+# /api/feed: the phone feed posts in the background (code review: it read as the owner on the phone, so every CoS
+# push went to the phone while the owner sat at the computer).
+ACTIVE_SKIP = {"/api/events", "/healthz", "/healthz/code", "/pair", "/app.css", "/view.css", "/api/feed"}  # not owner use
 APP_FEEDS = {"/api/inbox", "/api/cos", "/api/workers", "/api/worker", "/api/session", "/api/workstreams",
              "/api/workers/report"}
 ACTIVE_EVERY = 15                 # seconds between phone-activity notes (cos_phone_push.note_phone_activity)
@@ -527,6 +536,16 @@ def collect_cached(wait: bool = False) -> dict[str, Any]:
 # its own retry when there is none yet. Never "Loading…" with no end.
 VIEW_BUDGET_S = 8.0               # longest an app request waits for a fresh Inbox build
 VIEW_MAX_AGE_S = 30.0             # a kept view is rebuilt at least this often, inputs unchanged or not
+# Answer first, rebuild behind, so a slow build never leaves the Inbox loading. A kept view whose inputs moved or that aged past VIEW_MAX_AGE_S goes
+# out at once while the one background build runs; the held poll brings the new one a second after it lands. Only an
+# owner action here (an answer, a swipe, a to-do) still waits up to VIEW_BUDGET_S, so the card they acted on never comes
+# back. A view older than VIEW_STALE_S (every build failing) is marked `stale`. The last good view is also kept on
+# disk (VIEW_DISK_FILE), so the first request after a restart (about 10 a day when code lands, each cold build 12 to
+# 14 s) gets it at once instead of a 503 "busy".
+VIEW_STALE_S = 120.0
+VIEW_DISK_FILE = "inbox-view-cache.json"
+VIEW_SAVE_EVERY_S = 300.0         # to-do ages move the version every minute; the disk copy needs no more than this
+_view_saved = {"at": 0.0}
 _view_cache: dict[str, Any] = {}
 _view_lock = threading.Lock()
 _view_state: dict[str, Any] = {"thread": None, "event": None, "gen": 0, "error": ""}
@@ -563,10 +582,15 @@ def _build_view(event: threading.Event) -> None:
     started = time.time()
     try:
         key = _view_key()   # read before the build: a change during it makes the next request build again
+        stamp = phone_workers._stamp_text(phone_console.root())   # the privacy lists this build redacts under
         view = inbox_view()
+        steady = stamp is not None and phone_workers._stamp_text(phone_console.root()) == stamp
         with _view_lock:
+            changed = (_view_cache.get("view") or {}).get("version") != view.get("version")
             _view_cache.update(key=key, at=time.time(), view=view, took=time.time() - started)
             _view_state["error"] = ""
+        if steady and changed and time.time() - _view_saved["at"] >= VIEW_SAVE_EVERY_S:
+            _save_view(view, stamp)
     except Exception as error:  # noqa: BLE001  the last good view stays; the next request tries again
         with _view_lock:
             _view_state["error"] = type(error).__name__
@@ -592,15 +616,76 @@ def _kick_view_build() -> threading.Event:
         return event
 
 
+def _save_view(view: dict[str, Any], stamp: str | None = None) -> None:
+    """The last good view on disk for the next start (phone-safe text only, as sent). Written only when its version
+    changes; a failed write costs only the next start's head start. A test writes only into its own INBOX_STATE_DIR,
+    never the live state folder."""
+    if os.environ.get("SWITCHBOARD_TEST_SANDBOX") == "1" and not os.environ.get("INBOX_STATE_DIR"):
+        return
+    try:
+        inbox.write_json(inbox.state_dir() / VIEW_DISK_FILE, {"at": time.time(), "view": view, "stamp": stamp})
+        _view_saved["at"] = time.time()
+    except Exception as error:  # noqa: BLE001
+        _note_once("view-save", f"phone inbox: kept Inbox not saved ({type(error).__name__})")
+
+
+def load_saved_view() -> bool:
+    """At start: the last good view from disk becomes the kept view (key None, so the first request rebuilds behind
+    it). Never one from a different protocol, never one over a day old, and never the live one under a test.
+    Its key ends with the owner-action generation, so an answer right after a start still waits for a fresh build
+    instead of getting the saved view with that card in it (code review)."""
+    if os.environ.get("SWITCHBOARD_TEST_SANDBOX") == "1" and not os.environ.get("INBOX_STATE_DIR"):
+        return False
+    try:
+        saved = json.loads((inbox.state_dir() / VIEW_DISK_FILE).read_text(encoding="utf-8"))
+        view, at = saved["view"], float(saved["at"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    if not isinstance(view, dict) or view.get("protocol") != protocol_version(PROTOCOL) or time.time() - at > 86400:
+        return False
+    if not _saved_under_current_lists(saved.get("stamp"), at):
+        return False
+    with _view_lock:
+        if _view_cache.get("view") is None:
+            _view_cache.update(key=("saved", _view_state["gen"]), at=at, view=view, took=0.0)
+    return True
+
+
+def _saved_under_current_lists(stamp: Any, at: float) -> bool:
+    """A saved Inbox is served only under the privacy lists it was masked under (security review:
+    an identifier added after a save must reach text already shown). A copy with no stamp (saved before stamps
+    existed) is refused: file times cannot vouch for it, because Dropbox keeps a list's original edit time when it
+    syncs it down (code review). That costs one cold build, once."""
+    current = phone_workers._stamp_text(phone_console.root())
+    return current is not None and stamp is not None and stamp == current
+
+
+def _owner_acted(kept_key: Any, key: Any) -> bool:
+    """The owner-action generation (the key's last part) moved since the kept view was built."""
+    return isinstance(kept_key, tuple) and isinstance(key, tuple) and bool(kept_key) and bool(key) \
+        and kept_key[-1] != key[-1]
+
+
+def _marked_stale(kept: dict[str, Any]) -> dict[str, Any]:
+    stale = dict(kept["view"])
+    stale["stale"] = True
+    stale["stale_at"] = datetime.fromtimestamp(kept["at"], timezone.utc).isoformat(timespec="seconds")
+    return stale
+
+
 def inbox_view_fast(budget: float | None = None) -> dict[str, Any]:
-    """The Inbox within a time budget: the kept view while its inputs are unchanged, else a fresh build if it lands
-    within `budget` seconds, else the last good view marked `stale` (with `stale_at`), else InboxBusy."""
+    """The Inbox at once: the kept view, with a background build started when its inputs moved or it aged (marked
+    `stale`, with `stale_at`, past VIEW_STALE_S). After an owner action, a fresh build if it lands within `budget`
+    seconds, else the kept view marked `stale`. With no view at all, InboxBusy (or the build's failure)."""
     budget = VIEW_BUDGET_S if budget is None else budget
     key = _view_key()
     with _view_lock:
         kept = dict(_view_cache)
     if kept.get("view") is not None and kept.get("key") == key and time.time() - kept["at"] < VIEW_MAX_AGE_S:
         return kept["view"]
+    if kept.get("view") is not None and not _owner_acted(kept.get("key"), key):
+        _kick_view_build()
+        return kept["view"] if time.time() - kept["at"] < VIEW_STALE_S else _marked_stale(kept)
     # Fresh means built from this request's inputs: a build already running when the owner answered or swiped
     # carries the old key, so the request waits for (or starts) the next one within the same budget (code review).
     deadline = time.time() + budget
@@ -617,10 +702,31 @@ def inbox_view_fast(budget: float | None = None) -> dict[str, Any]:
         if failed:   # every build fails: say so, never "still building" for ever (code review)
             raise RuntimeError(f"Inbox build failed ({failed})")
         raise InboxBusy()
-    stale = dict(kept["view"])
-    stale["stale"] = True
-    stale["stale_at"] = datetime.fromtimestamp(kept["at"], timezone.utc).isoformat(timespec="seconds")
-    return stale
+    return _marked_stale(kept)
+
+
+# Fields the apps never read when another is set: Android and iOS show `body`, falling back to
+# `context` only when `body` is blank, and the headline is `situation`, falling back to `summary` only when it is
+# blank. Dropped from the /api/inbox reply (about 9 KB of 110); the view itself keeps them for the page and the CLI.
+LEAN_DROP = (("context", "body"), ("summary", "situation"))
+LEAN_SECTIONS = ("asks", "steps", "done", "dismissed", "todos", "later")
+
+
+def lean_view(view: dict[str, Any]) -> dict[str, Any]:
+    """A copy of the view for the wire, without fields the apps fall back to only when their twin is blank."""
+    out = dict(view)
+    for section in LEAN_SECTIONS:
+        items = view.get(section)
+        if not isinstance(items, list):
+            continue
+        lean = []
+        for item in items:
+            if isinstance(item, dict):
+                item = {k: v for k, v in item.items()
+                        if not any(k == drop and str(item.get(twin) or "").strip() for drop, twin in LEAN_DROP)}
+            lean.append(item)
+        out[section] = lean
+    return out
 
 
 def inbox_view(*, seen: bool = False) -> dict[str, Any]:
@@ -644,8 +750,8 @@ def inbox_view(*, seen: bool = False) -> dict[str, Any]:
     # and worker tasks never mix with CoS tasks): open worker questions, open CoS
     # rulings and go asks, and reminders that went out. Worker progress (a question that went with its default) goes
     # to Done for you, and a task whose only open item is the owner's follow-up step shows its report there. Follow-up
-    # steps and due to-dos stay on the to-do list, and CoS's own chat asks stay in the CoS tab: each is one count in
-    # the folded line. `steps` and `later` stay in the reply, empty, for apps up to 1.4.1.
+    # steps and due to-dos stay on the to-do list, and CoS's own chat asks stay in the CoS tab. `steps` and `later`
+    # stay in the reply, empty, for apps up to 1.4.1.
     needs_keys = {i["key"] for i in inbox.needs_you({"items": live_all})}
     defaulted = [i for i in live_all if i.get("group") == "defaulted"]
     # Questions the owner answered: Done for you, with what the owner chose and by whom.
@@ -660,7 +766,10 @@ def inbox_view(*, seen: bool = False) -> dict[str, Any]:
     asks = [phone_safe(api_item(i)) for i in live_all if i["key"] in needs_keys and not state_of.get(i["key"])] \
         + [going_safe(phone_safe(api_item(i))) for i in going]
     answers = answers_view()
-    folded = phone_folded(data, live_all)
+    # No "Not in this list: ..." line under Needs you: its counts all live in the To-do section now. Every app version
+    # prints `folded` when it is not blank, so the key stays, empty, and the empty state reads only "Nothing waiting
+    # on you" and its subtitle. phone_folded() stays for the CLI and tests.
+    folded = ""
     digest = hashlib.sha1(json.dumps([[a["key"], a["version"]] for a in asks] + [answers, folded], sort_keys=True,
                                      ensure_ascii=False).encode()).hexdigest()[:16]
     at_of = {i["key"]: str(i.get("at") or "") for i in data.get("done", []) + defaulted + answered}
@@ -746,7 +855,7 @@ def done_safe(item: dict[str, Any]) -> dict[str, Any]:
 
 def phone_folded(data: dict[str, Any], items: list[dict[str, Any]]) -> str:
     """The folded line under Needs you: what lives elsewhere now, then the older and settled counts."""
-    steps = sum(1 for i in items if i["kind"] in inbox.STEP_KINDS)
+    steps = sum(1 for i in items if inbox.is_step(i))
     todos = sum(1 for i in items if i.get("group") == "todo")
     cos = sum(1 for i in items if i.get("group") == "cos")
     parts = []
@@ -835,7 +944,7 @@ def phone_safe(item: dict[str, Any]) -> dict[str, Any]:
 
 
 def shown_done(item: dict[str, Any]) -> bool:
-    """A Done for you report as the phone shows it: every workstream, private ones included (Dec 11 ruling), with its
+    """A Done for you report as the phone shows it: every workstream, private ones included, with its
     text masked for secret values only."""
     for field in ("title", "situation", "body", "summary", "context", "ask"):
         item[field] = phone_console.phone_text(str(item.get(field) or ""))
@@ -846,7 +955,7 @@ WAITING_LINES = 6
 
 
 def _generic(item: dict[str, Any]) -> bool:
-    """A card whose words stay off the notification: since the Dec 11 ruling ("Don't have anything private"), only one
+    """A card whose words stay off the notification: only one
     whose text cannot be checked (the identifier list exists but is unreadable). Topic words such as a bank or a
     mortgage stay; secret values are masked by phone_console.phone_text before any line is built."""
     words = " ".join(str(item.get(k) or "") for k in ("summary", "situation", "workstream_name"))
@@ -927,12 +1036,15 @@ def waiting_summary() -> dict[str, Any]:
             "key": one["key"], "version": one["version"], "recommended": recommended}
 
 
-def echo_safe(text: str) -> str:
+ECHO_ANSWER_MAX = 1200   # the owner's answer reaches CoS whole (it used to be cut at 300 mid-word)
+
+
+def echo_safe(text: str, limit: int = 300) -> str:
     """Worker or app text inside an [INBOX ANSWER] line: one line, no bracketed callback tags, no line markers."""
     text = re.sub(r"\s*⏎\s*|[\r\n]+", " ", str(text or ""))
     # No brackets at all (security review: one pass of tag removal can be nested around), so no callback tag forms.
     text = text.translate(str.maketrans({"[": "(", "]": ")", "<": "(", ">": ")"}))
-    return " ".join(text.split())[:300]
+    return " ".join(text.split())[:limit]
 
 
 def image_ids(body: dict[str, Any]) -> list[str]:
@@ -946,12 +1058,12 @@ def echo(item: dict[str, Any], answer: str, images: list[str], paths: list[str],
     name = "A private task" if _generic(item) else echo_safe(str(item.get("workstream_name") or "switchboard"))
     paths = [echo_safe(line) for line in paths]
     title = echo_safe(ask_line(item) or str(item.get("summary") or "")) if name != "A private task" else "its question"
-    answer = echo_safe(answer)
+    answer = echo_safe(answer, ECHO_ANSWER_MAX)
     if grant_text(title):
         title = "its question"
     if grant_text(answer):
         answer = "an answer that names a grant (see the Inbox)"
-    tell = tell and item.get("kind") != "cos_ask"     # that answer already went to CoS as a message
+    tell = tell and not inbox.tells_cos(item)     # that answer already went to CoS as a message, whole
     try:
         inbox_echo.record(name, title, answer, images, paths, tell_cos=tell)
     except Exception as error:  # noqa: BLE001
@@ -1279,6 +1391,17 @@ def workers_and_launches() -> dict[str, Any]:
     return data
 
 
+def warm_workers() -> None:
+    """At start, in the background: the kept Workers lists from disk, the wmux tab read (about 1.4 s cold) and the
+    first rebuild, so the first /api/workers after a code restart answers from memory."""
+    def run() -> None:
+        try:
+            workers_and_launches()
+        except Exception as error:  # noqa: BLE001  the first request builds instead
+            inbox.log(f"phone workers: warm-up failed ({type(error).__name__})")
+    threading.Thread(target=run, name="phone-workers-warm", daemon=True).start()
+
+
 # --- rendering -----------------------------------------------------------------------------------------------------
 
 def _int(raw: Any, default: int) -> int:
@@ -1389,7 +1512,7 @@ def card(item: dict[str, Any], number: int, *, live: bool = True) -> str:
 
 def inbox_body(data: dict[str, Any], *, flash: str = "", flash_ok: bool = True, live: bool = True) -> str:
     asks = inbox.needs_you(data)     # the same live asks as the CoS list and Switchboard
-    steps = [i for i in data["items"] if i["kind"] in inbox.STEP_KINDS]
+    steps = [i for i in data["items"] if inbox.is_step(i)]
     stamp = inbox.pt_label(inbox.parse_time(data["generated_at"]))
     parts = [f'<header><h1>Waiting on you</h1><span>{esc(stamp)} · <a href="/">Refresh</a></span></header>']
     if flash:
@@ -1481,8 +1604,9 @@ class Handler(BaseHTTPRequestHandler):
                    extra: dict[str, str] | None = None) -> None:
         self.send_response(code)
         self.send_header("Content-Type", ctype)
-        if (extra or {}).get("Content-Encoding") != "gzip" and len(body) > GZIP_MIN and \
-                "gzip" in (self.headers.get("Accept-Encoding") or "").lower() and ctype.startswith("text/"):
+        is_json = ctype.startswith("application/json")
+        if (extra or {}).get("Content-Encoding") != "gzip" and len(body) > (GZIP_JSON_MIN if is_json else GZIP_MIN) and \
+                "gzip" in (self.headers.get("Accept-Encoding") or "").lower() and (is_json or ctype.startswith("text/")):
             body = gzip.compress(body, 6)   # a 15 MB review page on mobile data
             extra = dict(extra or {})
             extra.update({"Content-Encoding": "gzip", "Vary": "Accept-Encoding"})
@@ -1696,6 +1820,11 @@ class Handler(BaseHTTPRequestHandler):
             if self.api_gate():
                 self.api_console(url.path, query)
             return
+        if url.path == "/api/read":   # Switchboard 1.6.0: where the owner stopped reading a chat
+            if self.api_gate():
+                got = phone_read.get(query.get("chat", ""))
+                self.send_json(400 if got is None else 200, {"error": "bad chat"} if got is None else got)
+            return
         if url.path in ("/view", "/file"):
             if self.api_gate(html_reply=True):
                 self.serve_file(url.path, query.get("ref", ""))
@@ -1759,6 +1888,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_bytes(404, page("Not found", '<p class="flash bad">Not found.</p>'))
 
     def do_POST(self) -> None:
+        if urlsplit(self.path).path in ("/api/wmux/scroll", "/api/read", "/api/feed"):   # none changes an Inbox view
+            self._do_post()
+            return
         invalidate_view()   # before the reply too, so the app's next GET can never read the pre-action view
         try:
             self._do_post()
@@ -1772,6 +1904,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if url.path == "/api/cos/outbox":
             self.api_outbox()
+            return
+        if url.path == "/api/cos/dialog":
+            self.api_cos_dialog()
             return
         if url.path in ("/api/inbox/answer", "/api/inbox/dismiss"):
             self.api_answer(dismiss=url.path.endswith("dismiss"))
@@ -1796,6 +1931,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         if url.path == "/api/workers/dismiss":
             self.api_workers_dismiss()
+            return
+        if url.path == "/api/wmux/scroll":
+            self.api_wmux_scroll()
+            return
+        if url.path == "/api/read":
+            self.api_read()
+            return
+        if url.path == "/api/feed":   # Switchboard 1.7: the phone feed, log only (phone_feed.py)
+            self.api_feed()
             return
         if url.path == "/api/upload":
             self.api_upload()
@@ -1975,6 +2119,8 @@ class Handler(BaseHTTPRequestHandler):
                     return
             elif path == "/api/workers":
                 data = self.held(query, workers_and_launches)
+                if not data.get("unpaired"):
+                    data = phone_workers.lean(data)   # without fields the apps never read
             elif path == "/api/workers/report":   # protocol 11: a finished task's full report and review note
                 data = phone_workers.report(query.get("id", "")) or {}
                 if not data:
@@ -1985,6 +2131,8 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/inbox":
                 try:
                     data = self.held(query, inbox_view_fast)
+                    if not data.get("unpaired"):
+                        data = lean_view(data)
                 except InboxBusy:   # the first build after a start is still running: a clear line, the app retries
                     self.send_json(503, {"error": "busy, try again", "why": "the laptop is still building the Inbox"})
                     return
@@ -2061,7 +2209,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(503, {"state": "failed", "text": "The laptop could not save the image. Try again."})
             return
         _note_once("upload", "phone upload: an image was attached from a paired device", every=60)
-        self.send_json(200, {"state": "stored", "id": out["id"], "width": out["width"], "height": out["height"]})
+        # "path": the wmux tab's one composer types it into the focused pane, so an agent there can
+        # read the photo. The paired phone already belongs to the owner; the path names only the upload folder.
+        self.send_json(200, {"state": "stored", "id": out["id"], "width": out["width"], "height": out["height"],
+                             "path": out["path"]})
 
     def image_lines(self, body: dict[str, Any]) -> list[str] | None:
         """The "Image from the phone: <path>" lines for the ids a send names; None when refused (reply sent)."""
@@ -2092,6 +2243,28 @@ class Handler(BaseHTTPRequestHandler):
             out["text"] = f"{phone_console.SEND_PER_HOUR} messages in the last hour. Wait a little, or use RustDesk."
         self.send_json(200 if state == "accepted" else 429 if state == "limited" else 400, out)
 
+    def api_cos_dialog(self) -> None:
+        """POST /api/cos/dialog {"id": "<dialog id>", "option": <0-based index>} (Switchboard 1.7.0):
+        press that option of the dialog up in the CoS pane. cos_dialog.answer re-reads the screen and refuses unless
+        the same dialog is still there; only arrow keys and Enter are ever sent."""
+        body = self.app_body()
+        if body is None:
+            return
+        try:
+            index = int(body.get("option"))
+        except (TypeError, ValueError):
+            self.send_json(400, {"ok": False, "state": "refused", "text": "No option was picked."})
+            return
+        import cos_dialog  # noqa: PLC0415
+        try:
+            out = cos_dialog.answer(str(body.get("id") or ""), index)
+        except Exception as error:  # noqa: BLE001  a key may have gone: the phone says so, never "cannot reach"
+            inbox.log(f"cos dialog: answer failed ({type(error).__name__})")
+            out = {"ok": False, "state": "unsure",
+                   "text": "The laptop hit an error partway. Check the CoS tab before tapping again."}
+        code = 200 if out.get("ok") else {"refused": 400, "gone": 409, "unsure": 202}.get(str(out.get("state")), 502)
+        self.send_json(code, out)
+
     def api_outbox(self) -> None:
         """POST /api/cos/outbox {"action": "delete" | "retry", "id": "<outbox id>"} or {"action": "clear", "ids": [...]}
         Delete
@@ -2108,6 +2281,25 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(400, {"state": "refused", "text": "Unknown messages."})
                 return
             out = phone_console.clear_unsent(ids)
+        elif action in ("clear-box", "stash-send", "stash-discard"):
+            # Save and clear unsent text in the CoS box so a phone message can go in, then send or drop the saved copy
+            # (cos_box_stash.py, an optional module this kit does not ship). Same gates as a send.
+            try:
+                import cos_box_stash  # noqa: PLC0415
+            except ImportError:
+                self.send_json(400, {"state": "refused", "text": "Clearing the CoS box is not set up on this install."})
+                return
+            if row_id and not re.fullmatch(r"[0-9a-f]{12}", row_id):
+                self.send_json(400, {"state": "refused", "text": "Unknown saved text."})
+                return
+            if action == "clear-box":
+                started = cos_box_stash.start("phone")
+                out = {"state": "accepted" if started else "refused",
+                       **({} if started else {"text": "Already clearing the CoS box."})}
+            elif action == "stash-send":
+                out = cos_box_stash.send_saved(row_id)
+            else:
+                out = cos_box_stash.discard_saved(row_id)
         elif action in ("delete", "retry") and re.fullmatch(r"[0-9a-f]{12}", row_id):
             out = phone_console.delete_outbox(row_id) if action == "delete" else phone_console.retry_outbox(row_id)
         else:
@@ -2140,6 +2332,43 @@ class Handler(BaseHTTPRequestHandler):
             return
         out = phone_workers.set_dismissed(str(body.get("id") or ""), action == "dismiss")
         self.send_json(200 if out.get("ok") else 400, out)
+
+    def api_read(self) -> None:
+        """POST /api/read {"chat": "cos" | "w:<ref>", "id", "at"} (Switchboard 1.6.0): the newest
+        turn the owner saw or sent in that chat on this device. The stored point only moves forward (phone_read.py),
+        so the phone and the tablet open at the same place."""
+        body = self.app_body()
+        if body is None:
+            return
+        device = self.paired_device() or {}
+        out = phone_read.put(str(body.get("chat") or ""), str(body.get("id") or ""), str(body.get("at") or ""),
+                             str(device.get("label") or ""))
+        self.send_json(200 if out.get("ok") else 400, out)
+
+    def api_feed(self) -> None:
+        """POST /api/feed {"items": [...], "health": {...}} (Switchboard 1.7): notifications from the apps the owner
+        allowed on the phone, and the app's own health numbers. Stored in the private folder for 14 days, never
+        forwarded or logged as text, no cards or pushes (phone_feed.py)."""
+        body = self.app_body()
+        if body is None:
+            return
+        import phone_feed  # noqa: PLC0415
+        device = self.paired_device() or {}
+        # The rate limit counts per paired device (its cookie hash); the label names it in the stored rows.
+        code, out = phone_feed.receive(body, str(device.get("hash") or device.get("label") or ""),
+                                       label=str(device.get("label") or ""))
+        self.send_json(code, out)
+
+    def api_wmux_scroll(self) -> None:
+        """POST /api/wmux/scroll {"surface": "surf-…", "dir": "up" | "down"} (Switchboard 1.5.9):
+        Page Up or Page Down typed into that wmux pane by the laptop, only when the pane is on the full-screen screen
+        (Claude Code). Nothing else can be typed through it (phone_console.wmux_scroll)."""
+        body = self.app_body()
+        if body is None:
+            return
+        out = phone_console.wmux_scroll(str(body.get("surface") or ""), str(body.get("dir") or ""))
+        code = 200 if out.get("ok") else {"refused": 400, "gone": 409}.get(str(out.get("state")), 502)
+        self.send_json(code, out)
 
     def api_answer(self, *, dismiss: bool) -> None:
         """POST /api/inbox/answer {"key", "version", "letter"} or {"key", "version", "text"}, and
@@ -2451,7 +2680,20 @@ class Handler(BaseHTTPRequestHandler):
         """/view: a note, compare page or image as a page; /file: an image's or PDF's bytes. Only what
         phone_console.refusal allows; anything else gets the same "Not available on the phone" page."""
         target = phone_console.resolve(ref)
-        if not isinstance(target, phone_console.Target) or phone_console.refusal(target):
+        if not isinstance(target, phone_console.Target):
+            self.send_bytes(403, phone_console.refused_page())
+            return
+        # Never a silent timeout: a page not on main nor in a live worktree, or one whose privacy
+        # check is still running, gets a plain page within about two seconds.
+        why = phone_console.refusal_within(target)
+        if why is None or why == "missing":
+            title = phone_console.STILL_CHECKING if why is None else phone_console.NOT_LANDED
+            if path == "/view":
+                self.send_bytes(200 if why is None else 404, phone_console.notice_page(title))
+            else:
+                self.send_bytes(503 if why is None else 404, title.encode(), "text/plain; charset=utf-8")
+            return
+        if why:
             self.send_bytes(403, phone_console.refused_page())
             return
         if path == "/view":
@@ -2486,7 +2728,7 @@ class Handler(BaseHTTPRequestHandler):
             if data is None:
                 _kick_view_build()
                 return -1
-            return sum(1 for i in data["items"] if i["kind"] not in inbox.STEP_KINDS)
+            return sum(1 for i in data["items"] if not inbox.is_step(i))
         except Exception:
             return -1
 
@@ -2839,10 +3081,19 @@ def serve(port: int) -> int:
     server = ExclusiveServer((HOST, port), Handler)
     server.daemon_threads = True
     start_stall_guard(port)
+    load_saved_view()                # the last good Inbox answers while the first build runs
     start_card_sweep()               # the one-section rule's minute check
+    import phone_feed  # noqa: PLC0415
+    phone_feed.start_purge()         # the phone feed's 14-day limit holds with no phone posting
     phone_console.start_flusher()   # queued phone messages reach CoS once the inject guard lets them through
     phone_console.start_cos_watch()  # the CoS feed is built in the background; requests read it from memory
+    try:
+        import cos_dialog  # noqa: PLC0415  a dialog in the CoS pane reaches the phone
+        cos_dialog.start_watch()
+    except Exception as error:  # noqa: BLE001
+        inbox.log(f"cos dialog: the watch did not start ({type(error).__name__})")
     phone_files.warm()               # Switchboard 1.5.4: the Files list builds before the first tap
+    warm_workers()                   # the Workers lists and wmux tabs before the first tap
     inbox_echo.start()               # Inbox sends reach CoS as batched [INBOX ANSWER] lines
     load_jobs()
     inbox.log(f"phone inbox serving on http://{HOST}:{port} (code {RUNNING_CODE})")

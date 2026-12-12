@@ -238,6 +238,24 @@ def first_sentence(text: str, limit: int = 140) -> str:
     return sentence
 
 
+def card_title(text: str, whole: int = 200) -> str:
+    """A card title that never stops mid-sentence (the phone used to show titles like "...on the CoS list and the…").
+    The whole first sentence when it fits in ``whole`` characters; else its lead before the
+    first colon or dash when that names the subject (12 to 90 characters); else the sentence up to its last clause
+    break that fits, with no ellipsis."""
+    sentence = first_sentence(text, 10_000)
+    if len(sentence) <= whole:
+        return sentence
+    lead = re.match(r"^(.{12,90}?)(?::\s|\s[—–-]\s)", sentence)
+    if lead:
+        return lead.group(1).strip()
+    head = sentence[:whole]
+    breaks = [m.start() for m in re.finditer(r"[,;:](?=\s)|\s[—–]\s", head) if m.start() >= 40]
+    if breaks:
+        return head[:breaks[-1]].strip() + "."
+    return head.rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
+
+
 def asked_sentence(text: str) -> str:
     """The question's own question: its last sentence ending in '?', when short enough, else its first sentence."""
     head = re.split(r"\s⏎\s|\n", str(text or ""), maxsplit=1)[0]
@@ -427,9 +445,9 @@ def feed_item(item: dict[str, Any], row: dict[str, Any] | None = None) -> dict[s
     lean = str((item.get("lean") or {}).get("letter") or "") if isinstance(item.get("lean"), dict) else ""
     summary_src = str(item.get("summary") or item.get("title") or "")
     if kind in ("ruling", "blocked"):
-        subject = decision_title(item, row) or first_sentence(summary_src)
+        subject = decision_title(item, row) or card_title(summary_src)
     else:
-        subject = re.sub(r"^(?:failed|blocked|stalled)\s*:\s*", "", first_sentence(summary_src), flags=re.I)
+        subject = re.sub(r"^(?:failed|blocked|stalled)\s*:\s*", "", card_title(summary_src), flags=re.I)
     options = []
     if kind == "followup":
         return followup_item(item, row, name, slug, status, at)
@@ -462,10 +480,12 @@ def feed_item(item: dict[str, Any], row: dict[str, Any] | None = None) -> dict[s
                                    lean=bool(choice and choice.group(1) == lean)))
             if len(options) >= len(LETTERS):
                 break
+    # A ruling with no choice to tap is a question, never "needs a pick".
+    verb = KIND_WORDS["question"] if kind == "ruling" and not options else KIND_WORDS.get(kind, "needs you")
     return {
         "key": f"f:{item.get('id')}", "kind": kind, "task_id": item.get("task_id"), "qid": "",
         "workstream": slug, "workstream_name": name,
-        "summary": f"{name} {KIND_WORDS.get(kind, 'needs you')}: {sentence_case(subject)}",
+        "summary": f"{name} {verb}: {sentence_case(subject)}",
         "context": plain(str(item.get("meaning") or item.get("summary") or "")), "at": iso(at), "age": age_label(at),
         "state": f"task {status or 'unknown'}", "tab": owner_tabs.owner_title(slug) if slug else "",
         "continues": status not in LIVE_ROW, "options": options,
@@ -562,13 +582,14 @@ def enrich_question(question: dict[str, Any], live: bool, subject: Any, context:
 def enrich_ruling(item: dict[str, Any], options: list[dict[str, Any]], status: str, subject: str) -> dict[str, Any]:
     report = str(item.get("report_markdown") or "")
     reason = ""
+    seg = None
     if "Options:" in report:
         try:
             import cos_review_asks  # noqa: PLC0415
             seg = cos_review_asks.options_segment(report)
             reason = seg.lean.reason if seg and seg.lean else ""
         except Exception:  # noqa: BLE001  the card still shows its options
-            reason = ""
+            reason, seg = "", None
     actions: list[dict[str, str]] = []
     generic = bool(options) and all(GENERIC_LABEL.match(str(o.get("label") or "")) for o in options)
     if generic:
@@ -576,8 +597,10 @@ def enrich_ruling(item: dict[str, Any], options: list[dict[str, Any]], status: s
         actions = [_action("do_it", "Start a worker on this", "A worker picks it up and does what it can.", "filled"),
                    _action(*NOT_NEEDED)]
     meaning = str(item.get("meaning") or item.get("summary") or "")
+    # The opened card reads like CoS: the whole report laid out, never the one-line meaning stub.
+    detail = report_detail(report, seg.span if seg and options else None)
     return {"section": "needs_you", "situation": situation_of(subject or meaning),
-            "body": shown(meaning), "_choices": None if not generic else [],
+            "body": detail or shown(meaning), "_choices": None if not generic else [],
             "_reason": reason, "actions": actions + ([] if generic else [_action(*SNOOZE)]),
             "composer": {"enabled": True, "hint": "Answer in your own words"},
             "swipe": {"dismiss": True, "later": True}, "links": feed_links(item), "title": ""}
@@ -640,8 +663,7 @@ def followup_item(item: dict[str, Any], row: dict[str, Any], name: str, slug: st
         "continues": not live, "options": options,
         "note": "",
         "section": "needs_you", "situation": situation_of(step),
-        "body": shown(step) if not seg else shown(report_lead(report[:seg.span[0]] if seg.span[1] else
-                                                             report[:report.find("Options:")]) or step),
+        "body": report_detail(report, seg.span if seg and options else None) or shown(step),
         "actions": actions, "composer": {"enabled": bool(options) or open_q,
                                          "hint": "Your answer" if open_q else "Answer in your own words"},
         "swipe": {"dismiss": True, "later": True}, "links": feed_links(item), "title": "",
@@ -651,6 +673,120 @@ def followup_item(item: dict[str, Any], row: dict[str, Any], name: str, slug: st
     out["version"] = hashlib.sha256(json.dumps([item.get("id"), item.get("updated_at"), status, text_of(options),
                                                 [a["id"] for a in actions]], ensure_ascii=False).encode()).hexdigest()[:12]
     return out
+
+
+# --- the opened card reads like CoS -----------------------------------------------------------------------------------
+# An opened Needs you card carries as much detail as CoS shows in chat (a bold headline, a rewritten line quoted,
+# labelled bullets of what changed). The card body is the worker's whole report laid out that way: its first sentence as a bold headline, then the rest in short paragraphs,
+# "Label: text" sentences as labelled bullets, quoted lines as quotes, any draft verbatim, then the Open links. The
+# options block is left out of the body because the card shows each option with its sentence and the lean below it.
+
+DETAIL_DROP = re.compile(r"⚠️[^\n]*?(?=\n|$)|\bclaude --resume \S+|🗑️[^\n]*?(?=\n|$)")
+LABEL_SENTENCE = re.compile(r"^([A-Z][\w'’/ .&+-]{1,40}?):\s+(?=\S)")
+SENTENCE_SPLIT = re.compile(r"(?<=[.!?\"”])\s+(?=[A-Z0-9(\"“*])")
+
+
+PATH_ONLY_SENTENCE = re.compile(r"^(?:[A-Z][\w ]{0,20}:\s*)?[\w./-]+\.(?:md|html|png|jpe?g|pdf)\.?(?:\s+Open)?$")
+LONG_QUOTE = re.compile(r"^(?P<lead>[^\"“]*?)[\"“](?P<quote>[^\"”]{60,})[\"”](?P<tail>.*)$")
+
+
+def split_sentences(text: str) -> list[str]:
+    """Sentences of flat text, never splitting inside a double-quoted passage (a rewritten line of three sentences
+    stays one quote)."""
+    out: list[str] = []
+    start = 0
+    for match in SENTENCE_SPLIT.finditer(text):
+        piece = text[start:match.start()]
+        if (piece.count('"') + piece.count("“") + piece.count("”")) % 2:
+            continue   # inside a quote: keep going
+        out.append(piece.strip())
+        start = match.end()
+    out.append(text[start:].strip())
+    return [s for s in out if s]
+
+
+def quoted(sentence: str, label: str = "") -> str:
+    """A sentence carrying a long quote as a lead line and a Markdown quote block, the way CoS shows a rewritten line."""
+    m = LONG_QUOTE.match(sentence)
+    if not m:
+        return f"**{label}:** {sentence}" if label else sentence
+    lead = m.group("lead").strip().rstrip(":").strip()
+    head = f"**{label}:**" + (f" {lead}" if lead else "") if label else (lead or "It reads")
+    tail = m.group("tail").strip(" .")
+    out = f"{head}\n\n> {m.group('quote').strip()}"
+    if len(tail) > 3:
+        out += f"\n\n{sentence_case(tail.strip('()').strip())}."
+    return out
+
+
+def report_detail(report: str, options_span: tuple[int, int] | None = None) -> str:
+    """The report as an opened Needs you card shows it, in Markdown. Empty when there is no report."""
+    report = str(report or "").replace("\r\n", "\n").replace(" ⏎ ", "\n").strip()
+    if not report:
+        return ""
+    if options_span and options_span[1] > options_span[0]:
+        report = (report[:options_span[0]].rstrip() + " " + report[options_span[1]:].lstrip(" .")).strip()
+    drafts = re.findall(r"```.*?```", report, flags=re.S)
+    report = re.sub(r"```.*?```", "\n", report, flags=re.S)
+    report = DETAIL_DROP.sub("", report)
+    prose_lines, link_lines = [], []
+    for line in report.split("\n"):
+        line = line.strip()
+        if not line:
+            continue
+        if re.search(r"\]\((?:https?|obsidian|file)://", line) and len(re.sub(r"\[[^\]]*\]\([^)]*\)|[·|\s]", "", line)) < 12:
+            link_lines.append(line)
+        elif re.fullmatch(r"[\w./ -]+\.(?:md|html|png|jpe?g|pdf)", line):
+            continue   # the bare note path; its Open links follow
+        else:
+            prose_lines.append(line)
+    sentences = [s for s in split_sentences(" ".join(prose_lines))
+                 if not PATH_ONLY_SENTENCE.match(s)]
+    blocks: list[str] = []
+    if sentences:
+        blocks.append(f"**{sentences[0].rstrip()}**")
+    para: list[str] = []
+    bullets: list[str] = []
+
+    def flush() -> None:
+        if para:
+            blocks.append(" ".join(para))
+            para.clear()
+        if bullets:
+            blocks.append("\n".join(bullets))
+            bullets.clear()
+
+    for sentence in sentences[1:]:
+        label = LABEL_SENTENCE.match(sentence)
+        if label and not re.match(r"(?i)^(?:https?|note|open)$", label.group(1)):
+            if para:
+                blocks.append(" ".join(para))
+                para.clear()
+            rest = sentence[label.end():]
+            if LONG_QUOTE.match(rest):
+                flush()
+                blocks.append(quoted(rest, label.group(1)))
+                continue
+            bullets.append(f"- **{label.group(1)}:** {rest}")
+            continue
+        if bullets:
+            blocks.append("\n".join(bullets))
+            bullets.clear()
+        if LONG_QUOTE.match(sentence):
+            flush()
+            blocks.append(quoted(sentence))
+            continue
+        para.append(sentence)
+        if len(para) == 3:
+            blocks.append(" ".join(para))
+            para.clear()
+    flush()
+    blocks = [fmt.second_person(phone_plain(b)) for b in blocks]
+    # Drafts go out word for word: no second person, no id stripping.
+    blocks += ["**Draft, word for word:**\n\n" + draft for draft in drafts]
+    if link_lines:
+        blocks.append("**Open:** " + " · ".join(link_lines))
+    return "\n\n".join(b for b in blocks if b.strip())
 
 
 def report_lead(text: str, limit: int = 1400) -> str:
@@ -677,6 +813,9 @@ def feed_links(item: dict[str, Any]) -> list[dict[str, str]]:
         if not re.match(r"^(?:https?|obsidian)://", url) or url in seen:
             continue
         if label == "Open in Obsidian" and any(l["label"].startswith("Note") for l in out):
+            continue
+        if label == "Edit in Obsidian":
+            # Open plus Edit: on the phone the Edit link opens the same view as Open beside it.
             continue
         seen.add(url)
         out.append({"label": plain(label) or "Open", "url": url})
@@ -776,11 +915,15 @@ def collect() -> dict[str, Any]:
             # Folding writes nothing: `inbox.py reopen <task>:<q>` shows the task again for FINISHED_ASK_HOURS.
             # The clock runs from the latest ask or reopen of any open question. The card always shows the newest open
             # question: an answer reaches the worker's session, whose last question that is (code review pass 6).
+            # A decision the report still asks the owner for (inbox_closure.report_offers_pick) never folds by age
+            # or by its to-do: it stays until it is answered. Only a failed task's question keeps the 12-hour fold.
             reopened = [q for q in open_q if q.get("reopened_at")]
             shown_from = max(max(parse_time(q.get("asked_at")), parse_time(q.get("reopened_at"))) for q in open_q)
-            if (status == "deferred" or shown_from < at - timedelta(hours=FINISHED_ASK_HOURS)
+            still_asks = status in ("done", "cancelled") and inbox_closure.report_offers_pick(row)
+            if status == "deferred" or (not still_asks and (
+                    shown_from < at - timedelta(hours=FINISHED_ASK_HOURS)
                     or (status in ("done", "cancelled") and not reopened
-                        and inbox_closure.on_todo_list(str(row.get("id") or ""), todos))):
+                        and inbox_closure.on_todo_list(str(row.get("id") or ""), todos)))):
                 folded["finished_questions"] += len(open_q)
                 folded_tasks.add(str(row.get("id")))   # its failed/ruling card folds with it (code review pass 4)
                 continue
@@ -800,6 +943,7 @@ def collect() -> dict[str, Any]:
         items.append(item)
         asked_tasks.add(str(row.get("id")))
     rows = led.by_id
+    swiped = swipes()
     for raw in feed_needs_you():
         if str(raw.get("task_id") or "") in asked_tasks:
             continue
@@ -809,13 +953,18 @@ def collect() -> dict[str, Any]:
             continue
         if kind == "followup" and str(raw.get("waits_on") or "owner") not in ("owner", ""):
             continue
-        if kind == "followup" and inbox_closure.followup_closed(raw, led, actions, at, todos):
+        # A follow-up that is the owner's decision: an ask in Needs you until it is answered.
+        decision = kind == "followup" and inbox_closure.followup_decision(raw, at)
+        if decision and inbox_closure.decision_closed(raw, led, actions, todos, at):
+            folded["closed"] += 1
+            continue
+        if kind == "followup" and not decision and inbox_closure.followup_closed(raw, led, actions, at, todos):
             folded["closed"] += 1
             continue
         if kind in RULING_KINDS and inbox_closure.ruling_closed(raw, led, actions):
             folded["closed"] += 1
             continue
-        if parse_time(raw.get("updated_at")) < cutoff:
+        if not decision and parse_time(raw.get("updated_at")) < cutoff:
             folded["older"] += 1
             continue
         if kind == "draft":
@@ -829,17 +978,38 @@ def collect() -> dict[str, Any]:
         item = feed_item(raw, rows.get(str(raw.get("task_id") or "")))
         if item:
             item = finish_choices(item)
+        if item and decision:
+            mark_decision(item, raw, rows.get(str(raw.get("task_id") or "")))
+            if swipe_state(item["key"], swiped, at) == "dismissed":   # dismissed on the phone: gone on both lists
+                folded["closed"] += 1
+                continue
         if item and (item["options"] or item.get("actions")) and item["key"] not in answered:
             items.append(item)
+    # One card per report choice: a done report with an Options/Lean block is a ruling card now, so
+    # its "the owner picks a, b or c" Follow-up is the same choice and drops out.
+    ruled = {str(i.get("task_id") or "") for i in items if i.get("kind") in RULING_KINDS}
+    items = [i for i in items if not (i.get("decision") and i.get("kind") == "followup"
+                                      and str(i.get("task_id") or "") in ruled)]
     # CoS's own owner decisions (cos_decisions.py): rulings CoS raised with no worker question.
     try:
         import cos_decisions  # noqa: PLC0415
-        items += [finish_choices(i) for i in cos_decisions.open_items(led, folded, answered)]
+        mine = [finish_choices(i) for i in cos_decisions.open_items(led, folded, answered)]
+        # CoS restated a worker's decision as its own: one card, CoS's.
+        restated = {str(i.get("task_id") or "") for i in mine if i.get("task_id")}
+        items = [i for i in items if not ((i.get("decision") or i["key"].startswith("q:"))
+                                          and str(i.get("task_id") or "") in restated)]
+        items += mine
     except Exception as error:  # noqa: BLE001  the list still builds
         log(f"inbox: CoS decisions failed ({type(error).__name__})")
     # The owner's reminders (owner_reminders.py): a card per reminder that went out, with Done and
     # Snooze, first in the list because each is tied to a time.
-    for item in reminder_cards(at) + nudge_cards(at):
+    try:   # a dialog holding the CoS pane (cos_dialog.py): first, a tap answers it there
+        import cos_dialog  # noqa: PLC0415
+        dialog_cards = cos_dialog.inbox_items()
+    except Exception as error:  # noqa: BLE001  the list still builds
+        dialog_cards = []
+        log(f"inbox: CoS dialog card failed ({type(error).__name__})")
+    for item in dialog_cards + reminder_cards(at) + nudge_cards(at):
         if item["key"] not in answered:
             item.setdefault("section", "needs_you")
             item.setdefault("situation", fmt.sentences(plain(item.get("summary") or ""), 2))
@@ -858,7 +1028,8 @@ def collect() -> dict[str, Any]:
     order = {kind: i for i, kind in enumerate(ACTIONABLE_KINDS)}
     order["reminder"] = -1
     order["nudge"] = -1
-    items.sort(key=lambda i: (order.get(i["kind"], 9), -parse_time(i["at"]).timestamp()))
+    order["cos_dialog"] = -2
+    items.sort(key=lambda i: (order.get("ruling" if i.get("decision") else i["kind"], 9), -parse_time(i["at"]).timestamp()))
     # The decisions this list used to miss (inbox_more.py): CoS's own asks in chat, to-dos due
     # today, and worker questions that went with their default in the last day.
     try:
@@ -874,7 +1045,7 @@ def collect() -> dict[str, Any]:
             worker_labels += cos_decisions.option_labels()   # a chat ask CoS also added as a decision shows once
         except Exception:  # noqa: BLE001
             pass
-        items += inbox_more.cos_asks(at, worker_labels, skip)
+        items += inbox_more.cos_asks(at, worker_labels, skip, task_cards=task_cards(items))
         carded = {str(i.get("todo_id") or "") for i in items if i.get("todo_id")}
         busy = {str(i.get("workstream") or "") for i in items if i.get("workstream")}
         todos, older_todos = inbox_more.due_todos(at, carded, busy)
@@ -918,7 +1089,7 @@ def done_for_you(rows: dict[str, dict[str, Any]], asked: set[str], cutoff: datet
     """Finished worker reports to read. From the CoS Review feed's For review list: done tasks of the
     last LIVE_HOURS whose ledger row agrees on the workstream, newest first. A task that still asks something (its
     question, ruling or owner step is in Needs you) is left out here. The page server shows every workstream,
-    private ones included (Dec 11 ruling), masks secret values and bounds the section (inbox_server.bound_done)."""
+    private ones included, masks secret values and bounds the section (inbox_server.bound_done)."""
     feed = load_json(feed_file(), {})
     raws = [i for i in (feed.get("for_review") or []) if isinstance(i, dict)] if isinstance(feed, dict) else []
     out: list[dict[str, Any]] = []
@@ -1191,12 +1362,28 @@ def option_effect(item: dict[str, Any], option: dict[str, Any]) -> str:
     return "starts a worker to continue" if item.get("continues") else "goes to the running worker"
 
 
+def is_step(item: dict[str, Any]) -> bool:
+    """The owner's own step (folded unless asked for). A follow-up that is a decision is an ask."""
+    return item.get("kind") in STEP_KINDS and not item.get("decision")
+
+
+def mark_decision(item: dict[str, Any], raw: dict[str, Any], row: dict[str, Any] | None) -> None:
+    """A decision follow-up reads as a pick: "Personal Website needs a pick: Pick a, b or c ...", in Needs you."""
+    item["decision"] = True
+    title = decision_title(raw, row) or card_title(str(raw.get("summary") or ""))
+    name = str(item.get("workstream_name") or "switchboard")
+    item["summary"] = f"{name} {KIND_WORDS['ruling']}: {sentence_case(title)}"
+    item["section"] = "needs_you"
+    item["group"], item["group_title"] = "", ""
+
+
 def listed(data: dict[str, Any], with_steps: bool) -> list[dict[str, Any]]:
     """The numbered items: asks, then (only when asked for) the owner's follow-up steps. The phone-only groups stay off
     this list: CoS's own chat asks are CoS's to restate, due to-dos live on the to-do list, and
     questions that went with their default were already settled."""
-    return [i for i in data["items"] if (with_steps or i["kind"] not in STEP_KINDS)
-            and i.get("group") not in PHONE_ONLY_GROUPS]
+    items = [i for i in data["items"] if (with_steps or not is_step(i))
+             and (i.get("group") not in PHONE_ONLY_GROUPS or (i.get("group") == "cos" and i.get("waiting")))]
+    return [i for i in items if not is_step(i)] + [i for i in items if is_step(i)]
 
 
 PHONE_ONLY_GROUPS = {"cos", "todo", "defaulted"}
@@ -1218,12 +1405,12 @@ def needs_you(data: dict[str, Any]) -> list[dict[str, Any]]:
 
 def render_list(data: dict[str, Any], pt_label: str, with_steps: bool = False) -> str:
     items = listed(data, with_steps)
-    asks = [i for i in items if i["kind"] not in STEP_KINDS]
+    asks = [i for i in items if not is_step(i)]
     lines = [f"**Waiting on you: {len(asks)} live ask{'s' if len(asks) != 1 else ''}** ({pt_label})", ""]
     if not items:
         lines.append("Nothing is waiting on you right now.")
     for n, item in enumerate(items, 1):
-        if item["kind"] in STEP_KINDS and (n == 1 or items[n - 2]["kind"] not in STEP_KINDS):
+        if is_step(item) and (n == 1 or not is_step(items[n - 2])):
             lines += ["**Your follow-up steps** (also on your to-do list)", ""]
         lines.append(f"**{n}. {item['summary']}**")
         for opt in item["options"]:
@@ -1239,7 +1426,7 @@ def render_list(data: dict[str, Any], pt_label: str, with_steps: bool = False) -
         lines.append(f"  Context: {', '.join(context)}.")
         lines.append("")
     folded = folded_line(data["folded"])
-    steps = sum(1 for i in data["items"] if i["kind"] in STEP_KINDS)
+    steps = sum(1 for i in data["items"] if is_step(i))
     if steps and not with_steps:
         folded = ", ".join(x for x in (f"{steps} follow-up step{'s' if steps != 1 else ''} on your to-do list (say inbox steps)", folded) if x)
     if folded:
@@ -1313,13 +1500,47 @@ def record_sent(item: dict[str, Any], label: str, via: str) -> None:
     rows = [r for r in load_json(path, []) if isinstance(r, dict)
             and parse_time(r.get("at")) > now() - timedelta(hours=SNAPSHOT_MAX_HOURS)]
     rows.append({"at": iso(now()), "via": via, "workstream_name": item.get("workstream_name"), "label": label,
-                 "key": str(item.get("key") or "")})
+                 "key": str(item.get("key") or ""), "task_id": str(item.get("task_id") or ""),
+                 "options": len(item.get("options") or [])})
     write_json(path, rows[-20:])
     try:
         import inbox_cards  # noqa: PLC0415  who chose what, for the card's "You answered" line
         inbox_cards.record_choice(item, label, via)
     except Exception as error:  # noqa: BLE001  the answer went; the card falls back to the ledger's record
         log(f"{via} {item.get('key')} choice not recorded ({type(error).__name__})")
+
+
+def steered_tasks(since: datetime | None = None) -> dict[str, set[int]]:
+    """Tasks answered from a card in the last day (from `since` when given), with the option count of each card
+    answered: a CoS chat ask restating that card is the same choice."""
+    out: dict[str, set[int]] = {}
+    for r in load_json(state_dir() / SENT_FILE, []):
+        if not isinstance(r, dict) or not r.get("task_id") or not r.get("options"):
+            continue
+        when = parse_time(r.get("at"))
+        if when > now() - timedelta(hours=SNAPSHOT_MAX_HOURS) and (since is None or when >= since):
+            out.setdefault(str(r["task_id"]), set()).add(int(r["options"]))
+    return out
+
+
+def task_cards(items: list[dict[str, Any]]) -> dict[str, set[int]]:
+    """Option counts of the task cards open now or answered today, per task: CoS's chat restatement of one of them
+    is not raised as a second card."""
+    out = steered_tasks()
+    for item in items:
+        task = str(item.get("task_id") or "")
+        if task and item.get("kind") != "cos_ask" and len(item.get("options") or []) >= 2:
+            out.setdefault(task, set()).add(len(item["options"]))
+    return out
+
+
+def tells_cos(item: dict[str, Any]) -> bool:
+    """The answer's own delivery is already a message to CoS, with the full text: an ask CoS made in chat ("Re your
+    ask …") and a CoS decision with no task ("Ruling from the Inbox …"). The Inbox echo then shows it in the chat
+    only and never sends the [INBOX ANSWER] line as well, so each answer reaches CoS once."""
+    # A CoS dialog answer goes to the pane as keys; no [INBOX ANSWER] line carries pane text to CoS.
+    return item.get("kind") in ("cos_ask", "cos_dialog") or \
+        (str(item.get("key") or "").startswith("o:") and not item.get("task_id"))
 
 
 def sent_lately() -> list[str]:
@@ -1377,7 +1598,19 @@ def deliver(item: dict[str, Any], text: str, *, record_only: bool, via: str, lab
 
 
 def _deliver(item: dict[str, Any], text: str, *, record_only: bool, via: str) -> dict[str, Any]:
+    if item.get("kind") == "cos_dialog":   # a dialog in the CoS pane: the option is pressed there (cos_dialog.py)
+        import cos_dialog  # noqa: PLC0415
+        out = cos_dialog.deliver_item(item, text)
+        log(f"{via} {item['key']} -> CoS dialog {out.get('state')}")
+        return out
     if item.get("kind") == "cos_ask":   # an ask CoS made in chat: the answer goes to CoS as a message
+        # The same choice already went to its task from the task's own card: not sent again.
+        steered = steered_tasks(parse_time(item.get("at")))
+        count = int(item.get("option_count") or len(item.get("options") or []))
+        if any(count in steered.get(str(task), set()) for task in item.get("linked_tasks") or []):
+            mark_answered(str(item["key"]))
+            log(f"{via} {item['key']} -> already answered on its task card")
+            return {"ok": False, "state": "answered", "message": "already answered on the task's own card"}
         title = str(item.get("ask_title") or "")
         text = " ".join(str(text).split())[:2000]
         message = f'Re your ask "{title}" (from the Inbox): {re.sub(r"^Answer from the phone: ", "", text)}'
@@ -1429,7 +1662,9 @@ def _deliver(item: dict[str, Any], text: str, *, record_only: bool, via: str) ->
     # dispatch.py to let go of the pipe, which held the answer "sending" (hidden on both devices) and blocked every
     # code restart for as long as dispatch.py hung.
     import bounded_run  # noqa: PLC0415
-    status_run, proc = bounded_run.run_status(cmd, STEER_TIMEOUT_S, cwd=str(root()))
+    # This card closes itself, and the steer must not close the task's other cards.
+    status_run, proc = bounded_run.run_status(cmd, STEER_TIMEOUT_S, cwd=str(root()),
+                                              env={**os.environ, "SWITCHBOARD_STEER_SETTLE": "off"})
     if proc is None:
         why = "did not answer in 3 minutes" if status_run == "timeout" else "could not start"
         log(f"{via} {item['key']} failed: the steer {why}")
@@ -1755,6 +1990,68 @@ def command_reopen(args: argparse.Namespace) -> int:
     return 0 if changed == len(wanted) else 1
 
 
+SETTLE_REASON = "answered in CoS chat"
+# What a steer answers: a choice or a question. Never the owner's own follow-up step or a draft still to send, and
+# never a failed or stuck notice (code review).
+SETTLE_KINDS = {"ruling", "question", "go", "blocked"}
+
+
+def settle(*, task_id: str = "", keys: list[str] | tuple[str, ...] = (), reason: str = "",
+           items: list[dict[str, Any]] | None = None) -> list[str]:
+    """Close the Needs you cards the owner already answered in the CoS chat, so answered asks never linger. With
+    `task_id` (a CoS steer that relays the owner's answer to that task): the task's report rulings and questions
+    (`f:` cards other than the owner's own follow-up steps, which a steer does not do for them) and the CoS chat asks
+    linked to it. With `keys`: exactly those cards, any kind (CoS closing what the owner answered). Worker questions close
+    through the steer itself (inbox_closure.py). Records go where the owner's own answers go (inbox-answered.json, and
+    CoS Review actions for `f:` cards), so every surface agrees. Returns the keys closed."""
+    task_id = str(task_id or "").strip()
+    wanted = {str(k).strip() for k in keys if str(k).strip()}
+    if not task_id and not wanted:
+        return []
+    why = " ".join((reason or SETTLE_REASON).split())[:200]
+    if items is None:
+        items = collect()["items"]
+    done = answered_recently()
+    picked = []
+    for item in items:
+        key = str(item.get("key") or "")
+        if not key or key in done:
+            continue
+        if key in wanted:
+            picked.append(item)
+        elif task_id and key.startswith("f:") and item.get("task_id") == task_id and item.get("kind") in SETTLE_KINDS:
+            picked.append(item)
+        elif task_id and item.get("kind") == "cos_ask" and task_id in (item.get("linked_tasks") or []):
+            picked.append(item)
+    closed = []
+    feed = [(str(i["key"])[2:], "owner", why) for i in picked if str(i["key"]).startswith("f:")]
+    if feed and os.environ.get("INBOX_DRY_RUN") != "1":
+        try:
+            record_review(feed, rebuild=False)
+        except Exception as exc:  # noqa: BLE001  the Inbox still closes it; the CoS Review list catches up at its sweep
+            log(f"settle: CoS Review record failed ({type(exc).__name__})")
+    for item in picked:
+        mark_answered(str(item["key"]))
+        closed.append(str(item["key"]))
+    if closed:
+        log(f"settle: {len(closed)} card(s) closed, {why}" + (f" (task {task_id})" if task_id else ""))
+        if feed and os.environ.get("INBOX_DRY_RUN") != "1":
+            threading.Thread(target=_rebuild_feed_quietly, name="review-feed", daemon=True).start()
+    return closed
+
+
+def command_settle(args: argparse.Namespace) -> int:
+    """`inbox.py settle --task-id rt-x` (dispatch.py runs it after every CoS steer) or `inbox.py settle <key> ...`:
+    close the Needs you cards the owner answered in the CoS chat. Prints the keys closed."""
+    if not args.task_id and not args.keys:
+        print(json.dumps({"ok": False, "reason": "give card keys or --task-id"}))
+        return 2
+    closed = settle(task_id=args.task_id, keys=args.keys, reason=args.reason)
+    missing = [k for k in args.keys if k not in closed]
+    print(json.dumps({"ok": not missing, "closed": closed, "not_open": missing}, ensure_ascii=False))
+    return 0 if not missing else 1
+
+
 def command_close(args: argparse.Namespace) -> int:
     """`inbox.py close rt-x:q2 [...] --reason "<why>"`: CoS closes an open question on a finished task (done, failed,
     cancelled or deferred) that no longer needs the owner, with no steer and no continuation (a card can stay in Needs you after
@@ -1937,6 +2234,11 @@ def main(argv: list[str]) -> int:
     cl.add_argument("refs", nargs="+", help="task:question refs, as in rt-0123456789ab:q2")
     cl.add_argument("--reason", required=True, help="why it no longer needs the owner, kept on the question")
     cl.set_defaults(func=command_close)
+    st = sub.add_parser("settle", help="close Needs you cards the owner answered in the CoS chat")
+    st.add_argument("keys", nargs="*", help="card keys, as in c:0123456789abcdef or f:task:rt-0123456789ab")
+    st.add_argument("--task-id", default="", help="the task CoS steered with the owner's answer: its rulings and linked asks")
+    st.add_argument("--reason", default="", help="why, kept on the CoS Review record")
+    st.set_defaults(func=command_settle)
     decision = sub.add_parser("decision", help="CoS's own owner decisions in Needs you (add, close, list)")
     dsub = decision.add_subparsers(dest="action")
     add = dsub.add_parser("add", help="add a decision with options and a lean")

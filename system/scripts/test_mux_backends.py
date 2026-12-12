@@ -148,6 +148,33 @@ class WmuxAgentMessageTest(unittest.TestCase):
         self.assertIn("real text", self.h.run("read-screen", "--workspace", "workspace:1", "--lines", "20").stdout)
         self.assertEqual(json.loads(self.h.run("agent", "state", "workspace:1", "--json").stdout)["composer"], "claude-text")
 
+    def test_suggestion_is_found_when_blank_rows_under_the_prompt_are_left_out(self):
+        # wmux read-screen leaves out blank rows under the prompt, so the text can end
+        # above the pane's last row. The suggestion held the owner's phone messages as "unsent text" for 6 minutes.
+        from test_cmux_shim import load_shim
+        shim = load_shim().Shim
+        rule = "─" * 52
+        screen = "\n".join(["● Done.", "", rule, "> Switchboard notification reader, Google Home first", rule,
+                             "  ⏵⏵ auto mode on"])
+        # Six content lines on a 42-row pane: wmux keeps the screen's top row and leaves out the blank rows under the
+        # prompt, so the cursor row is the prompt's line (probed on a live pane: rows 42, prompt line 35, cursorY 35).
+        payload = {"rows": 42, "cursorX": 2, "cursorY": 3, "buffer": "alternate"}
+        self.assertEqual(shim.suggestion_line(screen, payload), 3)
+        self.assertNotIn("Switchboard notification", shim.hide_suggestion(screen, payload))
+        # The cursor after typed text is a draft.
+        self.assertIsNone(shim.suggestion_line(screen, {**payload, "cursorX": 40}))
+        # A cursor on another row is not this composer (code review: an unbounded row read a real draft as empty).
+        for row in (0, 5, 20, 35, 39):
+            self.assertIsNone(shim.suggestion_line(screen, {**payload, "cursorY": row}))
+        # A two-line draft is never a suggestion.
+        two = screen.replace(rule + "\n  ⏵⏵", "  second line\n" + rule + "\n  ⏵⏵")
+        self.assertIsNone(shim.suggestion_line(two, {**payload, "cursorY": 3}))
+        # Text longer than the pane (scrollback above it): counted from the bottom, a few trimmed rows allowed.
+        tall = "\n".join([f"old {n}" for n in range(50)]) + "\n" + screen
+        self.assertEqual(shim.suggestion_line(tall, {**payload, "cursorY": 39}), 53)
+        self.assertEqual(shim.suggestion_line(tall, {**payload, "cursorY": 36}), 53)
+        self.assertIsNone(shim.suggestion_line(tall, {**payload, "cursorY": 20}))
+
     def test_placeholder_hint_reads_as_empty(self):
         self.h.set_state(composer={"draft": "", "hint": 'Try "write a test for x.py"'}, agent=CLAUDE_IDLE)
         _, reply = self.h.message("workspace:1", "hi")

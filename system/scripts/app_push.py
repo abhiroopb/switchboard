@@ -102,6 +102,12 @@ def message_for(kind: str, held: int = 0, workstream: str = "", summary: str = "
         if held:
             body += f"\n({int(held)} waiting)"
         return {"title": "CoS is waiting on a prompt", "body": body, "priority": "high"}
+    if kind == "cos-draft":   # phone_console._note_held: a phone message waits behind unsent text
+        body = ("The CoS box on the laptop has unsent text, so nothing is typed over it. Send or clear it at the "
+                "laptop, or over remote access, and yours goes in after it.")
+        if held > 1:
+            body += f"\n({int(held)} messages waiting)"
+        return {"title": "Your message to CoS is waiting", "body": body, "priority": "high"}
     if kind == "push-broken":   # cos_phone_push.hook_health: CoS callbacks are no longer pushing
         return {"title": "Phone alerts may be missing", "body": summary or "CoS alerts stopped reaching the push "
                 "check. Needs you in Switchboard still lists every open ask.", "priority": "high"}
@@ -244,6 +250,23 @@ def add_reminder(title: str, body: str, root: Path | None = None) -> dict[str, A
         return {"result": "error", "error": type(exc).__name__}
 
 
+def add_cos_dialog(question: str, options: list[str], root: Path | None = None) -> dict[str, Any]:
+    """A dialog holds the CoS pane (cos_dialog.py). The question and its options, high priority, at
+    once (CoS can do nothing until it is answered). A tap opens the app; the CoS tab and the Inbox carry the buttons.
+    Never raises."""
+    root = repo_root(root)
+    if not enabled(root):
+        return {"result": "off"}
+    try:
+        choices = " · ".join(" ".join(str(o).split())[:40] for o in options[:4])
+        msg = {"title": "CoS is waiting on a choice",
+               "body": (" ".join(str(question).split())[:240] + ("\n" + choices if choices else ""))[:400],
+               "priority": "high"}
+        return _append(root, "cos-dialog", msg)
+    except Exception as exc:
+        return {"result": "error", "error": type(exc).__name__}
+
+
 def add_nudge(title: str, body: str, priority: str = "high", root: Path | None = None) -> dict[str, Any]:
     """One proactive nudge (nudges.py). nudges.py has already made the text safe (a sensitive nudge
     arrives as "💡 A nudge is waiting"). A tap opens the Inbox, where the nudge's card has its answers. Never raises."""
@@ -258,7 +281,20 @@ def add_nudge(title: str, body: str, priority: str = "high", root: Path | None =
         return {"result": "error", "error": type(exc).__name__}
 
 
+def _sandbox_live(root: Path) -> bool:
+    """A test run (SWITCHBOARD_TEST_SANDBOX=1) that names no push root of its own would write the live push file: a
+    worktree's .state links to main's, so test runs from other workers could send real pushes to the owner's phone."""
+    if os.environ.get("SWITCHBOARD_TEST_SANDBOX") != "1" or os.environ.get("SWITCHBOARD_APP_PUSH_ROOT"):
+        return False
+    try:
+        return Path(root).resolve() == repo_root(None).resolve()
+    except OSError:
+        return True
+
+
 def _append(root: Path, kind: str, msg: dict[str, str]) -> dict[str, Any]:
+    if _sandbox_live(root):
+        return {"result": "sandbox"}
     path = events_path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
     with _FileLock(path):

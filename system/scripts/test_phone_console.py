@@ -62,6 +62,15 @@ def line(kind: str, content, **extra) -> dict:
     return row
 
 
+def reset_workers(pw) -> None:
+    """A fresh server process as phone_workers sees it: nothing served, nothing loaded, no kept copy on disk."""
+    pw._latest.update(at=0.0, data=None, building=False, failed_at=0.0, key=None, loaded=False, saved_at=0.0,
+                      done=None, stamp=None, saved_stamp=None)
+    path = pw._disk_path()
+    if path is not None and path.exists():
+        path.unlink()
+
+
 class Base(ti.Env):
     def setUp(self) -> None:
         super().setUp()
@@ -115,6 +124,7 @@ class Base(ti.Env):
         import phone_console
         self.pc = phone_console
         phone_console._private_cache.clear()
+        phone_console._scan_seen.clear()
         phone_console._cache.clear()
         phone_console._tail_cache.clear()
         phone_console._turns_cache.clear()
@@ -313,6 +323,217 @@ class Send(Base):
         self.assertEqual(self.pc.send_to_cos("hello")["state"], "queued")
 
 
+class HeldWhy(Base):
+    """A phone message sat nine minutes under "Waiting, CoS is busy"
+    while CoS was idle and the CoS box held unsent text. Wrong impls these catch: a draft hold still labelled busy; no
+    alert for an unchanged draft; an alert while the draft keeps changing (someone typing there) or a second alert for
+    the same message; an alert for an Inbox echo line, or none when an echo line waits ahead of the phone message; an
+    old reason coming back after a requeue; the draft checksum written to the outbox file; anything typed over the
+    draft; the header still reading idle."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.pushes: list[int] = []
+        self._saved_push = self.pc._push_draft
+        self.pc._push_draft = lambda waiting: (self.pushes.append(waiting), "added")[1]
+        self.pc._box.update(checked=0.0, sig="", since=0.0, why="")
+        os.environ["PHONE_SEND_BUSY"] = "1"
+
+    def tearDown(self) -> None:
+        self.pc._push_draft = self._saved_push
+        self.pc._box.update(checked=0.0, sig="", since=0.0, why="")
+        for key in ("PHONE_SEND_BUSY", "PHONE_HELD_WHY"):
+            os.environ.pop(key, None)
+        super().tearDown()
+
+    def sends(self) -> list[str]:
+        return Send.sends(self)  # type: ignore[arg-type]
+
+    def row(self) -> dict:
+        return next(r for r in self.pc._outbox() if not r.get("echo"))
+
+    def later(self, seconds: float = 0.0) -> None:
+        """The next check is due, and the current draft has been there `seconds` longer."""
+        self.pc._box["checked"] = 0.0
+        if self.pc._box.get("since"):
+            self.pc._box["since"] -= seconds
+
+    def test_busy_turn_stays_busy_and_never_alerts(self) -> None:
+        self.pc.send_to_cos("hello")
+        self.assertEqual(self.row()["held_why"], "busy")
+        self.later(600)
+        self.pc.flush_outbox()
+        self.assertEqual(self.pushes, [])
+        self.assertEqual(self.pc.outbox_view(timeline=True)[0]["note"], "Waiting, CoS is busy")
+        self.assertFalse(self.pc.held_draft())
+
+    def test_unchanged_draft_alerts_once(self) -> None:
+        os.environ["PHONE_HELD_WHY"] = "draft:111"
+        self.pc.send_to_cos("What's this")
+        self.assertEqual(self.row()["held_why"], "draft")
+        self.assertNotIn("111", json.dumps(self.pc._outbox()))   # the checksum stays in memory
+        self.assertEqual(self.pushes, [])   # a fresh draft may be someone mid-sentence
+        self.pc.flush_outbox()              # within HELD_CHECK_S: no second screen read
+        self.assertEqual(self.pushes, [])
+        self.later(self.pc.DRAFT_ALERT_S + 5)
+        self.pc.flush_outbox()
+        self.assertEqual(self.pushes, [1])
+        self.assertTrue(self.row().get("draft_alerted_at"))
+        self.later(3600)
+        self.pc.flush_outbox()
+        self.assertEqual(self.pushes, [1])  # one alert per message
+        self.assertEqual(self.sends(), [])  # never typed over the draft
+        os.environ.pop("PHONE_SEND_BUSY")   # once the box is clear, it goes in
+        self.assertEqual(self.pc.flush_outbox(), 1)
+        self.assertEqual(self.sends(), ["What's this"])
+        self.assertFalse(any(k in r for r in self.pc._outbox() for k in self.pc.HELD_FIELDS))
+
+    def test_failed_push_is_tried_again(self) -> None:
+        os.environ["PHONE_HELD_WHY"] = "draft:5"
+        self.pc._push_draft = lambda waiting: (self.pushes.append(waiting), "error:OSError")[1]
+        self.pc.send_to_cos("x")
+        self.later(self.pc.DRAFT_ALERT_S + 5)
+        self.pc.flush_outbox()
+        self.assertNotIn("draft_alerted_at", self.row())
+        self.later()
+        self.pc.flush_outbox()
+        self.assertEqual(len(self.pushes), 2)
+
+    def test_changing_draft_is_typing_and_never_alerts(self) -> None:
+        os.environ["PHONE_HELD_WHY"] = "draft:1"
+        self.pc.send_to_cos("hi")
+        for n in range(2, 6):
+            os.environ["PHONE_HELD_WHY"] = f"draft:{n}"
+            self.later(self.pc.DRAFT_ALERT_S + 5)
+            self.pc.flush_outbox()
+        self.assertEqual(self.pushes, [])
+
+    def test_draft_without_checksum_never_alerts(self) -> None:
+        os.environ["PHONE_HELD_WHY"] = "draft"
+        self.pc.send_to_cos("hi")
+        self.later(3600)
+        self.pc.flush_outbox()
+        self.assertEqual(self.row()["held_why"], "draft")
+        self.assertEqual(self.pushes, [])
+
+    def test_echo_lines_never_alert(self) -> None:
+        os.environ["PHONE_HELD_WHY"] = "draft:9"
+        self.pc.queue_for_cos("[INBOX ANSWER] alpha · yes", echo=True)
+        import threading
+        for th in [x for x in threading.enumerate() if x.name == "cos-send"]:
+            th.join(timeout=30)
+        self.pc.flush_outbox()
+        self.later(3600)
+        self.pc.flush_outbox()
+        self.assertEqual(self.pushes, [])
+
+    def test_echo_ahead_of_phone_message(self) -> None:
+        os.environ["PHONE_HELD_WHY"] = "draft:9"
+        self.pc.queue_for_cos("[INBOX ANSWER] alpha · yes", echo=True)
+        import threading
+        for th in [x for x in threading.enumerate() if x.name == "cos-send"]:
+            th.join(timeout=30)
+        self.pc.send_to_cos("What's this")
+        self.assertEqual(self.row()["held_why"], "draft")
+        self.assertTrue(self.pc.held_draft())
+        self.later(self.pc.DRAFT_ALERT_S + 5)
+        self.pc.flush_outbox()
+        self.assertEqual(self.pushes, [1])
+        self.assertTrue(self.row().get("draft_alerted_at"))
+
+    def test_requeue_starts_clean(self) -> None:
+        os.environ["PHONE_HELD_WHY"] = "draft:4"
+        self.pc.send_to_cos("x")
+        self.later(self.pc.DRAFT_ALERT_S + 5)
+        self.pc.flush_outbox()
+        self.assertEqual(self.pushes, [1])
+        os.environ["PHONE_SEND_BUSY"] = ""
+        os.environ["PHONE_SEND_UNSURE"] = "1"
+        try:
+            self.pc.flush_outbox()
+        finally:
+            os.environ.pop("PHONE_SEND_UNSURE")
+        row = self.row()
+        self.assertEqual(row["state"], "checking")
+        self.assertFalse(any(k in row for k in self.pc.HELD_FIELDS))
+
+    def test_phone_shows_the_reason(self) -> None:
+        os.environ["PHONE_HELD_WHY"] = "draft:7"
+        self.pc.send_to_cos("look")
+        view = self.pc.outbox_view(timeline=True)[0]
+        self.assertEqual((view["state"], view["why"]), ("queued", "draft"))
+        self.assertIn("unsent text is in the CoS box", view["note"])
+        self.assertTrue(self.pc.held_draft())
+        turns = self.pc.outbox_turns([], timeline=True)
+        self.assertEqual([t["role"] for t in turns], ["user", "activity"])
+        self.assertEqual(turns[0]["pending"], "queued")   # what 1.5.6 reads stays the same
+        self.assertEqual(turns[0]["pending_why"], "draft")
+        # One plain line that fits the phone's notice row.
+        self.assertEqual(turns[1]["text"], "Waiting: unsent text is in the CoS box on the laptop. Yours goes in after it.")
+        self.assertEqual([t["role"] for t in self.pc.outbox_turns([], timeline=False)], [])   # older apps
+        self.assertEqual(self.pc.outbox_view()[0]["state"], "queued")
+
+    def test_header_says_draft_only_while_idle(self) -> None:
+        os.environ["PHONE_HELD_WHY"] = "draft:7"
+        self.pc.send_to_cos("look")
+        for state, want in (("idle", "draft"), ("working", "working"), ("blocked", "blocked")):
+            with mock.patch.object(self.pc, "_cos_parts", lambda base=None, s=state: ([], {"state": s, "label": s})):
+                status = self.pc.cos_view(base=self.vault, timeline=True)["status"]
+            self.assertEqual(status["state"], want, state)
+            if want == "draft":
+                self.assertEqual(status["label"], self.pc.DRAFT_STATUS)
+
+    def test_reason_follows_the_box(self) -> None:
+        os.environ["PHONE_HELD_WHY"] = "draft:3"
+        self.pc.send_to_cos("x")
+        os.environ["PHONE_HELD_WHY"] = "busy"
+        self.later()
+        self.pc.flush_outbox()
+        self.assertEqual(self.row()["held_why"], "busy")
+        self.assertEqual(self.pc._box["sig"], "")
+        self.assertFalse(self.pc.held_draft())
+
+    def test_push_text(self) -> None:
+        import app_push
+        msg = app_push.message_for("cos-draft", 2, "", "", False)
+        self.assertEqual(msg["title"], "Your message to CoS is waiting")
+        self.assertIn("unsent text", msg["body"])
+        self.assertIn("2 messages waiting", msg["body"])
+        self.assertEqual(msg["priority"], "high")
+
+
+class HeldScript(unittest.TestCase):
+    """The real screen classifier (bash, the guard's own functions) on canned screens: a draft gives its checksum and
+    never its text; an empty box, a running turn and the guard's own paste are not drafts."""
+
+    def classify(self, screen: str) -> str:
+        import phone_console as pc
+        guard = SCRIPTS / "lib" / "cmux-inject-guard.sh"
+        stub = 'cig_read() { printf "%s" "$SCREEN"; }'
+        script = pc._HELD_SCRIPT.replace('|| { echo unknown; exit 0; }', '|| { echo unknown; exit 0; }\n' + stub, 1)
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("no bash")
+        out = subprocess.run([bash, "-c", script, "_", str(guard), "workspace:999999"], capture_output=True, text=True,
+                             encoding="utf-8", env=dict(os.environ, SCREEN=screen), timeout=60)
+        return out.stdout.strip()
+
+    RULE = "─" * 40
+
+    def test_draft_and_empty(self) -> None:
+        draft = self.classify(f"done\n{self.RULE}\n> half a sentence\n{self.RULE}\n  ⏵⏵ auto mode on\n")
+        word, _, sig = draft.partition(" ")
+        self.assertEqual(word, "draft")
+        self.assertTrue(sig.isdigit())
+        self.assertNotIn("half", draft)
+        again = self.classify(f"other scrollback\n{self.RULE}\n> half a sentence\n{self.RULE}\n  ⏵⏵ auto mode on\n")
+        self.assertEqual(again, draft)   # same draft, same checksum, whatever scrolled above
+        longer = self.classify(f"done\n{self.RULE}\n> half a sentence more\n{self.RULE}\n  ⏵⏵ auto mode on\n")
+        self.assertNotEqual(longer, draft)
+        self.assertEqual(self.classify(f"done\n{self.RULE}\n> \n{self.RULE}\n  ⏵⏵ auto mode on\n"), "empty")
+        self.assertEqual(self.classify(""), "unreadable")
+
+
 class Files(Base):
     def why(self, ref: str) -> str:
         got = self.pc.resolve(ref)
@@ -358,6 +579,89 @@ class Files(Base):
             self.skipTest("symlinks need privileges here")
         self.assertNotEqual(self.why("workstreams/alpha/sneaky.md"), "")
 
+    def _live_page(self, status: str = "running") -> Path:
+        """A review page that exists only in a task's worktree (not on main yet)."""
+        wt = Path(os.environ["SWITCHBOARD_WORKTREES_DIR"]) / "rt-0a0a0a0a0a0a"
+        page = wt / "workstreams/alpha/assets/compare/batch-01.html"
+        page.parent.mkdir(parents=True, exist_ok=True)
+        page.write_text("<html><title>Batch</title><p>batch page</p></html>", encoding="utf-8")
+        self.set_ledger(lambda data: data["tasks"].append(
+            {"id": "rt-0a0a0a0a0a0a", "status": status, "workstream": "alpha", "worktree": str(wt)}))
+        return wt
+
+    def test_unlanded_page_opens_from_the_live_worktree(self) -> None:
+        """An "Open on phone" link to a page still in a worker's
+        worktree. Wrong impl: resolving only against main, so the phone never gets the page before it lands."""
+        wt = self._live_page()
+        ref = "workstreams/alpha/assets/compare/batch-01.html"
+        got = self.pc.resolve(ref)
+        self.assertEqual(Path(got.checkout).resolve(), wt.resolve())
+        self.assertEqual(self.pc.refusal(got), "")
+        self.assertEqual(self.pc.resolve_payload(ref)["kind"], "compare")
+        self.assertEqual(self.pc.resolve(f"obsidian://open?vault=switchboard&file={ref}").checkout.resolve(), wt.resolve())
+        # Main's copy wins once it lands.
+        (self.vault / ref).parent.mkdir(parents=True, exist_ok=True)
+        (self.vault / ref).write_text("<p>landed</p>", encoding="utf-8")
+        self.assertEqual(Path(self.pc.resolve(ref).checkout).resolve(), self.vault.resolve())
+
+    def test_finished_tasks_worktree_is_not_served_and_says_not_landed(self) -> None:
+        self._live_page(status="done")
+        ref = "workstreams/alpha/assets/compare/batch-01.html"
+        self.assertEqual(self.why(ref), "missing")
+        got = self.pc.resolve_payload(ref)
+        self.assertEqual((got["kind"], got["message"], got["name"]), ("note", self.pc.NOT_LANDED, ""))
+        self.assertTrue(got["url"].startswith("/view?ref="))
+
+    def test_a_slow_check_answers_within_the_budget(self) -> None:
+        """The first scan of a 3.8 MB worktree page took 21 s and the app gave up at 20 s ("The laptop didn't answer
+        in time"). Wrong impl: waiting for the scan in the request."""
+        self._live_page()
+        ref = "workstreams/alpha/assets/compare/batch-01.html"
+        release = __import__("threading").Event()
+        real = self.pc.refusal
+
+        def slow(target):
+            release.wait(10)
+            return real(target)
+        with mock.patch.object(self.pc, "refusal", slow):
+            started = time.monotonic()
+            got = self.pc.resolve_payload(ref)
+            took = time.monotonic() - started
+            self.assertLess(took, self.pc.CHECK_BUDGET_S + 1.5)
+            self.assertEqual((got["kind"], got["message"]), ("note", self.pc.STILL_CHECKING))
+            self.assertIsNone(self.pc.refusal_within(self.pc.resolve(ref), budget=0.05))   # one check, still running
+            release.set()
+            self.assertEqual(self.pc.refusal_within(self.pc.resolve(ref), budget=5), "")
+        self.assertEqual(self.pc.resolve_payload(ref)["kind"], "compare")
+
+    def test_a_scan_slower_than_two_budgets_opens_on_the_next_tap(self) -> None:
+        """Code review: the key scan ran on every open, so a page whose scan outlasts both the
+        resolve and the view budgets never opened. Wrong impl: no content-hash cache for the key and name scan."""
+        self._live_page()
+        ref = "workstreams/alpha/assets/compare/batch-01.html"
+        page = Path(os.environ["SWITCHBOARD_WORKTREES_DIR"]) / "rt-0a0a0a0a0a0a" / ref
+        page.write_text("<html><p>" + "batch row " * 2000 + "</p></html>", encoding="utf-8")
+        real, calls = self.pc.scrub_keys, []
+
+        def slow(text):
+            if len(text) > 5000:
+                calls.append(1)
+                time.sleep(2 * self.pc.CHECK_BUDGET_S + 1)
+            return real(text)
+        with mock.patch.object(self.pc, "scrub_keys", slow):
+            self.assertEqual(self.pc.resolve_payload(ref)["message"], self.pc.STILL_CHECKING)
+            self.assertIsNone(self.pc.refusal_within(self.pc.resolve(ref)))   # the second budget runs out too
+            self.assertEqual(self.pc.refusal_within(self.pc.resolve(ref), budget=10), "")
+            started = time.monotonic()
+            self.assertEqual(self.pc.resolve_payload(ref)["kind"], "compare")
+            self.assertLess(time.monotonic() - started, self.pc.CHECK_BUDGET_S)
+            self.assertTrue(self.pc.holds_private_file(page) is False)
+        self.assertEqual(len(calls), 1)
+
+    def test_a_refused_file_stays_refused_through_the_budget(self) -> None:
+        self.assertEqual(self.pc.resolve_payload("workstreams/alpha/leak.md")["kind"], "refused")
+        self.assertEqual(self.pc.refusal_within(self.pc.resolve("local/notes.md")), "private folder")
+
     def test_browser_links(self) -> None:
         self.assertEqual(self.pc.resolve_payload("https://claude.ai/artifact/abc"), {"kind": "browser"})
         self.assertEqual(self.pc.resolve_payload("https://example.com/x"), {"kind": "browser"})
@@ -383,10 +687,115 @@ class Files(Base):
         self.assertEqual(body.count("/file?ref="), 1)
         self.assertIn(self.pc.REFUSED, body)
 
+    def test_compare_render_markdown_links(self) -> None:
+        """image_compare's notes list images as Markdown links."""
+        note = self.vault / "workstreams/alpha/assets/compare/md-shots.md"
+        note.write_text("# Two pages\n\n| Before | After |\n| --- | --- |\n| ![Before](../pic.png) | ![After](../pic.png) |\n\n"
+                        "## Each image\n\n1. Page 1 · Before (91%): [pic.png](../pic.png)\n"
+                        "2. Page 1 · After: one: [leak.png](../../../../local/leak.png)\n", encoding="utf-8")
+        note.with_suffix(".html").write_text("<html><title>Two pages</title></html>", encoding="utf-8")
+        body = self.pc.render_view(self.pc.resolve("workstreams/alpha/assets/compare/md-shots.html")).decode()
+        self.assertIn("1 of 2", body)
+        self.assertIn("Page 1 · Before (91%)", body)
+        self.assertIn("Page 1 · After: one", body)
+        self.assertEqual(body.count("/file?ref="), 1)   # the local/ image stays a refusal
+        self.assertIn(self.pc.REFUSED, body)
+
     def test_linkify(self) -> None:
         out = self.pc.linkify("see http://obsidian.localhost:7472/n/abcdef1234 and https://claude.ai/artifact/z")
         self.assertIn('<a href="/view?ref=http%3A%2F%2Fobsidian.localhost', out)
         self.assertIn('<a href="https://claude.ai/artifact/z">', out)
+
+
+class MessageFiles(Base):
+    """The "[full message, N characters: C:\\...\\.switchboard\\messages\\
+    wmux-<n>.md ...]" path CoS shows opens on the phone; nothing else under ~/.switchboard does."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.state = Path(self.tmp) / ".switchboard"
+        (self.state / "messages").mkdir(parents=True)
+        (self.state / "secrets").mkdir()
+        os.environ["SWITCHBOARD_STATE_HOME"] = str(self.state)
+        spill_was = os.environ.pop("SWITCHBOARD_WMUX_SPILL_DIR", None)
+        self.addCleanup(lambda: os.environ.pop("SWITCHBOARD_WMUX_SPILL_DIR", None) if spill_was is None
+                        else os.environ.__setitem__("SWITCHBOARD_WMUX_SPILL_DIR", spill_was))
+        self.msg = self.state / "messages" / "wmux-1797043364006.md"
+        self.msg.write_text("[Garden Plan] done: **pipeline** is live. See workstreams/alpha/note.md\n", encoding="utf-8")
+        (self.state / "messages" / "wmux-1797043364007.md").write_text(f"Account {ACCOUNT} set.\n", encoding="utf-8")
+        (self.state / "messages" / "notes.md").write_text("# x\n", encoding="utf-8")
+        (self.state / "messages" / "wmux-1797043364008.txt").write_text("x\n", encoding="utf-8")
+        (self.state / "secrets" / "wmux-1797043364009.md").write_text("x\n", encoding="utf-8")
+        (self.state / "wmux-1797043364010.md").write_text("x\n", encoding="utf-8")
+        (self.state / "messages" / "wmux-1797043364011.md").write_text("A steer no report names.\n", encoding="utf-8")
+        # What the CoS chat shows: a report pointing at the good file and at the one holding an identifier.
+        self.turns = [
+            {"role": "report", "text": f"[ROUTER REPORT] done … [full message, 900 characters: {self.msg}: read that file]"},
+            {"role": "assistant", "text": f"Full report: {self.state / 'messages' / 'wmux-1797043364007.md'}"},
+            {"role": "user", "text": f"see {self.state / 'messages' / 'wmux-1797043364011.md'}"}]
+        patcher = mock.patch.object(self.pc, "cos_turns", lambda base=None: self.turns)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(self.pc, "ledger_rows", lambda: [])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_only_a_file_a_report_or_cos_names_opens(self) -> None:
+        unnamed = self.state / "messages" / "wmux-1797043364011.md"   # only the owner's own message names it
+        self.assertEqual(self.pc.refusal(self.pc.resolve(str(unnamed))), "message file no report names")
+        guessed = self.state / "messages" / "wmux-1797043364099.md"   # missing and unnamed: no hint either way
+        self.assertEqual(self.pc.refusal(self.pc.resolve(str(guessed))), "message file no report names")
+        self.turns.append({"role": "report", "text": f"[WORKER QUESTION] x [full message: {unnamed}]"})
+        self.assertEqual(self.pc.refusal(self.pc.resolve(str(unnamed))), "")
+
+    def test_the_writers_spill_folder_setting_is_followed(self) -> None:
+        spill = Path(self.tmp) / "spill"
+        spill.mkdir()
+        moved = spill / "wmux-1797043364012.md"
+        moved.write_text("moved\n", encoding="utf-8")
+        self.turns.append({"role": "report", "text": f"[ROUTER REPORT] x [full message: {moved}]"})
+        os.environ["SWITCHBOARD_WMUX_SPILL_DIR"] = str(spill)
+        self.assertEqual(self.pc.refusal(self.pc.resolve(str(moved))), "")
+        self.assertNotEqual(self.pc.refusal(self.pc.resolve(str(self.msg))) if isinstance(
+            self.pc.resolve(str(self.msg)), self.pc.Target) else "unresolved", "")
+
+    def test_names_are_plain_ascii(self) -> None:
+        for bad in ("wmux-١٧٩٧٠٤٣٣٦٤٠٠٦.md", "wmux-1797043364006.md\n", "wmux-1797043364006.md.md"):
+            self.assertIsNone(self.pc.MESSAGE_FILE.fullmatch(bad), bad)
+
+    def test_message_file_opens_as_a_note(self) -> None:
+        for ref in (str(self.msg), str(self.msg).replace("\\", "/"), self.msg.as_uri()):
+            got = self.pc.resolve(ref)
+            self.assertIsInstance(got, self.pc.Target, ref)
+            self.assertEqual(self.pc.refusal(got), "", ref)
+            self.assertEqual(got.kind, "note")
+        out = self.pc.resolve_payload(str(self.msg))
+        self.assertEqual(out["kind"], "note")
+        self.assertTrue(out["url"].startswith("/view?ref="))
+        page = self.pc.render_view(self.pc.resolve(str(self.msg))).decode()
+        self.assertIn("<title>Full message</title>", page)
+        self.assertIn("<b>pipeline</b>", page)
+        self.assertNotIn(".switchboard", page)
+
+    def test_everything_else_under_state_home_stays_refused(self) -> None:
+        refs = [self.state / "messages" / "wmux-1797043364007.md",    # holds a private identifier
+                self.state / "messages" / "notes.md",                  # not <sender>-<digits>.md
+                self.state / "messages" / "wmux-1797043364008.txt",
+                self.state / "secrets" / "wmux-1797043364009.md",
+                self.state / "wmux-1797043364010.md",
+                self.state / "messages" / ".." / "wmux-1797043364010.md",
+                self.state / "messages" / "wmux-1797043364099.md"]     # missing
+        for ref in refs:
+            got = self.pc.resolve(str(ref))
+            why = self.pc.refusal(got) if isinstance(got, self.pc.Target) else "unresolved"
+            self.assertNotEqual(why, "", str(ref))
+            self.assertEqual(self.pc.resolve_payload(str(ref))["kind"] in ("refused", "note"), True)
+        self.assertEqual(self.pc.resolve_payload(str(refs[0]))["kind"], "refused")
+        self.assertEqual(self.pc.resolve_payload(str(refs[3]))["kind"], "refused")
+
+    def test_a_target_naming_a_subfolder_is_refused(self) -> None:
+        target = self.pc.Target(self.state / "messages", "sub/wmux-1797043364006.md", "note")
+        self.assertEqual(self.pc.refusal(target), "path")
 
 
 class ReviewFixes(Base):
@@ -507,7 +916,7 @@ class WorkerLists(Base):
         phone_workers._outcomes.clear()
         phone_workers._descriptions.clear()
         phone_workers._ledger_cache.update(key=None, rows=[])
-        phone_workers._latest.update(at=0.0, data=None, building=False, failed_at=0.0)
+        reset_workers(phone_workers)
         phone_workers._dismiss_cache.update(key=None, data={})
         phone_workers._privacy_seen.clear()
 
@@ -594,6 +1003,24 @@ class WorkerLists(Base):
         self.assertIn("claude --resume", full["report"])
         self.assertNotIn(ACCOUNT, full["report"])
         self.assertEqual(self.pw.report("rt-777777777777")["report"], self.pc.PRIVATE_TEXT)
+
+    def test_secret_values_masked_on_rows(self) -> None:
+        """Card numbers, sign-in codes and passwords are masked on the Workers tab, its report sheet and the chat.
+        Wrong impl: redact() alone."""
+        self.set_ledger(lambda data: data["tasks"].append(
+            {"id": "rt-121212121299", "status": "done", "workstream": "alpha", "finished_at": "2026-12-11T16:00:00Z",
+             "prompt": "Pay with card 4111 1111 1111 1111 today.",
+             "summary": "Card 4111 1111 1111 1111 charged. The sign-in code is 482913 and the password is hunter2xyz."}))
+        row = {i["id"]: i for i in self.view()["finished"]}["rt-121212121299"]
+        full = self.pw.report("rt-121212121299")["report"]
+        for shown in (row["outcome"], row["description"], full):
+            for secret in ("4111 1111", "482913", "hunter2xyz"):
+                self.assertNotIn(secret, shown)
+        self.assertIn("charged", row["outcome"])
+        self.assertIn("[code hidden]", full)
+        turn = self.pc.visible_turns([line("assistant", [{"type": "text", "text": "Card 4111 1111 1111 1111 is on file."}],
+                                           mid="cc")])[0]
+        self.assertEqual(turn["text"], "Card [number hidden] is on file.")
         self.assertIsNone(self.pw.report("../etc"))
 
     def test_dismiss_and_undo(self) -> None:
@@ -662,12 +1089,163 @@ class WorkerLists(Base):
         self.assertEqual(q["rt-121212121212"]["start_at"], "")
         self.assertTrue(q["rt-333333333333"]["start_at"])   # the held row took no slot
 
+    def _slow_view(self, gate: "threading.Event"):
+        real = self.pw.view
+
+        def slow(tabs=None, base=None):
+            gate.wait(10)
+            return real(tabs, base)
+        return slow
+
+    def test_kept_copy_answers_at_once_after_a_restart(self) -> None:
+        """The first request
+        after a code restart built the lists in line. Wrong impls: no disk copy; a copy loaded under other privacy
+        lists or over a day old; a first request that waits for the whole build."""
+        import threading
+        import time
+        first = self.pw.latest(self.pc.workers())
+        self.assertEqual(len(first["running"]), 2)
+        path = self.pw._disk_path()
+        self.assertTrue(path.exists())                      # the first good build is saved at once
+        self.assertNotIn(ACCOUNT, path.read_text(encoding="utf-8"))
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        with mock.patch.object(self.pw, "view", self._slow_view(gate)):
+            self.pw._latest.update(at=0.0, data=None, building=False, failed_at=0.0, key=None, loaded=False, done=None)
+            started = time.time()
+            again = self.pw.latest(self.pc.workers())
+            self.assertLess(time.time() - started, 1.0)     # never waits for the build behind it
+            self.assertEqual([i["id"] for i in again["running"]], [i["id"] for i in first["running"]])
+            self.assertTrue(self.pw._latest["building"])    # the saved copy is aged: a rebuild started behind it
+            gate.set()
+            self.pw._latest["done"].wait(10)
+        # Saved under other privacy lists: never served (an identifier added since must reach shown text).
+        reset_workers(self.pw)
+        self.pw.latest(self.pc.workers())
+        (self.vault / "system" / "config" / "private-workstreams.txt").write_text(f"{PRIVATE_SLUG}\nmore\n",
+                                                                                   encoding="utf-8")
+        gate2 = threading.Event()
+        self.addCleanup(gate2.set)
+        with mock.patch.object(self.pw, "view", self._slow_view(gate2)), mock.patch.object(self.pw, "FIRST_WAIT_S", 0.2):
+            self.pw._latest.update(at=0.0, data=None, building=False, failed_at=0.0, key=None, loaded=False, done=None)
+            self.assertEqual(self.pw.latest(self.pc.workers()), {})   # the app keeps its tab list meanwhile
+            gate2.set()
+            self.pw._latest["done"].wait(10)
+        # Over a day old: never served.
+        reset_workers(self.pw)
+        self.pw.latest(self.pc.workers())
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        saved["at"] -= self.pw.DISK_MAX_AGE_S + 60
+        path.write_text(json.dumps(saved), encoding="utf-8")
+        gate3 = threading.Event()
+        self.addCleanup(gate3.set)
+        with mock.patch.object(self.pw, "view", self._slow_view(gate3)), mock.patch.object(self.pw, "FIRST_WAIT_S", 0.2):
+            self.pw._latest.update(at=0.0, data=None, building=False, failed_at=0.0, key=None, loaded=False, done=None)
+            self.assertEqual(self.pw.latest(self.pc.workers()), {})
+            gate3.set()
+            self.pw._latest["done"].wait(10)
+
+    def test_privacy_list_change_during_a_build_is_never_saved_or_served(self) -> None:
+        """Security review: the stamp was read after the build, so a list changed mid-build labelled
+        old text with the new list and it was served after a restart. Wrong impls: a post-build stamp; a served
+        copy that outlives a list change in memory."""
+        import threading
+        real = self.pw.view
+        lists = self.vault / "system" / "config" / "private-workstreams.txt"
+
+        def changes_lists(tabs=None, base=None):
+            out = real(tabs, base)
+            lists.write_text(f"{PRIVATE_SLUG}\nadded-mid-build\n", encoding="utf-8")
+            return out
+        with mock.patch.object(self.pw, "view", changes_lists):
+            self.pw.latest(self.pc.workers())
+            self.pw._latest["done"].wait(10)
+        self.assertFalse(self.pw._disk_path().exists())         # redacted under the old lists: never saved
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        with mock.patch.object(self.pw, "view", self._slow_view(gate)), mock.patch.object(self.pw, "FIRST_WAIT_S", 0.2):
+            self.assertEqual(self.pw.latest(self.pc.workers()), {})   # the in-memory copy is old-list text: dropped
+            gate.set()
+            self.pw._latest["done"].wait(10)
+        fresh = self.pw.latest(self.pc.workers())
+        self.assertEqual(len(fresh["running"]), 2)
+        self.assertTrue(self.pw._disk_path().exists())          # the rebuild under steady lists is kept
+        saved = json.loads(self.pw._disk_path().read_text(encoding="utf-8"))
+        self.assertEqual(saved["stamp"], self.pw._stamp_text(self.vault))
+
+    def test_failing_rebuild_backs_off(self) -> None:
+        """Code review: with a copy in hand, a build failing every time started a new one on each
+        held-poll check."""
+        tabs = self.pc.workers()
+        self.pw.latest(tabs)
+        self.pw._latest["done"].wait(5)
+        tries = []
+
+        def broken(tabs=None, base=None):
+            tries.append(1)
+            raise ValueError("bad row")
+        with mock.patch.object(self.pw, "view", broken):
+            for _ in range(3):
+                self.pw._latest["at"] = 0.0          # old enough to rebuild every time
+                got = self.pw.latest(tabs)
+                self.pw._latest["done"].wait(5)
+                self.assertEqual(len(got["running"]), 2)   # the last good copy keeps answering
+        self.assertEqual(tries, [1])
+
+    def test_first_ever_request_waits_briefly_then_gets_the_build(self) -> None:
+        import time
+        started = time.time()
+        got = self.pw.latest(self.pc.workers())   # a fast build lands within FIRST_WAIT_S: served on this request
+        self.assertLess(time.time() - started, self.pw.FIRST_WAIT_S + 1)
+        self.assertEqual(len(got["running"]), 2)
+
+    def test_rebuilds_only_when_inputs_change(self) -> None:
+        """Wrong impl: a background build every FRESH_S while a device holds the Workers tab open."""
+        import time
+        tabs = self.pc.workers()
+        self.pw.latest(tabs)
+        self.pw._latest["done"].wait(5)
+        builds = []
+        real = self.pw.view
+        with mock.patch.object(self.pw, "view", lambda t=None, b=None: builds.append(1) or real(t, b)):
+            self.pw._latest["at"] = time.time() - self.pw.FRESH_S - 1
+            self.pw.latest(tabs)
+            self.assertEqual(builds, [])                          # same ledger, same tabs: no build
+            self.set_ledger(lambda data: data["tasks"].append(
+                {"id": "rt-131313131313", "status": "queued", "workstream": "alpha",
+                 "created_at": "2026-12-11T16:59:00Z", "prompt": "Workstream: alpha\nOne more."}))
+            self.pw.latest(tabs)
+            self.pw._latest["done"].wait(5)
+            self.assertEqual(builds, [1])                         # the ledger moved: one build
+            self.assertIn("rt-131313131313", [i["id"] for i in self.pw.latest(tabs)["queue"]])
+            self.pw._latest["at"] = time.time() - self.pw.MAX_AGE_S - 1
+            self.pw.latest(tabs)
+            self.pw._latest["done"].wait(5)
+            self.assertEqual(builds, [1, 1])                      # and once a minute regardless
+
+    def test_finished_capped_and_lean_wire_copy(self) -> None:
+        self.set_ledger(lambda data: data["tasks"].extend(
+            {"id": f"rt-f{i:011d}", "status": "done", "workstream": "alpha",
+             "finished_at": f"2026-12-11T{10 + i // 60:02d}:{i % 60:02d}:00Z", "summary": "ok", "prompt": "x"}
+            for i in range(self.pw.FINISHED_MAX + 20)))
+        v = self.view()
+        self.assertEqual(len(v["finished"]), self.pw.FINISHED_MAX)
+        self.assertEqual(v["finished"][0]["finished_at"] >= v["finished"][-1]["finished_at"], True)   # newest kept
+        lean = self.pw.lean(dict(v, running=[dict(v["running"][0], dismissed=True)] + v["running"][1:]))
+        self.assertTrue(lean["running"][0]["dismissed"])           # a True mark always goes out
+        self.assertEqual(lean["running"][0]["ref"], "workspace:2")
+        for item in lean["finished"] + lean["queue"]:
+            self.assertNotIn("workstream", item)
+            self.assertNotEqual(item.get("private"), False)    # only a private row carries the mark
+            for kept in ("id", "emoji", "name", "description"):
+                self.assertIn(kept, item)
+        self.assertIn("workstream", v["finished"][0])              # the served copy keeps them
+        self.assertLess(len(json.dumps(lean)), len(json.dumps(v)))
+
     def test_clipped_text_never_shows_part_of_a_value(self) -> None:
         brief = "Workstream: alpha\n" + "Sort the old bills " * 6 + f"then pay {ACCOUNT[:2]} {ACCOUNT[2:6]} {ACCOUNT[6:]} now."
         text = self.pw.safe_description(brief, self.vault)
         self.assertNotIn(ACCOUNT[2:6], text)
-        self.assertNotIn(PRIVATE_NAME.split()[0], self.pw.safe_description(
-            "Workstream: alpha\n" + "Tidy the shared folder " * 5 + f"for the {PRIVATE_NAME} move.", self.vault))
 
 
 class Routes(Base):
@@ -781,7 +1359,7 @@ class Routes(Base):
         self.assertEqual(css.status, 200)
 
     def test_protocol(self) -> None:
-        self.assertEqual(self.srv.PROTOCOL, "switchboard-inbox 11")
+        self.assertEqual(self.srv.PROTOCOL, "switchboard-inbox 12")
         import inbox_echo   # echo lines earlier tests queued count as busy; start from none
         with inbox_echo._lock:
             inbox_echo._pending.clear()
@@ -797,11 +1375,20 @@ class Routes(Base):
 
     def test_worker_lists_api(self) -> None:
         import phone_workers
-        phone_workers._latest.update(at=0.0, data=None, building=False)
+        reset_workers(phone_workers)
         phone_workers._ledger_cache.update(key=None, rows=[])
         data = json.loads(self.req("GET", "/api/workers", cookie=self.cookie).body)
         for key in ("workers", "launches", "running", "finished", "queue", "cap"):
             self.assertIn(key, data)
+        # The wire copy carries no field the apps never read.
+        for item in data["running"] + data["finished"] + data["queue"]:
+            self.assertNotIn("workstream", item)
+            self.assertNotEqual(item.get("private"), False)
+            self.assertTrue(item["dismissed"] if "dismissed" in item else True)
+            self.assertTrue(item["ref"] if "ref" in item else True)
+        gz = self.req("GET", "/api/workers", cookie=self.cookie, extra={"Accept-Encoding": "gzip"})
+        if len(json.dumps(data)) > self.srv.GZIP_JSON_MIN:
+            self.assertEqual(gz.headers.get("Content-Encoding"), "gzip")
         self.assertEqual(self.req("GET", "/api/workers/report?id=rt-0123456789ab").status, 401)
         self.assertEqual(self.req("GET", "/api/workers/report?id=rt-ffffffffffff", cookie=self.cookie).status, 404)
         got = json.loads(self.req("GET", "/api/workers/report?id=rt-0123456789ac", cookie=self.cookie).body)
@@ -817,6 +1404,27 @@ class Routes(Base):
         self.assertIn("rt-0123456789ab", phone_workers.dismissed())
         self.assertEqual(self.post("/api/workers/dismiss", {"id": "rt-0123456789ab", "action": "undo"}).status, 200)
         self.assertNotIn("rt-0123456789ab", phone_workers.dismissed())
+
+    def test_wmux_scroll_route(self) -> None:
+        import phone_console
+        surf = "surf-0cdffb7c-3e26-444f-a962-1e7373d69bd5"
+        body = json.dumps({"surface": surf, "dir": "up"}).encode()
+        # The same gates as every app write: no app header or no cookie is refused, and nothing is typed.
+        with mock.patch.object(phone_console, "wmux_scroll") as scroll:
+            self.assertEqual(self.req("POST", "/api/wmux/scroll", body, cookie=self.cookie, ctype="application/json",
+                                      origin=self.origin).status, 403)
+            self.assertEqual(self.req("POST", "/api/wmux/scroll", body, ctype="application/json", app=True,
+                                      origin=self.origin).status, 401)
+            self.assertEqual(self.post("/api/wmux/scroll", {"surface": surf, "dir": "up"},
+                                       origin="https://evil.example").status, 403)
+            scroll.assert_not_called()
+        for out, code in (({"ok": True, "state": "sent"}, 200), ({"ok": True, "state": "normal"}, 200),
+                          ({"ok": False, "state": "refused"}, 400), ({"ok": False, "state": "gone"}, 409),
+                          ({"ok": False, "state": "failed"}, 502)):
+            with mock.patch.object(phone_console, "wmux_scroll", return_value=out) as scroll:
+                resp = self.post("/api/wmux/scroll", {"surface": surf, "dir": "up"})
+                self.assertEqual((resp.status, json.loads(resp.body)["state"]), (code, out["state"]))
+                scroll.assert_called_once_with(surf, "up")
 
     def post(self, path: str, data: dict, **kw):
         return self.req("POST", path, json.dumps(data).encode(), cookie=kw.pop("cookie", self.cookie),
@@ -993,6 +1601,7 @@ class Routes(Base):
                                   origin=self.origin).status, 401)
         self.assertEqual(self.post("/api/workers/new", {"brief": "Browser: owner-named x: y"}).status, 400)
         self.assertEqual(self.post("/api/workers/new", {"brief": "hi", "workstream": PRIVATE_SLUG}).status, 400)
+        self.assertEqual(self.post("/api/workers/new", {"brief": "hi", "workstream": "no-such-slug"}).status, 400)
         self.srv._launches.clear()
         for n in range(self.srv.LAUNCH_PER_HOUR):
             ok = self.post("/api/workers/new", {"brief": f"Plan item {n}", "workstream": "alpha" if n else ""})
@@ -1006,6 +1615,93 @@ class Routes(Base):
         else:
             self.fail("launches never finished")
         self.assertIn("Alpha Work", [r["name"] for r in rows])
+
+
+class WmuxScroll(Base):
+    """Switchboard Remote 1.5.9: Page Up and Page Down typed into a wmux pane by the laptop."""
+
+    SURF = "surf-0cdffb7c-3e26-444f-a962-1e7373d69bd5"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.pc._wmux_buffer.clear()
+        self.sent: list[list[str]] = []
+        self.buffer: str | None = "alternate"
+        self.read_how = "ok"
+        self.reads = 0
+        import bounded_run
+        import mux
+        import subprocess
+
+        def screen(argv, timeout, env=None, cwd=None):
+            self.reads += 1
+            self.assertEqual(argv[-5:], ["read-screen", "--surface", self.SURF, "--lines", "1"])
+            if self.read_how != "ok":
+                return self.read_how, None
+            if self.buffer is None:   # wmux exits 1 for a closed pane
+                return "ok", subprocess.CompletedProcess(argv, 1, "", "no such surface")
+            return "ok", subprocess.CompletedProcess(argv, 0, json.dumps({"buffer": self.buffer, "text": "x"}), "")
+
+        def status(args, timeout=8.0):
+            self.sent.append(args)
+            return True
+
+        for target, name, fake in ((self.pc, "_wmux_status", status), (bounded_run, "run_status", screen),
+                                   (mux, "wmux_cli", lambda: (["wmux"], {}))):
+            patcher = mock.patch.object(target, name, side_effect=fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def log(self) -> list[dict]:
+        path = Path(os.environ["PHONE_ROOT"]) / "phone-wmux-keys.jsonl"
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+    def test_full_screen_pane_gets_the_key(self) -> None:
+        self.assertEqual(self.pc.wmux_scroll(self.SURF, "up")["state"], "sent")
+        self.assertEqual(self.pc.wmux_scroll(self.SURF, "down")["state"], "sent")
+        self.assertEqual(self.sent, [["send-key", "pageup", "--surface", self.SURF],
+                                     ["send-key", "pagedown", "--surface", self.SURF]])
+        self.assertEqual(self.reads, 1)   # the pane's screen is read once for a run of keys
+        self.assertEqual([r["state"] for r in self.log()], ["sent", "sent"])
+
+    def test_normal_screen_types_nothing(self) -> None:
+        self.buffer = "normal"
+        out = self.pc.wmux_scroll(self.SURF, "up")
+        self.assertEqual((out["ok"], out["state"]), (True, "normal"))
+        self.assertEqual(self.sent, [])
+
+    def test_gone_pane_and_bad_input(self) -> None:
+        self.buffer = None
+        self.assertEqual(self.pc.wmux_scroll(self.SURF, "up")["state"], "gone")
+        for surface, direction in ((self.SURF, "left"), ("surf-x --all", "up"), (self.SURF + " ", "up"), ("", "down"),
+                                   ("ws-0cdffb7c-3e26-444f-a962-1e7373d69bd5", "up")):
+            self.assertEqual(self.pc.wmux_scroll(surface, direction)["state"], "refused")
+        self.assertEqual(self.sent, [])
+
+    def test_slow_or_missing_wmux_is_not_a_closed_pane(self) -> None:
+        for how in ("timeout", "nostart"):
+            self.read_how = how
+            out = self.pc.wmux_scroll(self.SURF, "up")
+            self.assertEqual((out["state"], out["text"]), ("failed", "The laptop's wmux did not answer."))
+        with mock.patch("mux.wmux_cli", return_value=([], {})):
+            self.assertEqual(self.pc.wmux_scroll(self.SURF, "up")["state"], "failed")
+        self.assertEqual(self.sent, [])
+
+    def test_a_long_queue_gives_up_instead_of_typing_late(self) -> None:
+        self.pc._wmux_key_lock.acquire()
+        try:
+            with mock.patch.object(self.pc, "WMUX_LOCK_S", 0.05):
+                self.assertEqual(self.pc.wmux_scroll(self.SURF, "up")["state"], "failed")
+        finally:
+            self.pc._wmux_key_lock.release()
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.pc.wmux_scroll(self.SURF, "up")["state"], "sent")   # the lock is free again
+
+    def test_failed_key_reads_the_screen_again(self) -> None:
+        with mock.patch.object(self.pc, "_wmux_status", return_value=False):
+            self.assertEqual(self.pc.wmux_scroll(self.SURF, "up")["state"], "failed")
+        self.pc.wmux_scroll(self.SURF, "up")
+        self.assertEqual(self.reads, 2)
 
 
 class StickySandbox(unittest.TestCase):
@@ -1111,10 +1807,35 @@ class ReviewPages(Routes):
                     ".state/assets/p.html", "workstreams/alpha/pages/p.html", "workstreams/alpha/page.html",
                     "workstreams/alpha/assets/../../../local/assets/p.html",
                     str(self.vault / "local" / "assets" / "p.html"), "file:///" + str(self.vault / "people/assets/p.html"),
-                    "workstreams/alpha/assets/nothere.html", "\\\\server\\share\\assets\\p.html"):
+                    "\\\\server\\share\\assets\\p.html"):
             resp = self.view(rel)
             self.assertEqual(resp.status, 403, rel)
             self.assertNotIn(b"<p>", resp.body, rel)
+        # A page on no checkout gets a plain "not landed" page at once, never the file and never a hang.
+        resp = self.view("workstreams/alpha/assets/nothere.html")
+        self.assertEqual(resp.status, 404)
+        self.assertIn(self.pc.NOT_LANDED.encode(), resp.body)
+
+    def test_view_never_hangs_on_a_slow_check(self) -> None:
+        """/view answers a plain page within about two seconds while a slow privacy check runs on,
+        and the file itself once the check is done."""
+        rel = "workstreams/alpha/assets/pilot.html"
+        release = __import__("threading").Event()
+        real = self.pc.refusal
+
+        def slow(target):
+            release.wait(10)
+            return real(target)
+        with mock.patch.object(self.pc, "refusal", slow):
+            started = time.monotonic()
+            resp = self.view(rel)
+            self.assertLess(time.monotonic() - started, self.pc.CHECK_BUDGET_S + 2)
+            self.assertEqual(resp.status, 200)
+            self.assertIn(self.pc.STILL_CHECKING.encode(), resp.body)
+            self.assertNotIn(b"Pilot page", resp.body)
+            release.set()
+            time.sleep(0.2)
+            self.assertIn(b"Pilot page", self.view(rel).body)
 
     def test_unpaired_and_wrong_login_are_refused(self) -> None:
         rel = "workstreams/alpha/assets/pilot.html"

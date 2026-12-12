@@ -119,12 +119,18 @@ class FinishedOnDefault(Base):
         self.assertIn(f"q:{TASK}:q1", self.keys())
 
     def test_old_question_on_a_finished_task_folds(self) -> None:
+        # A step that names its question folds with age; a pick never does.
         before = self.inbox.collect()["folded"]["finished_questions"]   # the fixture's own old one
-        self.add_task("Follow-up: the owner picks the Lyon hotel (q1).",
+        self.add_task("Follow-up: the owner books the Lyon hotel on the site (q1).",
                       worker_questions=[question(asked_at="2026-12-05T00:00:00Z")])
         data = self.inbox.collect()
         self.assertNotIn(f"q:{TASK}:q1", [i["key"] for i in data["items"]])
         self.assertEqual(data["folded"]["finished_questions"], before + 1)
+
+    def test_old_pick_on_a_finished_task_stays(self) -> None:
+        self.add_task("Follow-up: the owner picks the Lyon hotel (q1).",
+                      worker_questions=[question(asked_at="2026-12-05T00:00:00Z")])
+        self.assertIn(f"q:{TASK}:q1", self.keys())
 
 
 class Reopen(Base):
@@ -272,6 +278,32 @@ class Titles(Base):
 
 
 # CoS decisions (cos_decisions.py) are pinned in test_inbox.py, class CosDecisions, beside the other answer tests.
+
+
+def transcript(path: Path, rows: list[tuple[str, str, str]]) -> None:
+    lines = [json.dumps({"type": "summary"})]
+    for n, (kind, at, text) in enumerate(rows):
+        lines.append(json.dumps({"type": kind, "timestamp": at, "uuid": f"u{n}",
+                                 "message": {"role": kind, "content": [{"type": "text", "text": text}]}}))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+class AnsweredDecisionHidesChatAsk(Base):
+    """The CV ask CoS wrote in chat came back beside the CV decision the owner had already answered on the
+    phone, because only open decisions' labels hid it. Kept here: this file may mark a decision answered (rule 15)."""
+
+    def test_answered_cos_decision_hides_its_chat_ask(self) -> None:
+        import cos_decisions
+        path = Path(self.tmp) / "cos.jsonl"
+        os.environ["PHONE_COS_TRANSCRIPT"] = str(path)
+        transcript(path, [("assistant", "2026-12-09T02:00:00Z",
+                           "**CV comparison**\n> 1. **As built (lean):** keep.\n> 2. **Full wording:** halve gaps.\n"
+                           "> 3. **Full wording, cut one bullet instead:** cut.")])
+        self.assertEqual(len([i for i in self.inbox.needs_you(self.inbox.collect()) if i["kind"] == "cos_ask"]), 1)
+        entry = cos_decisions.add("CV: which version?", ["As built: keep", "Full wording: halve gaps",
+                                                         "Full wording, one bullet cut: cut"], lean="a")
+        cos_decisions.mark_answered(entry["id"], "a", "phone-inbox")
+        self.assertEqual([i for i in self.inbox.needs_you(self.inbox.collect()) if i["kind"] == "cos_ask"], [])
 
 
 if __name__ == "__main__":

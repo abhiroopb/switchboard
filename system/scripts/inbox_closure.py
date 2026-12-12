@@ -202,7 +202,7 @@ FOLLOWUP_SEG = re.compile(r"Follow-up:\s*(.+?)(?=Follow-up:|\s⏎\s|\n|claude --
                           re.I | re.S)
 OWNER_SUBJECT = re.compile(r"\b(?:the owner|{{OWNER_FIRST}}|you)\b", re.I)
 # Choice verbs only: "loads the extension; guardrail rule 18" or "checks the page looks ok" is a step, not a pick.
-OWNER_PICKS = re.compile(r"\b(?:picks?|decides?|chooses?|says (?:which|whether|who|when|how|what|if)|"
+OWNER_PICKS = re.compile(r"\b(?:picks?|decides?|chooses?|says? (?:which|whether|who|when|how|what|if)|"
                          r"answers? q\d+|approves?|gives the go|says go)\b", re.I)
 OPTIONS_BLOCK = re.compile(r"\bOptions:\s*\(a\).*?\bLean\b", re.I | re.S)
 
@@ -371,3 +371,153 @@ SUPERSEDED_PREFIX = "superseded: a later task on the workstream"
 def ruling_settled_for_good(reason: str) -> bool:
     """A steer, ruling, answer, continuation or CoS Review record: the sweep may write it back. Supersession only folds."""
     return bool(reason) and not reason.startswith(SUPERSEDED_PREFIX)
+
+
+# --- decisions left in a finished task's report ---------------------------------------------------------------------
+# Decisions CoS showed were not reaching Needs you. A report with "Options a/b/c, Lean a, Follow-up: the owner picks
+# a, b or c and says go" reached the feed as a follow-up, and follow-ups are the owner's steps, folded under "on your
+# to-do list".
+# A follow-up that is a decision is an ask: it shows in Needs you, never folds by age or by its to-do, and closes only
+# when it is answered (a pick, a steer, a continuation, a CoS ruling, a CoS Review record or its to-do ticked off), the
+# owner dismisses it, or a later report says it was done. A decision the follow-up itself defers to a later date or
+# to after the trip stays a step until then.
+
+MONTHS = {m: i for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov",
+                                      "dec"), 1)}
+MONTH_DAY = (r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+(\d{1,2})\b")
+DEFER_DATE = re.compile(r"\b(?:after|on or after|not before)\s+"
+                        r"(?:(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*,?\s+)?" + MONTH_DAY, re.I)
+DEFER_HOME = re.compile(r"\b(?:after (?:the|their|your) trip|(?:once|when|after) (?:they are|they're|you're|you are|"
+                        r"they get|you get|they're back|you're back) (?:home|back)|(?:once|when|after) (?:home|back home))\b",
+                        re.I)
+QUESTION_REF = re.compile(r"\(q\d+\)|\bq\d+\b")
+
+
+def _away() -> bool:
+    """Travel mode is on: "after the trip" is still ahead. Once home it is a live decision."""
+    try:
+        import review_surface  # noqa: PLC0415
+        return review_surface.travel_mode_on()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def deferred(step: str, now: datetime | None = None) -> bool:
+    """The step's own words put the decision later: "decides after Dec 27", "after the trip"."""
+    now = now or datetime.now(timezone.utc)
+    if DEFER_HOME.search(step) and _away():
+        return True
+    for match in DEFER_DATE.finditer(step):
+        month, day = MONTHS[match.group(1).lower()[:3]], int(match.group(2))
+        try:
+            when = datetime(now.year, month, day, tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        if when < now - timedelta(days=180):     # "after Jan 4" said in December
+            when = when.replace(year=now.year + 1)
+        if when > now:
+            return True
+    return False
+
+
+def followup_decision(item: dict[str, Any], now: datetime | None = None) -> bool:
+    """A follow-up feed item that is the owner's decision, not a step: the owner picks, decides, approves or says
+    which (or answers a named question), or the report carries an "Options: (a) ... Lean:" block. Owner steps only."""
+    if str(item.get("waits_on") or "owner") not in ("owner", ""):
+        return False
+    step = str(item.get("summary") or item.get("title") or "")
+    if not OWNER_SUBJECT.search(step) or deferred(step, now):
+        return False
+    if OWNER_PICKS.search(step):
+        return True
+    return bool(OPTIONS_BLOCK.search(str(item.get("report_markdown") or "")))
+
+
+DEADLINE_TIME = re.compile(r"\bby (?:\d{1,2}(?::\d{2})?\s*[ap]\.?m\.?|noon|midnight|tonight|today|end of (?:the )?day)\b",
+                           re.I)
+DEADLINE_DATE = re.compile(r"\bby\b[^.;\n]{0,30}?\b" + MONTH_DAY, re.I)
+WEEKDAY = re.compile(r"\b(mon|tue|wed|thu|fri|sat|sun)(?:day|sday|nesday|rsday|urday)?\b", re.I)
+
+
+def deadline_passed(step: str, raised: datetime, now: datetime | None = None) -> bool:
+    """The step names its own deadline and it has gone: "by 4 PM PT" (same day: a day after it was raised) or
+    "by Dec 14" (the end of that day, a day's grace for zones)."""
+    now = now or datetime.now(timezone.utc)
+    dates = list(DEADLINE_DATE.finditer(step))
+    if raised > EPOCH and not dates and DEADLINE_TIME.search(step):
+        day = WEEKDAY.search(step[DEADLINE_TIME.search(step).start():])
+        wait = 1
+        if day:   # "by 5 PM Friday": the next Friday on or after the day it was raised
+            wanted = ("mon", "tue", "wed", "thu", "fri", "sat", "sun").index(day.group(1).lower())
+            wait = (wanted - raised.weekday()) % 7 + 1
+        if now > raised + timedelta(days=wait):
+            return True
+    for match in dates:
+        try:
+            when = datetime(raised.year if raised > EPOCH else now.year, MONTHS[match.group(1).lower()[:3]],
+                            int(match.group(2)), tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        if raised > EPOCH and when < raised - timedelta(days=180):
+            when = when.replace(year=when.year + 1)
+        if now > when + timedelta(days=2):
+            return True
+    return False
+
+
+def step_todos_closed(task_id: str, todos: list[dict[str, Any]] | None) -> bool:
+    """Every to-do that carries the task's step (its own id, or an owner-action ref other than a question, which
+    owner_action_capture closes by itself when a task ends) exists and is closed: the owner or CoS settled it."""
+    if not task_id or not todos:
+        return False
+    prefix = f"{TODO_REF_PREFIX}{task_id}/"
+    mine = [t for t in todos if isinstance(t, dict) and (
+        str(t.get("source_ref") or "") == task_id or (str(t.get("source_ref") or "").startswith(prefix)
+                                                      and "/question/" not in str(t.get("source_ref") or "")))]
+    return bool(mine) and all(str(t.get("status") or "").strip().lower() in TODO_CLOSED for t in mine)
+
+
+def decision_closed(item: dict[str, Any], ledger: Ledger, actions: dict[str, Any] | None = None,
+                    todos: list[dict[str, Any]] | None = None, now: datetime | None = None) -> str:
+    """Why a decision follow-up is no longer waiting on the owner, or ''. Answers and records only, plus a deadline
+    the step itself names: no age rule."""
+    rec = review_record(actions or {}, item)
+    if rec:
+        by = str(rec.get("by") or "the owner")
+        return f"{'dismissed' if rec.get('action') == 'complete' else 'skipped'} by {by}" + (
+            f": {rec['reason']}" if rec.get("reason") else "")
+    task_id = str(item.get("task_id") or "")
+    if followup_todos_closed(task_id, todos) or step_todos_closed(task_id, todos):
+        return "its to-do is done"
+    if deadline_passed(str(item.get("summary") or ""), parse_time(item.get("updated_at")), now):
+        return "its deadline passed"
+    row = ledger.by_id.get(task_id)
+    if row is None:
+        return ""
+    raised = max(parse_time(item.get("updated_at")), row_end(row))
+    for steer in row.get("pending_steers") or []:
+        if isinstance(steer, dict) and not steer.get("dropped_at") and parse_time(steer.get("queued_at")) > raised:
+            return "a steer reached the task after it"
+    for decision in row.get("decisions") or []:
+        if isinstance(decision, dict) and _owner_decision(decision) and parse_time(decision.get("at")) > raised:
+            return "a ruling was recorded on the task after it"
+    if parse_time(row.get("owner_answered_at")) > raised:
+        return "the owner answered the task after it"
+    for member in ledger.descendants(task_id):
+        if row_time(member) > raised:
+            return f"continued as {member['id']}"
+    later = later_report_done(row, ledger, raised)
+    if later:
+        return f"a later report ({later}) says it is done"
+    return ""
+
+
+def report_offers_pick(row: dict[str, Any]) -> bool:
+    """Stricter than report_still_asks: the report puts a pick to the owner (an "Options: (a) ... Lean:" block, or a
+    Follow-up where the owner picks, decides, approves or says which). A Follow-up that only names the question while
+    the owner does a step ("the owner runs the export ... (q1)") is a step: it waits on the to-do list."""
+    report = str(row.get("summary") or "")
+    if OPTIONS_BLOCK.search(report):
+        return True
+    return any(OWNER_SUBJECT.search(m.group(1)) and OWNER_PICKS.search(m.group(1)) and not deferred(m.group(1))
+               for m in FOLLOWUP_SEG.finditer(report))

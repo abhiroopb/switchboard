@@ -1587,6 +1587,19 @@ class Shim:
     # Claude Code draws its prompt as "❯", or as a plain ">" (seen on Windows). A ">"
     # counts only on a line fenced by two rules, which no shell draws, and never as ">>".
     PROMPT = re.compile(r"^(\s*)(?:❯|>(?!>))")
+    DIALOG_FOOTER = re.compile(r"(?i)enter to (?:confirm|select|continue)|esc to (?:cancel|go back|close)")
+    TRIMMED_ROWS_MAX = 6
+
+    @classmethod
+    def dialog_at_bottom(cls, lines: list[str]) -> bool:
+        """A dialog footer among the last 3 non-blank lines with no rule drawn under it: a real dialog is the last
+        thing on screen, while footer words in CoS's reply or the owner's draft sit above the composer's bottom rule
+        (code and security review). Same rule as cig_composer_state and cos_dialog.parse."""
+        filled = [x for x in lines if x.strip()]
+        for k in range(len(filled) - 1, max(len(filled) - 4, -1), -1):
+            if cls.DIALOG_FOOTER.search(filled[k]):
+                return not any(cls.COMPOSER_RULE.match(x) for x in filled[k + 1:])
+        return False
 
     @classmethod
     def prompt_at(cls, line: str) -> int | None:
@@ -1600,6 +1613,9 @@ class Shim:
         live Claude composer: the last `❯` (or `>`) line under a rule, up to the next
         rule. Same rules as cig_composer_state in lib/cmux-inject-guard.sh."""
         lines = (screen or "").splitlines()
+        # A dialog under the composer takes the keys (cig_composer_state): unknown, never empty.
+        if cls.dialog_at_bottom(lines):
+            return "none", ""
         top = bottom = None
         for i, line in enumerate(lines):
             if cls.prompt_at(line) is not None and i and cls.COMPOSER_RULE.match(lines[i - 1]):
@@ -1640,10 +1656,24 @@ class Shim:
         lines = normalized.split("\n")
         if lines and not lines[-1]:
             lines.pop()
-        index = len(lines) - rows + y
-        if not 0 < index < len(lines) - 1 or cls.prompt_at(lines[index]) is None:
+        # The live composer, a single ❯ line between two rules. wmux leaves out blank rows under the prompt
+        # (read-screen --help: "blank rows under the prompt don't count"), so the text can end above the pane's last
+        # row and the cursor row cannot be counted back from the end exactly (a suggestion once held phone messages
+        # as "unsent text" for six minutes). The cursor row
+        # only has to leave room for the lines drawn under the composer, with a few trimmed rows at most (code
+        # review: an unbounded gap read a real draft as a suggestion); its column must be the box's first cell. A
+        # screen shorter than the pane starts at its top row, so there the cursor row is exact.
+        index = next((i for i in range(len(lines) - 2, 0, -1) if cls.prompt_at(lines[i]) is not None
+                      and cls.COMPOSER_RULE.match(lines[i - 1])), None)
+        if index is None or not cls.COMPOSER_RULE.match(lines[index + 1]):
             return None
-        if not cls.COMPOSER_RULE.match(lines[index - 1]) or not cls.COMPOSER_RULE.match(lines[index + 1]):
+        below = len(lines) - 1 - index
+        if not 0 <= y < rows:
+            return None
+        if len(lines) < rows:
+            if y != index:
+                return None
+        elif not 0 <= rows - 1 - y - below <= cls.TRIMMED_ROWS_MAX:
             return None
         return index if x == cls.prompt_at(lines[index]) + 2 else None
 
@@ -1713,7 +1743,10 @@ class Shim:
         and a leading !, / or # (bash mode, a slash command, a memory note) gets a
         prefix so the message arrives as plain text, as cmux delivers it."""
         body = text.replace("\r\n", "\n").replace("\t", " ")
-        body = "".join(ch for ch in body if ch == "\n" or not (ord(ch) < 32 or ord(ch) == 127))
+        # C1 controls and bidi overrides go too, as in phone_console.clean_message (security review).
+        body = "".join(ch for ch in body if ch == "\n" or not (ord(ch) < 32 or 0x7f <= ord(ch) <= 0x9f
+                                                                 or 0x202a <= ord(ch) <= 0x202e
+                                                                 or 0x2066 <= ord(ch) <= 0x2069))
         if body.lstrip()[:1] in ("!", "/", "#"):
             body = "[message] " + body.lstrip()
         return body

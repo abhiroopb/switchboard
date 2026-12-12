@@ -996,7 +996,134 @@ class FilesRoutes(Server):
         self.assertRegex(text, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\tworkstreams/alpha/2026-12-10-viewer-plan\.md$")
 
 
-# --- trip hardening: kept here because the guardrail exempts this file for server tests ---
+# --- One answer reaches CoS once (kept here because the guardrail exempts this file) ---
+
+RELOCK_TASK = "rt-0e0e0e0e0e0e"
+RELOCK_REPORT = (f"[📊 Switchboard Maintenance · {RELOCK_TASK}] done: Nightly backup fixed and live; 2.3 GB back from "
+                 "old snapshots. … [full message, 2919 characters: C:\\x\\wmux-1.md: read that file and show it in full]")
+RELOCK_COS = """**📊 Switchboard Maintenance: the nightly backup is fixed and running, and old snapshots freed 2.3 GB.**
+- **What fixed it:** a corrected schedule.
+- **Still to prove:** a second nightly run. A worker checks the log on Sunday morning.
+
+> 1. **Leave the rest as is.**
+> 2. **Small cleanup (lean):** a worker stops a stray second copy of the backup program.
+> 3. **Option 2 plus one admin step:** you approve one admin prompt, which pauses search indexing during the backup.
+
+Needs you now has 4 cards: this one, the traffic masking question, the ads question, and the photo review."""
+# Invented answers, each longer than the old 300-character cut.
+LONG_ANSWER = ("I need something more durable and automatic than switching it on by hand each time. " * 5).strip()
+
+
+class AnswerOnce(Env):
+    """Every answer on a Needs you card reached CoS twice. Replays the three pairs:
+    (1, 2) a CoS decision with no task came as "Ruling from the Inbox …" and again as a cut "[INBOX ANSWER] CoS · …";
+    (3) the backup choice showed as the report's card and as CoS's chat restatement, and both answers arrived
+    ("[INBOX ANSWER] Switchboard Maintenance · Pick a, b or c …" and "Re your ask …"). Wrong impls: the echo line sent for an
+    answer whose delivery already told CoS; an [INBOX ANSWER] that cuts the answer; a chat ask about a reported task
+    shown beside the task's own card; a chat answer sent after the task's card was answered."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        os.environ.update(INBOX_REMINDERS="off", INBOX_NOW="2026-12-12T13:44:34Z")
+        import inbox_echo
+        import inbox_server
+        import phone_console
+        self.echo_mod, self.server, self.console = inbox_echo, inbox_server, phone_console
+        inbox_echo._pending.clear()
+        self.sent: list[str] = []
+        patcher = mock.patch.object(phone_console, "queue_for_cos",
+                                    side_effect=lambda text, **_: self.sent.append(text) or {"state": "accepted"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(inbox_echo._pending.clear)
+
+    def flush(self) -> None:
+        self.echo_mod.flush_due(now=10 ** 10)
+
+    def phone_answer(self, item: dict, text: str) -> dict:
+        """What inbox_server.start_answer's thread does: deliver, then echo."""
+        os.environ.pop("INBOX_DRY_RUN", None)
+        out = self.inbox.deliver(item, text, record_only=False, via="phone-inbox", label=text[:40])
+        if out["ok"]:
+            self.server.echo(item, text, [], [])
+        self.flush()
+        return out
+
+    def test_ruling_with_no_task_reaches_cos_once_and_whole(self) -> None:
+        import cos_decisions
+        for question in ("To mask your traffic on public Wi-Fi, how should the phone route it?",
+                         "Ads still show in a news app on the phone: what should we do about phone ad blocking and "
+                         "traffic protection?"):
+            with self.subTest(question=question):
+                self.sent.clear()
+                entry = cos_decisions.add(question, ["Always on: a VPN that starts by itself.",
+                                                     "Only on public Wi-Fi: switch it on there."], lean="a")
+                item = self.inbox.find_live(cos_decisions.KEY_PREFIX + entry["id"])
+                self.assertIsNotNone(item)
+                self.assertTrue(self.phone_answer(item, LONG_ANSWER)["ok"])
+                self.assertEqual(self.sent, [f'Ruling from the Inbox on your decision "{question}": {LONG_ANSWER}'])
+                # The phone's CoS chat still shows the send.
+                self.assertIn(LONG_ANSWER, self.echo_mod.timeline()[-1]["text"])
+
+    def test_steered_answer_reaches_cos_once_and_whole(self) -> None:
+        item = {"key": "q:rt-aaaaaaaaaaa1:q1", "task_id": "rt-aaaaaaaaaaa1", "kind": "question",
+                "workstream_name": "Switchboard Maintenance", "summary": "Switchboard Maintenance asks: Pick a, b or c?"}
+        self.server.echo(item, LONG_ANSWER, [], [])
+        self.flush()
+        self.assertEqual(self.sent, [f"[INBOX ANSWER] Switchboard Maintenance · Pick a, b or c?: {LONG_ANSWER}"])
+
+    def relock_rows(self) -> list[dict]:
+        return [{"type": "user", "timestamp": "2026-12-12T13:31:55Z", "uuid": "u1", "message": {"content": RELOCK_REPORT}},
+                {"type": "assistant", "timestamp": "2026-12-12T13:33:10Z", "uuid": "u2", "message": {"content": RELOCK_COS}}]
+
+    def test_report_card_wins_over_the_chat_restatement(self) -> None:
+        import inbox_more
+        at = self.inbox.now()
+        alone = inbox_more.cos_asks(at, [], set(), self.relock_rows())
+        self.assertEqual(len(alone), 1)
+        self.assertEqual(alone[0]["linked_tasks"], [RELOCK_TASK])
+        self.assertEqual(inbox_more.cos_asks(at, [], set(), self.relock_rows(), task_cards={RELOCK_TASK: {3}}), [])
+        # Another choice about the same task (a different number of options) still shows.
+        self.assertEqual(len(inbox_more.cos_asks(at, [], set(), self.relock_rows(), task_cards={RELOCK_TASK: {2}})), 1)
+        # The report card answered first (gone from the list) still wins: its answer is remembered for the day.
+        card = {"key": f"d:task:{RELOCK_TASK}", "kind": "report", "task_id": RELOCK_TASK,
+                "workstream_name": "Switchboard Maintenance", "options": [{}, {}, {}]}
+        self.assertEqual(self.inbox.task_cards([card]), {RELOCK_TASK: {3}})
+        self.inbox.record_sent(card, "Choose c · B plus one admin step", "phone-inbox")
+        self.assertEqual(self.inbox.task_cards([]), {RELOCK_TASK: {3}})
+
+    def test_owner_typed_message_unlinks_earlier_reports(self) -> None:
+        import inbox_more
+        rows = self.relock_rows()
+        rows.insert(1, {"type": "user", "timestamp": "2026-12-12T13:32:30Z", "uuid": "u9",
+                        "message": {"content": "What about the photos?"}})
+        rows[2]["message"]["content"] = RELOCK_COS.replace("📊 Switchboard Maintenance: ", "")
+        ask = inbox_more.cos_asks(self.inbox.now(), [], set(), rows)[0]
+        self.assertEqual(ask["linked_tasks"], [])
+
+    def test_chat_answer_after_the_task_card_was_answered_is_not_sent(self) -> None:
+        import inbox_more
+        chat = inbox_more.cos_asks(self.inbox.now(), [], set(), self.relock_rows())[0]   # already on the phone
+        card = {"key": f"d:task:{RELOCK_TASK}", "kind": "report", "task_id": RELOCK_TASK,
+                "workstream_name": "Switchboard Maintenance", "options": [{}, {}, {}]}
+        os.environ["INBOX_NOW"] = "2026-12-12T13:41:31Z"
+        self.inbox.record_sent(card, "Choose c · B plus one admin step", "phone-inbox")
+        os.environ["INBOX_NOW"] = "2026-12-12T13:44:34Z"
+        out = self.phone_answer(chat, "3. Option 2 plus one admin step")
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["state"], "answered")
+        self.assertEqual(self.sent, [])
+        self.assertIn(chat["key"], self.inbox.answered_recently())
+
+    def test_chat_answer_with_no_task_card_goes_once(self) -> None:
+        import inbox_more
+        chat = inbox_more.cos_asks(self.inbox.now(), [], set(), self.relock_rows())[0]
+        self.assertTrue(self.phone_answer(chat, "3. Option 2 plus one admin step")["ok"])
+        self.assertEqual(len(self.sent), 1)
+        self.assertTrue(self.sent[0].startswith('Re your ask "'))
+
+
+# --- Server hardening: kept here because the guardrail exempts this file for server tests ---
 
 class Steer(Env):
     def item(self) -> dict:

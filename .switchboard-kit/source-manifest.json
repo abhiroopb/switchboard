@@ -1,5 +1,5 @@
 {
- "count": 1378,
+ "count": 1386,
  "files": {
   ".agents/skills/asd-ste100/LICENSE": {
    "sha256": "d3c674e8592076c9021a59b55177adbcba6fd7e1710082becb922522b22ec672",
@@ -366,7 +366,7 @@
    "source": "repo"
   },
   ".claude/hooks/switchboard-guardrails.py": {
-   "sha256": "49cca149c4950da2081077907877064fd5be51a916c7f9cbba38e2b1e427446c",
+   "sha256": "8eb951054d104e93213fd8906bff1c87d8cd32eabca801e70cafbcf573517778",
    "source": "repo"
   },
   ".claude/settings.json": {
@@ -430,7 +430,7 @@
    "source": "repo"
   },
   "CHANGES.md": {
-   "sha256": "85cfe47ef6ab1638aedb893219994100b73ea00b6e4dd30607a291c79f29638c",
+   "sha256": "5179692a012c840883e8dbf2b7b975e3023d21a504dd118963403706b3228bd8",
    "source": "repo"
   },
   "CLAUDE.md": {
@@ -450,7 +450,7 @@
    "source": "repo"
   },
   "KIT_VERSION": {
-   "sha256": "b4334c31b51c63fd5318baad53c83df45c487bf91ba6a7a3cfb579f6b81679da",
+   "sha256": "781e7152c9eb7a1ba589b9af70ee18a1ac5b138324759b45337d3ee84e12b53d",
    "source": "repo"
   },
   "LICENSE.md": {
@@ -474,7 +474,7 @@
    "source": "repo"
   },
   "adapters/PORTABILITY.md": {
-   "sha256": "2a3720e9440e34b7a6fb5211099ff6d5cbab2236d0053b9dea446aea0fecfcbe",
+   "sha256": "6e32a455357fd961269afb140d789b5fb6a76a6c4586d038f92c5071fc5c49f4",
    "source": "repo"
   },
   "adapters/README.md": {
@@ -494,7 +494,7 @@
    "source": "repo"
   },
   "adapters/portability.json": {
-   "sha256": "bbc90674f0fd18aef65286683e23ed7f23681d39056946934c609e05502d537a",
+   "sha256": "0c8e52c36bfb3efc2a61f9b91c82d8b1e39e92e319131c9177c435da36097a93",
    "source": "repo"
   },
   "daemon/amp-mem-weekly-distill.sh": {
@@ -1694,7 +1694,7 @@
    "source": "repo"
   },
   "system/scripts/app_push.py": {
-   "sha256": "a1e1d2870ccd00c5c4ba6f1deeacef4ba48897d423a3250f9b44c1d156fd475c",
+   "sha256": "3528a0a66197e537275e7b10ba2310fa0bd3ede13d13c5889e626fa858ad619b",
    "source": "repo"
   },
   "system/scripts/apply-profile.py": {
@@ -1874,7 +1874,11 @@
    "source": "repo"
   },
   "system/scripts/cos_decisions.py": {
-   "sha256": "0587700a622cfc83652ac8a0f8072065b69ad5d6c5dd31d6dc3f03132f53c193",
+   "sha256": "1fb4db7b79c436f1a9f70666214b02a46386ac018592e6f7b61d1a2cd79e63d2",
+   "source": "repo"
+  },
+  "system/scripts/cos_dialog.py": {
+   "sha256": "ff9f5087b8f5efbe2b6aaea6d1cb1604ba45a496ad325476a9b6dcf351f68bc9",
    "source": "repo"
   },
   "system/scripts/cos_outbox.py": {
@@ -2022,7 +2026,7 @@
    "source": "repo"
   },
   "system/scripts/inbox.py": {
-   "sha256": "f40bdaf15bd5c93cc1206a7da739af32f65ae2dce336cbc1f3121c13822278de",
+   "sha256": "c1200550f38087ddd5aae023e923f4622017d0fd3b1a9e1d28da36d66c2cc4e7",
    "source": "repo"
   },
   "system/scripts/inbox_cards.py": {
@@ -2030,7 +2034,7 @@
    "source": "repo"
   },
   "system/scripts/inbox_closure.py": {
-   "sha256": "2b95b1b4d7b840f24f070c2e2cffb1bacee15d34fcc4fa338d6f1679b460e5d3",
+   "sha256": "c9753426064168f090db7e392c64567d6eb85dbefa7a973e4a5345a6ee8b89a0",
    "source": "repo"
   },
   "system/scripts/inbox_echo.py": {
@@ -2042,11 +2046,11 @@
    "source": "repo"
   },
   "system/scripts/inbox_more.py": {
-   "sha256": "67d8db7b834d0e04163160b0c4337dcc7ddafa476b2e3434dc80641164b3dd72",
+   "sha256": "b6e5c64b25da286d7d81cffd85747711863bf5ecf10913413b2cda5a409061e7",
    "source": "repo"
   },
   "system/scripts/inbox_server.py": {
-   "sha256": "b7e962acf0039182b53adb8a5c63bfcef513f566b6379f22b342caa191dec5fd",
+   "sha256": "10cf6274d83722fdeaf6ae0216d962091f92de7ad38df9ec47eab8af3cc601f2",
    "source": "repo"
   },
   "system/scripts/inbox_testbed.py": {
@@ -2118,7 +2122,7 @@
    "source": "repo"
   },
   "system/scripts/lib/cmux-inject-guard.sh": {
-   "sha256": "9a99d2cf0eac60c0eaf8b7006adcee7de619f10180b7f3cf06419550e3d2000f",
+   "sha256": "8ae38c8f70b6e427ac681c910360296e7bcaf084c599546536e0a9aa67b5f65b",
    "source": "repo"
   },
   "system/scripts/lib/comms-triage.sh": {
@@ -2198,7 +2202,7 @@
    "source": "repo"
   },
   "system/scripts/mux/cmux-shim.py": {
-   "sha256": "e23acfffff7eb376fbe4b175f6cf0efb1d6c42ab4dda4e014a61ad5cf012b496",
+   "sha256": "a1fe37feede2b2c5c7665396284c4e2bcc7354b845b404f43ed5dfc1e3fc1b72",
    "source": "repo"
   },
   "system/scripts/mux/note-links.py": {
@@ -2278,11 +2282,19 @@
    "source": "repo"
   },
   "system/scripts/phone_console.py": {
-   "sha256": "9cc612d3355d4263504bf4c48545df358ab71747fcdf2d35b7c251b7861491fc",
+   "sha256": "82950df9ac090f2bd3ac07f07db5dbd85739a192f53d818cf1c9fb4f862c75a6",
+   "source": "repo"
+  },
+  "system/scripts/phone_feed.py": {
+   "sha256": "22ae5dea9da7bd3ebb2c3e9b036824a712103ff7b2d5b60e33765d609a2e5ea9",
    "source": "repo"
   },
   "system/scripts/phone_files.py": {
    "sha256": "1aa9fa511f1cd4c99dd52e382a115fbe9110cf99afc626c3f129f4ac51741c5b",
+   "source": "repo"
+  },
+  "system/scripts/phone_read.py": {
+   "sha256": "2733b0bd54f2ad3b14e3f74626c2d76e594a9251c61a01412b78ee35cbf30e2e",
    "source": "repo"
   },
   "system/scripts/phone_uploads.py": {
@@ -2290,7 +2302,7 @@
    "source": "repo"
   },
   "system/scripts/phone_workers.py": {
-   "sha256": "2e3d51d44b7dbe499871848560ce637101119a15d8b2dd960666958f4849bf85",
+   "sha256": "efdbc03d251e8bd8f9a10867fc231d026a8ca015021e8fea14287fc36d9278f3",
    "source": "repo"
   },
   "system/scripts/pick-workstream-emoji.py": {
@@ -2697,6 +2709,14 @@
    "sha256": "be95e6ae036b5ea6a9d9e82a10e5d9aa123ac08d6201207da8e3d11a363bbf21",
    "source": "repo"
   },
+  "system/scripts/test_cos_delivery.py": {
+   "sha256": "af0bebab40f511c2d86d26c1a0040f7547e542e23660df2441fba8bb2a8b8bf2",
+   "source": "repo"
+  },
+  "system/scripts/test_cos_dialog.py": {
+   "sha256": "73bab7aeae64cf965416ee03cec0e8b4b8936f8cc8afd0ba548bcb65634aa826",
+   "source": "repo"
+  },
   "system/scripts/test_cos_outbox.py": {
    "sha256": "552357ab2b6c492edb2b6296789c5a62e94ed7f8c623ab4764c1dbd533e05275",
    "source": "repo"
@@ -2798,11 +2818,11 @@
    "source": "repo"
   },
   "system/scripts/test_inbox.py": {
-   "sha256": "56a529d9fe80ac439fb122958763bcc96e85f59f04759738239c02d4fbb6fba0",
+   "sha256": "7327a51ac1a35e2bee116783f1606ab87995c9012aba9973b14e4d94d4170eec",
    "source": "repo"
   },
   "system/scripts/test_inbox_budget.py": {
-   "sha256": "870b800aa0573042705ef57f029c9c47ef406922ba9f2cdaebd93e646e7d4ec0",
+   "sha256": "a4e24dc245fef58f3fa6e2aa06e5e3daba4574195e30dda98846c0c0eb8436fe",
    "source": "repo"
   },
   "system/scripts/test_inbox_cards.py": {
@@ -2810,11 +2830,15 @@
    "source": "repo"
   },
   "system/scripts/test_inbox_decisions.py": {
-   "sha256": "c081d1d08fea22fdd935b3884ed3ea1856a2f2b1558247d3cf6b846431c39bc8",
+   "sha256": "78946454661a8e6e4b1da612a9598e427c95c339b477d76cbbb76e1adcb0729c",
    "source": "repo"
   },
   "system/scripts/test_inbox_needs_you.py": {
-   "sha256": "3949fffab793ba5cf15323bdd29f7d7439a3be57efccb093a860d9094c2e37ec",
+   "sha256": "81fdc181a64f2b73dac46946c202b573685fd6c360ed6382e9e5e41a0fff49ba",
+   "source": "repo"
+  },
+  "system/scripts/test_inbox_settle.py": {
+   "sha256": "447bf425f73e0d8916ffcebf27218749a693917f1c60b4068dd892b83e1d1f72",
    "source": "repo"
   },
   "system/scripts/test_inbox_stall.py": {
@@ -2826,7 +2850,7 @@
    "source": "repo"
   },
   "system/scripts/test_inject_guard_labelled_rule.py": {
-   "sha256": "5425cf244180237f3b64a4a501e0a9ecba6530445986df3f9e60a061f8fbc985",
+   "sha256": "1ec316784a35614d4a5c84614d4f59e336b539ddbe932d5c96c154c26c0865fa",
    "source": "repo"
   },
   "system/scripts/test_inject_guard_own_paste.py": {
@@ -2886,7 +2910,7 @@
    "source": "repo"
   },
   "system/scripts/test_mux_backends.py": {
-   "sha256": "6462b02c8015afc5565cca6c469c573e0c9c9d8293a3eeeeeedda0637e4ce97d",
+   "sha256": "9691311d600ac75935d3ada30ed3da233a87e554acea5bd4bc27555d4ff32375",
    "source": "repo"
   },
   "system/scripts/test_new_workstream.py": {
@@ -2922,7 +2946,7 @@
    "source": "repo"
   },
   "system/scripts/test_owner_answer_guard.py": {
-   "sha256": "d909abd077eb26d01857ee60d231705eb508522dd9455e0e7d395481a7301c21",
+   "sha256": "e7dff3dab1245a94066a0769ed40ad5544eabf47db23304adef5f768dd84b4f4",
    "source": "repo"
   },
   "system/scripts/test_owner_browser.py": {
@@ -2950,11 +2974,19 @@
    "source": "repo"
   },
   "system/scripts/test_phone_console.py": {
-   "sha256": "8bb57e97a2e16989f44123c310ae8d5e8ef1bb87f0c50bab42ab6910d73b6127",
+   "sha256": "b122ca9fce5cc147b415ae969b352009156a75138f073f817baca015deecf11d",
+   "source": "repo"
+  },
+  "system/scripts/test_phone_feed.py": {
+   "sha256": "acaf2fe0bf7132f36bc094fd9746d010ec849a3b0bfd94c0caa8348052791030",
    "source": "repo"
   },
   "system/scripts/test_phone_files.py": {
    "sha256": "ef13f0920c7ede2fc51ce5ea363294d78b2bc3c4fef88e2dfcf561738bc8db17",
+   "source": "repo"
+  },
+  "system/scripts/test_phone_read.py": {
+   "sha256": "bb59d3f6b436ece8454548634449f23423164f287b589ef75e525f1905cef1b8",
    "source": "repo"
   },
   "system/scripts/test_phone_uploads.py": {

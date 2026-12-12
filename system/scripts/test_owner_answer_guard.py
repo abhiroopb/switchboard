@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Pins guardrail rule 15: a worker never answers an ask in the owner's name (rt-9ec7257b48de).
+"""Pins guardrail rule 15: a worker never answers an ask in the owner's name.
 
-The phone inbox security review (rt-aa399c98c903, 2026-12-07) found that a worker could already answer its own
+The phone inbox security review found that a worker could already answer its own
 ask, or another task's, through the reply path CoS uses: a `router-dispatch.sh --steer`, `dispatch.py decide` or
 `steer`, `cos_review_reply.py`, `ask_cos.py answered`, an inbox code, or the phone inbox itself. Wrong impls these
 catch: any of those let through from a worker, directly, nested in bash -c or pwsh -Command, as inline code, in a
@@ -66,7 +66,7 @@ class OwnerAnswerGuard(unittest.TestCase):
             f"python3 system/scripts/cos_review_reply.py task:{TASK} --text go",
             f"python3 system/scripts/ask_cos.py answered --task-id {TASK} --answer a",
             "python3 system/scripts/inbox.py answer 1a 3b",
-            "python3 system/scripts/inbox.py done 7 --confirm",          # rt-0e76a278cda6: the owner's own steps
+            "python3 system/scripts/inbox.py done 7 --confirm",          # the owner's own steps
             f"python3 system/scripts/inbox.py dismiss --task-id {TASK} --confirm",
             "python3 -c \"import inbox; inbox.dismiss(item, via='x')\"",
             "python3 system/scripts/inbox_server.py pair",
@@ -84,7 +84,7 @@ class OwnerAnswerGuard(unittest.TestCase):
             "python3 -c \"import inbox; inbox.deliver(item, 'go', record_only=False, via='x')\"",
             f"echo $(python3 system/scripts/dispatch.py decide --task-id {TASK} go)",
             f"python3 -c \"import subprocess; subprocess.run(['python3', 'system/scripts/dispatch.py', 'cap-decide', '--task-id', '{TASK}', 'resume'])\"",
-            # code review, rt-827b8423c93c: the decision reached through dispatch's own functions
+            # code review: the decision reached through dispatch's own functions
             f"python3 -c \"import dispatch,sys; sys.argv=['d','cap-decide','--task-id','{TASK}','resume']; dispatch.main()\"",
             "python3 -c \"import dispatch; dispatch.command_cap_decide(ns)\"",
             "python3 -c \"import dispatch; dispatch.cap_narrow(row, 'brief', 'cos')\"",
@@ -93,6 +93,20 @@ class OwnerAnswerGuard(unittest.TestCase):
         heredoc = f"python3 - <<'EOF'\nimport subprocess\nsubprocess.run(['bash', 'system/scripts/router-dispatch.sh', '--steer', '{TASK}', 'yes'])\nEOF"
         self.check(heredoc, "deny", tools=("Bash",))
 
+    def test_cos_dialog_answer_denied(self) -> None:
+        # Security review: a dialog in the CoS pane (a guardrail ask included) is the owner's tap only.
+        for cmd in (
+            "python3 -c \"import cos_dialog; cos_dialog.answer('0123456789ab', 0)\"",
+            "python3 -c \"import cos_dialog; cos_dialog.deliver_item({}, 'cos-dialog:0123456789ab:0')\"",
+            "python3 -c \"from cos_dialog import answer; answer('0123456789ab', 1)\"",
+            "python3 -c \"import cos_dialog as d; d.answer('0123456789ab', 1)\"",
+            "python3 -c \"import importlib; m = importlib.import_module('cos_dialog'); m.answer('0123456789ab', 0)\"",
+        ):
+            self.check(cmd, "deny", tools=("Bash",))
+        # Reading the dialog stays open: it changes nothing.
+        self.check("python3 system/scripts/cos_dialog.py check", None, tools=("Bash",))
+        self.check("python3 -c \"import cos_dialog; print(cos_dialog.current())\"", None, tools=("Bash",))
+
     def test_script_file_denied(self) -> None:
         script = Path(self.cwd) / "helper.py"
         script.write_text(f"import subprocess\nsubprocess.run(['bash', 'router-dispatch.sh', '--steer', '{TASK}', 'go'])\n",
@@ -100,7 +114,8 @@ class OwnerAnswerGuard(unittest.TestCase):
         self.check(f"python3 {script.as_posix()}", "deny", tools=("Bash",))
 
     def test_review_bypasses_denied(self) -> None:
-        # Found in the security review of the phone inbox (rt-9ec7257b48de).
+        # Found in the security review of the phone inbox.
+
         self.check(f"echo 'bash system/scripts/router-dispatch.sh --origin cos --steer {TASK} go' | bash", "deny",
                    tools=("Bash",))
         self.check("python -X utf8 system/scripts/inbox.py answer 1a", "deny", tools=("Bash",))
@@ -120,6 +135,14 @@ class OwnerAnswerGuard(unittest.TestCase):
     def test_inbox_private_folder_denied(self) -> None:
         self.check("cat ~/AppData/Local/switchboard/inbox/devices.json", "deny")
         self.check("echo x > $LOCALAPPDATA/switchboard/inbox/pairing.json", "deny", tools=("Bash",))
+        # The phone feed's stored notifications (security review): other people's message text.
+        for cmd in (
+            "python3 -c \"import phone_feed; [print(p.read_text()) for p in phone_feed.folder().glob('*.jsonl')]\"",
+            "python3 -c \"from phone_feed import folder; print(list(folder().iterdir()))\"",
+            "cat \"$LOCALAPPDATA/switchboard/inbox/phone-feed/2026-12-12.jsonl\"",
+        ):
+            self.check(cmd, "deny", tools=("Bash",))
+        self.check("python3 system/scripts/phone_feed.py summary", None, tools=("Bash",))
 
     def test_cos_allowed(self) -> None:
         for cmd in (

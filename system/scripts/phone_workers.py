@@ -1,17 +1,15 @@
 #!/usr/bin/env python3
 """Switchboard Workers sub-tabs (1.5.6): Running, Finished and Queue, built from the ledger.
 
-The owner, Fri Dec 11 2026: "No need to state what's running now any more. Put that in the workers tab.
-Show each worker that's running and supplement with a brief description of what it is, roughly how long it's been
-running for and how long it will take. Also add a tab in workers to show what finished and the outcome as well as
-what's in the queue and coming up. ... Clear out workers older than a week and give me a swipe to dismiss option"
+Each running worker shows a brief description, how long it has run and roughly how long it takes. Finished
+shows each outcome, Queue shows what is coming up, workers older than a week clear out, and a swipe dismisses one.
 
 - **Running:** one row per live ledger task (routing or active): workstream emoji and name, a one-line description
   from the brief (never the raw prompt or a task id), when it started, and a typical length for its workstream (the
   median of its finished runs in the last 30 days, else of all workstreams). The app shows elapsed time and "about N
   min left" from those, or "unknown" when the run is already well past its typical length.
-- **Finished:** terminal rows of the last 7 days, newest first, with the outcome in one or two sentences from the
-  report. The full report and its review note come from `report(task_id)`.
+- **Finished:** terminal rows of the last 7 days, newest first, at most FINISHED_MAX, with the outcome in one or two
+  sentences from the report. The full report and its review note come from `report(task_id)`.
 - **Queue:** queued rows in the dispatcher's order (`dispatch.queue_rank`, read here without importing dispatch),
   with why each waits in plain words and roughly when it may start.
 - **Dismiss:** a swipe hides a row on every paired device (state on the laptop, so phone and tablet agree) and never
@@ -41,7 +39,8 @@ RUNNING_STATUSES = ("routing", "active")
 FINISHED_STATUSES = ("done", "failed", "cancelled", "blocked")
 QUEUE_STATUSES = ("queued", "deferred")
 KEEP_DAYS = 7                     # finished rows and dismissals older than this are cleared
-FINISHED_MAX = 150                # a busy week is ~450 rows: the newest 150 are plenty on a phone
+FINISHED_MAX = 60                 # 150 rows were 94 of the list's 100 KB and 36 h deep (about 100
+                                  # rows finish a day); 60 is today's work. Older reports stay in the Inbox and on the laptop
 TYPICAL_WINDOW_DAYS = 30
 TYPICAL_MIN_RUNS = 3
 TYPICAL_FALLBACK_MIN = 25
@@ -477,7 +476,7 @@ def _cache_ok(base: Path) -> bool:
 def _redact_then_clip(text: str, limit: int, base: Path) -> tuple[str, bool]:
     """Redact the whole line first, then clip, so a cut can never leave part of a withheld value showing. Also says
     whether the result may be cached: not when a privacy list could not be read (that blank is temporary)."""
-    raw = phone_console.redact(text, base) if text else ""
+    raw = phone_console.redact_shown(text, base) if text else ""
     if raw == phone_console.WITHHELD_TEXT:
         return "", False
     if raw == phone_console.PRIVATE_TEXT or raw.startswith("(line withheld"):
@@ -487,7 +486,7 @@ def _redact_then_clip(text: str, limit: int, base: Path) -> tuple[str, bool]:
 
 def _safe_short(text: str, base: Path) -> str:
     """A short line through phone_console.redact; "" when redaction withholds it."""
-    out = phone_console.redact(text, base) if text else ""
+    out = phone_console.redact_shown(text, base) if text else ""
     if out in (phone_console.PRIVATE_TEXT, phone_console.WITHHELD_TEXT) or out.startswith("(line withheld"):
         return ""
     return out
@@ -667,23 +666,121 @@ def _round_up(moment: datetime | None, now: datetime) -> datetime | None:
     return datetime.fromtimestamp(seconds, timezone.utc)
 
 
-_latest: dict[str, Any] = {"at": 0.0, "data": None, "building": False, "failed_at": 0.0}
+_latest: dict[str, Any] = {"at": 0.0, "data": None, "building": False, "failed_at": 0.0, "key": None,
+                            "loaded": False, "saved_at": 0.0, "done": None, "stamp": None, "saved_stamp": None}
 FRESH_S = 4.0
+# The Workers tab could sit on "Loading…" on a slow link. The first /api/workers after each code restart built the
+# lists in line: 5.6 s here for 150 finished rows (every outcome and brief redacted cold), longer on the live server
+# while the Inbox's own cold build ran beside it, and about 10 restarts a day. Now: the last good lists are kept on
+# disk and answer the first request at once; a first-ever request waits at most FIRST_WAIT_S for the background build
+# (then {}: the app shows its tab list and the held poll brings the lists when they land); and a copy is rebuilt only
+# when the ledger or the tabs changed, or every MAX_AGE_S, instead of every FRESH_S while a device watches.
+MAX_AGE_S = 60.0                  # start estimates move in 5-minute steps, so a minute-old copy is still right
+FIRST_WAIT_S = 3.0
+DISK_FILE = "workers-view-cache.json"
+DISK_MAX_AGE_S = 86400.0
+SAVE_EVERY_S = 60.0
+
+
+_load_lock = threading.Lock()
+
+
+def _inputs_key(tabs: list[dict[str, Any]] | None) -> tuple[Any, ...]:
+    """What a fresh build would read that can change between requests: the ledger file and the tabs."""
+    path = _ledger_path()
+    try:
+        st = path.stat()
+        ledger: Any = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        ledger = None
+    return ledger, json.dumps(tabs or [], sort_keys=True, ensure_ascii=False, default=str)
+
+
+def _disk_path() -> Path | None:
+    """The kept lists' file in the Inbox state folder. None under a test without its own INBOX_STATE_DIR, so a test
+    never reads or writes the live copy."""
+    if os.environ.get("SWITCHBOARD_TEST_SANDBOX") == "1" and not os.environ.get("INBOX_STATE_DIR"):
+        return None
+    return inbox.state_dir() / DISK_FILE
+
+
+def _stamp_text(base: Path) -> str | None:
+    stamp = _privacy_stamp(base)
+    return None if stamp is None else json.dumps(stamp, default=str)
+
+
+def _save(data: dict[str, Any], at: float, stamp: str | None) -> None:
+    """The last good lists on disk (phone-safe text only, as served), with the stamp of the privacy lists they were
+    redacted under: the stamp read before the build, and only when the lists did not change during it (security
+    review: a stamp read after the build could label old text with a new list). A failed write
+    costs only the next start's head start."""
+    import time  # noqa: PLC0415
+    path = _disk_path()
+    if path is None or stamp is None:
+        return
+    try:
+        inbox.write_json(path, {"at": at, "stamp": stamp, "data": data})
+        with _lock:
+            _latest.update(saved_at=time.time(), saved_stamp=stamp)
+    except Exception as error:  # noqa: BLE001
+        inbox.log(f"phone workers: kept lists not saved ({type(error).__name__})")
+
+
+def _load() -> None:
+    """Once per process: the saved lists become the served copy (a rebuild always starts behind them). Never a
+    copy over a day old, and never one redacted under different privacy lists: an identifier or private workstream
+    added since must reach text already shown (security review)."""
+    import time  # noqa: PLC0415
+    with _load_lock:   # held for the read, so a request beside the start-up warm-up waits for it, not 3 s
+        if _latest["loaded"]:
+            return
+        _latest["loaded"] = True
+        _load_file(time.time())
+
+
+def _load_file(now: float) -> None:
+    path = _disk_path()
+    if path is None:
+        return
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        data, at, stamp = saved["data"], float(saved["at"]), saved["stamp"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+    if not isinstance(data, dict) or not all(isinstance(data.get(k), list) for k in ("running", "finished", "queue")):
+        return
+    if now - at > DISK_MAX_AGE_S or stamp != _stamp_text(phone_console.root()):
+        return
+    with _lock:
+        if _latest["data"] is None:
+            _latest.update(data=data, at=at, key=("saved",), stamp=stamp, saved_stamp=stamp)
 
 
 def latest(tabs: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-    """view, but never in the way of a request: the last good copy at once, rebuilt in the background once it is
-    older than FRESH_S (the inbox build's pattern). Only the very first call builds in line, and a
-    failed first build waits 30 s before the next try. Hidden marks are applied to the copy on every request, so a
-    swipe shows on every device at once and a build that started before it cannot undo it. {} until a build has
-    worked: the app then keeps its older tab list."""
+    """view(), but never in the way of a request: the last good copy at once (from disk after a restart), rebuilt in
+    the background when its inputs changed and it is older than FRESH_S, or once it is older than MAX_AGE_S (the
+    inbox build's pattern). With no copy at all, the request waits up to
+    FIRST_WAIT_S for that build; a failed build waits 30 s before the next try. Hidden marks are applied to the copy
+    on every request, so a swipe shows on every device at once and a build that started before it cannot undo it.
+    {} until a build has worked: the app then keeps its older tab list."""
     import time  # noqa: PLC0415
 
-    def build() -> None:
+    _load()
+    key = _inputs_key(tabs)
+    base = phone_console.root()
+    now_stamp = _stamp_text(base)
+
+    def build(done: threading.Event) -> None:
         try:
+            before = _stamp_text(base)
             data = view(tabs)
+            steady = before is not None and _stamp_text(base) == before
             with _lock:
-                _latest.update(at=time.time(), data=data)
+                changed = _latest["data"] != data or _latest["saved_stamp"] != before
+                _latest.update(at=time.time(), data=data, key=key, stamp=before)
+                save = steady and changed and time.time() - _latest["saved_at"] >= SAVE_EVERY_S
+            if save:
+                _save(data, time.time(), before)
         except Exception as error:  # noqa: BLE001
             inbox.log(f"phone workers: build failed ({type(error).__name__})")
             with _lock:
@@ -691,20 +788,48 @@ def latest(tabs: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         finally:
             with _lock:
                 _latest["building"] = False
+            done.set()
 
     with _lock:
-        data, age, busy = _latest["data"], time.time() - _latest["at"], _latest["building"]
-        inline = data is None and not busy and time.time() - _latest["failed_at"] > 30
-        if data is not None and age >= FRESH_S and not busy:
-            _latest["building"] = True
-            threading.Thread(target=build, name="phone-workers", daemon=True).start()
-        elif inline:
-            _latest["building"] = True
-    if inline:
-        build()
-        with _lock:
-            data = _latest["data"]
+        if _latest["data"] is not None and _latest["stamp"] != now_stamp:
+            # The privacy lists changed since this copy was redacted: never served again; the request waits for a
+            # rebuild like a first one (security review).
+            _latest.update(data=None, key=None)
+        data, age, busy, wait = _latest["data"], time.time() - _latest["at"], _latest["building"], _latest["done"]
+        moved = _latest["key"] != key
+        saved = _latest["key"] == ("saved",)   # loaded from disk: always rebuilt behind the first request
+        # A failed build waits 30 s before the next, copy or not (code review: a build failing on every try started
+        # a new 5 s build each second under a held poll).
+        start = not busy and time.time() - _latest["failed_at"] > 30 and (
+            data is None or (moved and (age >= FRESH_S or saved)) or age >= MAX_AGE_S)
+        if start:
+            wait = threading.Event()
+            _latest.update(building=True, done=wait)
+            threading.Thread(target=build, args=(wait,), name="phone-workers", daemon=True).start()
+    if data is None and wait is not None:
+        wait.wait(FIRST_WAIT_S)
+        with _lock:   # a build that started under the old lists is never served under the new ones
+            data = _latest["data"] if _latest["stamp"] == now_stamp else None
     return _with_marks(data) if data is not None else {}
+
+
+# Fields the apps never read, or read only for a value they default to anyway: `workstream` (the slug; the card
+# shows the name), `private` when False, `dismissed` when False and `ref` when blank. Android reads them with
+# optBoolean and optString, whose defaults are False and "".
+LEAN_DROP_ALWAYS = ("workstream",)
+LEAN_DROP_FALSY = ("private", "dismissed", "ref")
+
+
+def lean(data: dict[str, Any]) -> dict[str, Any]:
+    """A copy of /api/workers for the wire without the fields above. The served copy keeps them."""
+    out = dict(data)
+    for section in ("running", "finished", "queue"):
+        items = data.get(section)
+        if isinstance(items, list):
+            out[section] = [{k: v for k, v in item.items()
+                             if k not in LEAN_DROP_ALWAYS and not (k in LEAN_DROP_FALSY and not v)}
+                            if isinstance(item, dict) else item for item in items]
+    return out
 
 
 def _with_marks(data: dict[str, Any]) -> dict[str, Any]:
@@ -730,7 +855,7 @@ def report(task_id: str, base: Path | None = None) -> dict[str, Any] | None:
                 "note": "", "description": "", "status": str(row.get("status") or ""), "finished_at": ""}
     summary = str(row.get("summary") or "")
     text = "" if summary.strip().lower() in ("", "started", "queued", "launching") \
-        else phone_console.redact(summary.replace(" ⏎ ", "\n"), base)
+        else phone_console.redact_shown(summary.replace(" ⏎ ", "\n"), base)
     return {"id": task_id, "emoji": emoji, "name": name, "status": str(row.get("status") or ""),
             "description": safe_description(str(row.get("prompt") or ""), base), "report": text,
             "note": note_of(text), "finished_at": _iso(_time(row.get("finished_at")))}

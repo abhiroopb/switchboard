@@ -25,7 +25,8 @@ module holds the logic, so it can be tested without a server:
 
 Redaction (`redact`): token-shaped keys (local_backup's patterns), private identifiers (the whole line is withheld),
 and anything naming a private workstream (the whole turn becomes a generic line). When the private identifier list
-cannot be read, text is withheld rather than shown.
+cannot be read, text is withheld rather than shown. `redact_shown` also masks secret values in what the chats and the
+Workers tab show.
 
 Environment for tests: PHONE_ROOT (the vault), PHONE_COS_TRANSCRIPT, PHONE_COS_REF, PHONE_AGENT_STATE_FILE,
 PHONE_WORKSPACES_FILE, PHONE_TRANSCRIPT_DIR (session transcripts by id), PHONE_SEND_DRY=1 (record sends, type
@@ -82,7 +83,7 @@ REMOTE_IMAGE_HOSTS = frozenset({"raw.githubusercontent.com", "camo.githubusercon
                                 "avatars.githubusercontent.com", "objects.githubusercontent.com"})
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
                ".webp": "image/webp"}
-BLOCKED_TOP = {"local", "people", ".state", ".git", ".obsidian", ".claude", ".agents", "graphify-out"}
+BLOCKED_TOP = {"local", "people", ".state", ".git", ".obsidian", ".claude", ".agents", ".graphify-out", "graphify-out"}  # legacy graphify-out kept until the first rebuild renames it
 BLOCKED_PAIRS = {("system", "state"), ("notes", "sensitive"), ("notes", "chrome-tabs")}
 
 
@@ -218,6 +219,14 @@ def redact(text: str, base: Path | None = None, limit: int = TEXT_MAX) -> str:
     return text
 
 
+def redact_shown(text: str, base: Path | None = None, limit: int = TEXT_MAX) -> str:
+    """`redact`, then secret values masked (`mask_values`: card and account numbers, sign-in codes, hex keys, the value
+    after "password is"): what the Workers tab and the CoS and worker chats show. `redact` alone stays for path
+    checks, where masking would refuse a file name with a long hex run."""
+    out = redact(text, base, limit)
+    return out if out == WITHHELD_TEXT else mask_values(out)
+
+
 # Nothing is hidden from the owner's own paired phones. Inbox cards and to-dos keep their real titles and context
 # on the paired phones, private workstreams included. The one limit: no secret values on any surface (passwords,
 # keys, MFA codes, full account or card numbers, the street address): the value is masked and the step stays.
@@ -288,6 +297,9 @@ def pdf_text(raw: bytes) -> str | None:
 _DATA_URI = re.compile(rb"data:image/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+(?:\r?\n[A-Za-z0-9+/=]+)*")
 _verdict_lock = threading.Lock()
 VERDICTS_KEEP = 400
+_scan_seen: dict[tuple[str, str], bool] = {}
+_scan_lock = threading.Lock()
+SCAN_KEEP = 200
 
 
 def _verdicts_path() -> Path:
@@ -310,7 +322,22 @@ def holds_private_file(real: Path, base: Path | None = None, raw: bytes | None =
     if raw[:4] == b"%PDF":
         return holds_private(raw, base)
     text = raw.decode("utf-8", "replace")
-    if scrub_keys(text) != text or names_private(text, base):
+    digest = hashlib.sha256(raw).hexdigest()
+    # The key and private-name scan is kept per content hash and private-name list too: scrub_keys alone took 2.3 s
+    # on a 3.8 MB page, on every open, so a page over about 7 MB never fit the viewer's budget.
+    try:
+        marks = hashlib.sha1("\n".join(p.pattern for p in private_markers(base)).encode()).hexdigest()
+    except PrivateListUnreadable:
+        return True
+    with _scan_lock:
+        named = _scan_seen.get((digest, marks))
+    if named is None:
+        named = scrub_keys(text) != text or names_private(text, base)
+        with _scan_lock:
+            _scan_seen[(digest, marks)] = named
+            while len(_scan_seen) > SCAN_KEEP:
+                _scan_seen.pop(next(iter(_scan_seen)))
+    if named:
         return True
     try:
         mod, listed = _identifier_list(base)
@@ -322,7 +349,7 @@ def holds_private_file(real: Path, base: Path | None = None, raw: bytes | None =
         return True
     if listed is None:
         return False
-    key = hashlib.sha256(raw).hexdigest() + ":" + stamp
+    key = digest + ":" + stamp
     with _verdict_lock:
         try:
             seen = json.loads(_verdicts_path().read_text(encoding="utf-8"))
@@ -520,8 +547,7 @@ def _user_text(content: Any) -> str:
 
 def file_card_lines(content: list[Any]) -> str:
     """The files a SendUserFile call in this message sent, as Markdown links the app opens in its viewer (it asks
-    the laptop through /api/resolve, which still decides what the phone may see). The owner, Dec 11 2026: "I can't
-    open that file link." Only the caption and the file name show; the link target is the file:// URL."""
+    the laptop through /api/resolve, which still decides what the phone may see), so the link opens on the phone. Only the caption and the file name show; the link target is the file:// URL."""
     lines: list[str] = []
     for b in content:
         if not (isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "SendUserFile"):
@@ -621,18 +647,18 @@ def _redact_turn(text: str, base: Path | None = None) -> str:
         pats = private_markers(base)
         _identifier_list(base)
     except Exception:
-        return redact(text, base)
+        return redact_shown(text, base)
     with _ids_lock:
         stamp = _ids_cache.get("stamp")
     if stamp is None:
-        return redact(text, base)
+        return redact_shown(text, base)
     key = (hashlib.sha1(text.encode("utf-8", "replace")).hexdigest(), str(base), stamp,
            tuple(p.pattern for p in pats))
     with _redacted_lock:
         hit = _redacted.get(key)
     if hit is not None:
         return hit
-    value = redact(text, base)
+    value = redact_shown(text, base)
     with _redacted_lock:
         _redacted[key] = value
         while len(_redacted) > REDACTED_KEEP:
@@ -713,6 +739,111 @@ def _wmux_json(args: list[str], timeout: float = 10.0) -> Any:
         return json.loads(out.stdout)
     except ValueError:
         return None
+
+
+def _wmux_status(args: list[str], timeout: float = 8.0) -> bool:
+    """True when the wmux CLI ran `args` and exited 0."""
+    import mux  # noqa: PLC0415
+    argv, extra = mux.wmux_cli()
+    if not argv:
+        return False
+    import bounded_run  # noqa: PLC0415
+    out = bounded_run.run([*argv, *args], timeout, env={**os.environ, **extra})
+    return out is not None and out.returncode == 0
+
+
+# --- Page Up and Page Down for a wmux pane (Switchboard 1.5.9) -------------------------------------------------------
+# On 1.5.8 the phone's wmux tab could not scroll, even with the page keys. Claude Code draws on the terminal's
+# full-screen (alternate) screen, which has no history for the phone to scroll; its own transcript scrolls with Page Up
+# and Page Down. 1.5.8 typed them through wmux's phone socket, and the laptop's wmux logged none of them. Here the
+# laptop types them itself with
+# `wmux send-key`, the path checked to scroll a real Claude Code pane, and only when that pane really is on the
+# alternate screen (a shell pane gets nothing typed: the phone scrolls its own copy instead).
+
+WMUX_SURFACE = re.compile(r"surf-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+WMUX_SCROLL_KEYS = {"up": "pageup", "down": "pagedown"}
+WMUX_BUFFER_S = 3.0   # a swipe types up to ~8 pages a second; the pane's screen is read once per few seconds
+# Each step is bounded so the whole answer (lock wait + read + key, under 10 s) comes back before the app stops
+# waiting (15 s): a key the app gave up on is never sent a second time over wmux's own connection.
+WMUX_LOCK_S, WMUX_CLI_S = 3.0, 3.0
+_wmux_buffer: dict[str, tuple[float, str]] = {}
+_wmux_key_lock = threading.Lock()   # one key at a time (the page sends one at a time, so in its order)
+
+
+def _wmux_pane_buffer(surface: str) -> str:
+    """"alternate" or "normal" for a live pane (cached for WMUX_BUFFER_S), "gone" when wmux says it has no such
+    pane, "busy" when the wmux CLI is missing, slow or answered something else."""
+    now = time.monotonic()
+    hit = _wmux_buffer.get(surface)
+    if hit and now - hit[0] < WMUX_BUFFER_S:
+        return hit[1]
+    _wmux_buffer.pop(surface, None)
+    import mux  # noqa: PLC0415
+    import bounded_run  # noqa: PLC0415
+    argv, extra = mux.wmux_cli()
+    if not argv:
+        return "busy"
+    how, out = bounded_run.run_status([*argv, "read-screen", "--surface", surface, "--lines", "1"], WMUX_CLI_S,
+                                      env={**os.environ, **extra})
+    if how != "ok" or out is None:
+        return "busy"
+    if out.returncode != 0:
+        return "gone"
+    try:
+        buffer = json.loads(out.stdout).get("buffer")
+    except (ValueError, AttributeError):
+        return "busy"
+    if buffer not in ("alternate", "normal"):
+        return "busy"
+    _wmux_buffer[surface] = (now, buffer)
+    return buffer
+
+
+def _note_wmux_key(record: dict[str, Any]) -> None:
+    """One line per phone scroll key in phone-wmux-keys.jsonl: when, which pane, which way, what happened."""
+    try:
+        path = root() / "phone-wmux-keys.jsonl"
+        if path.exists() and path.stat().st_size > 512 * 1024:
+            path.replace(path.with_suffix(".jsonl.1"))
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), **record}) + "\n")
+    except OSError:
+        pass
+
+
+def wmux_scroll(surface: str, direction: str) -> dict[str, Any]:
+    """Page Up ("up") or Page Down ("down") typed into a wmux pane by the laptop, for the phone's wmux tab.
+
+    {"ok": True, "state": "sent"} when the key was typed into a full-screen pane; {"ok": True, "state": "normal"}
+    when the pane is a normal screen (nothing typed: the phone scrolls its own copy); otherwise ok False with a
+    "refused", "gone" (no such pane) or "failed" (wmux busy or missing, or the key was not taken) state and a
+    sentence for the phone. Never retried: a key that may have gone is never sent again."""
+    surface = str(surface or "")
+    key = WMUX_SCROLL_KEYS.get(str(direction or ""))
+    if not WMUX_SURFACE.fullmatch(surface) or not key:
+        return {"ok": False, "state": "refused", "text": "That is not a wmux pane and a page key."}
+    if not _wmux_key_lock.acquire(timeout=WMUX_LOCK_S):
+        _note_wmux_key({"surface": surface, "dir": direction, "state": "failed", "why": "queue"})
+        return {"ok": False, "state": "failed", "text": "The laptop is still typing the last keys."}
+    try:
+        buffer = _wmux_pane_buffer(surface)
+        if buffer == "gone":
+            _note_wmux_key({"surface": surface, "dir": direction, "state": "gone"})
+            return {"ok": False, "state": "gone", "text": "The laptop's wmux has no such pane open."}
+        if buffer == "busy":
+            _note_wmux_key({"surface": surface, "dir": direction, "state": "failed", "why": "read"})
+            return {"ok": False, "state": "failed", "text": "The laptop's wmux did not answer."}
+        if buffer != "alternate":
+            _note_wmux_key({"surface": surface, "dir": direction, "state": "normal"})
+            return {"ok": True, "state": "normal", "text": "A normal screen: the phone scrolls its own copy."}
+        sent = _wmux_status(["send-key", key, "--surface", surface], timeout=WMUX_CLI_S)
+        _note_wmux_key({"surface": surface, "dir": direction, "state": "sent" if sent else "failed"})
+        if not sent:
+            _wmux_buffer.pop(surface, None)
+            return {"ok": False, "state": "failed", "text": "The laptop's wmux did not take the key."}
+        return {"ok": True, "state": "sent", "text": "Page Up" if direction == "up" else "Page Down"}
+    finally:
+        _wmux_key_lock.release()
 
 
 _cache: dict[str, tuple[float, Any]] = {}
@@ -957,10 +1088,10 @@ def workers(base: Path | None = None) -> list[dict[str, Any]]:
             "ref": ref, "emoji": "" if private else emoji, "name": "Private workstream" if private else name,
             "state": state, "state_label": STATE_LABEL.get(state, "No agent" if state == "none" else "Unknown"),
             "activity": activity, "is_cos": is_cos,
-            "summary": "" if private else inbox.plain(redact(summary, base))[:220],
+            "summary": "" if private else inbox.plain(redact_shown(summary, base))[:220],
             "age": _age(row.get("started_at") or row.get("launched_at") or row.get("created_at")),
             "task_status": str(row.get("status") or ""),
-            "blocked_reason": "" if private else inbox.plain(redact(str((st or {}).get("blockedReason") or ""), base))[:200],
+            "blocked_reason": "" if private else inbox.plain(redact_shown(str((st or {}).get("blockedReason") or ""), base))[:200],
         })
     return out
 
@@ -981,7 +1112,7 @@ def worker_detail(ref: str, base: Path | None = None) -> dict[str, Any] | None:
         return {"ref": ref, "emoji": "", "name": "Private workstream", "report": PRIVATE_TEXT, "status": "",
                 "messages": []}
     summary = "" if is_cos else str(row.get("summary") or "")
-    report = "" if summary.lower() in ("", "started", "queued", "launching") else redact(summary.replace(" ⏎ ", "\n"), base)
+    report = "" if summary.lower() in ("", "started", "queued", "launching") else redact_shown(summary.replace(" ⏎ ", "\n"), base)
     path = transcript_for(session)
     messages = visible_turns(tail_lines(path, 2 * 1024 * 1024), limit=12, base=base, assistant_only=True) if path else []
     return {"ref": ref, "emoji": emoji, "name": name, "report": report, "status": str(row.get("status") or ""),
@@ -1419,6 +1550,10 @@ RETRY_FRESH_S = 30 * 60    # never retry a message older than this on its own: t
 STUCK_SENDING_S = 150      # "sending" with no typing under way this long: a send that died (bounded at 60 s)
 MATCH_CHARS = 60
 SPILL_MARK = re.compile(r"\s*…\s*\[full message, \d+ characters.*$", re.S)
+# Claude Code 2.1.3xx records a long paste in the transcript wrapped as `<pasted_content id="46c5">…</pasted_content
+# id="46c5">`. The match below never saw past the tag, so a long phone message read as missing, was queued once
+# more, and CoS got it twice.
+PASTE_TAG = re.compile(r"</?pasted_content\b[^>]*>")
 NOTE_STATES = ("queued", "sending", "typed", "checking", "unconfirmed", "expired")
 
 
@@ -1446,6 +1581,7 @@ def _landed_texts(path: Path | None = None) -> list[tuple[float, str, bool]]:
                 and r["attachment"].get("type") == "queued_command":
             texts.append(str(r["attachment"].get("prompt") or ""))
         for text in texts:
+            text = PASTE_TAG.sub(" ", text)
             spilled = bool(SPILL_MARK.search(text))
             norm = _norm(SPILL_MARK.sub("", text)) if spilled else _norm(text)
             if norm:
@@ -1592,6 +1728,9 @@ def _mark(row_id: str, outcome: str) -> None:
         for row in rows:
             if row.get("id") == row_id and row.get("state") != "deleted":
                 row["tries"] = int(row.get("tries", 0)) + 1
+                if outcome != HELD:   # it left the queue: a later requeue starts with no old reason (code review)
+                    for key in HELD_FIELDS:
+                        row.pop(key, None)
                 if outcome == SENT:
                     row["state"] = "typed"
                     row["typed_at"] = now
@@ -1608,38 +1747,202 @@ def flush_outbox() -> int:
     landed. When another thread is already typing, returns 0 at once (that thread delivers in order)."""
     if not _typing_lock.acquire(blocking=False):
         return 0
-    landed = 0
     try:
-        while True:
-            row = _next_queued()
-            if row is None:
-                break
-            if int(row.get("retries", 0)) > 0:
-                # A retry: the first copy may have landed since (a draft left in the box, submitted by hand).
-                prove_outbox(cos_idle=False)
-                if next((r.get("state") for r in _outbox() if r.get("id") == row.get("id")), "") != "queued":
-                    continue
-            started = time.monotonic()
-            if not _claim(str(row.get("id"))):   # a restart from here leaves it "checking", never retyped blind
-                continue   # deleted (or taken) since _next_queued read it: never typed
-            try:
-                outcome = _type_into_cos(str(row.get("text") or ""))
-            except Exception as error:  # noqa: BLE001  an error here left the row "sending" for
-                # 20 minutes, shown as Delivered, while later messages went ahead of it. The transcript decides.
-                inbox.log(f"phone console: a send failed mid-way ({type(error).__name__}); checking the transcript")
-                outcome = UNSURE
-            finally:
-                _typing_row.pop("id", None)
-            _mark(str(row.get("id")), outcome)
-            inbox.log(f"phone console: guard {outcome} in {int((time.monotonic() - started) * 1000)} ms")
-            if outcome != SENT:
-                break
-            landed += 1
+        landed, held_id = flush_locked()
     finally:
         _typing_lock.release()
     if landed:
         inbox.log(f"phone console: {landed} queued message(s) reached CoS")
+    if held_id:
+        try:
+            _note_held(held_id)
+        except Exception as error:  # noqa: BLE001  the message still waits and retries; only the reason is missing
+            _note_problem("held-why", f"phone console: reading why a message waits failed ({type(error).__name__})")
     return landed
+
+
+def flush_locked() -> tuple[int, str]:
+    """flush_outbox's loop, for a caller that already holds _typing_lock. Returns (landed, id of a held row)."""
+    landed = 0
+    held_id = ""
+    while True:
+        row = _next_queued()
+        if row is None:
+            break
+        if int(row.get("retries", 0)) > 0:
+            # A retry: the first copy may have landed since (a draft left in the box, submitted by hand).
+            prove_outbox(cos_idle=False)
+            if next((r.get("state") for r in _outbox() if r.get("id") == row.get("id")), "") != "queued":
+                continue
+        started = time.monotonic()
+        if not _claim(str(row.get("id"))):   # a restart from here leaves it "checking", never retyped blind
+            continue   # deleted (or taken) since _next_queued read it: never typed
+        try:
+            outcome = _type_into_cos(str(row.get("text") or ""))
+        except Exception as error:  # noqa: BLE001  an error here left the row "sending" for
+            # 20 minutes, shown as Delivered, while later messages went ahead of it. The transcript decides.
+            inbox.log(f"phone console: a send failed mid-way ({type(error).__name__}); checking the transcript")
+            outcome = UNSURE
+        finally:
+            _typing_row.pop("id", None)
+        _mark(str(row.get("id")), outcome)
+        inbox.log(f"phone console: guard {outcome} in {int((time.monotonic() - started) * 1000)} ms")
+        if outcome != SENT:
+            if outcome == HELD:
+                held_id = str(row.get("id"))
+            break
+        landed += 1
+    return landed, held_id
+
+
+# --- why a message waits ----------------------------------------------------------------------------------------------
+# A phone message once waited nine minutes while the phone said "CoS is busy": CoS was idle, but the CoS box on the
+# laptop held unsent text, so the guard (rightly) never typed over it. Now each held try records why (busy, a draft in the
+# box, a prompt, an unreadable box). A draft that stays unchanged for DRAFT_ALERT_S pushes one alert to the phone, the
+# CoS header says so, and the turn carries the reason for apps that show it. A draft that keeps changing is someone
+# typing there, so it never pushes. The guard is unchanged: nothing ever types over or clears the box.
+
+HELD_CHECK_S = 30       # at most one extra screen read per waiting message this often
+DRAFT_ALERT_S = 180     # an unchanged draft holding a phone message this long pushes once
+HELD_NOTE = {"busy": "Waiting, CoS is busy",
+             "draft": "Waiting: unsent text is in the CoS box on the laptop",
+             "dialog": "Waiting: CoS has a dialog open. Answer it in the CoS tab",
+             "unreadable": "Waiting: the laptop can't read the CoS box"}
+DRAFT_STATUS = "unsent text in its box on the laptop"
+# One plain line.
+DRAFT_ACTIVITY = "Waiting: unsent text is in the CoS box on the laptop. Yours goes in after it."
+
+# One screen read, classified the way the guard does. A draft is reported only as a checksum, so an unchanged draft
+# can be told from typing; its text is never printed, stored or logged.
+_HELD_SCRIPT = r'''source "$1" >/dev/null 2>&1 || { echo unknown; exit 0; }
+s="$(CIG_READ_LINES=200 cig_read "$2")"
+[[ -n "$s" ]] || { echo unreadable; exit 0; }
+printf '%s\n' "$s" | awk 'NF { nb++; l = tolower($0); if (l ~ /enter to (confirm|select|continue)|esc to (cancel|go back|close)/) f = nb
+  if ($0 ~ /^[[:space:]]*──────────/) r = nb } END { exit !(f && nb - f < 3 && r < f) }' && { echo dialog; exit 0; }
+printf '%s\n' "$s" | screen_is_busy && { echo busy; exit 0; }
+case "$(printf '%s\n' "$s" | cig_composer_state)" in
+  claude-text)
+    d="$(printf '%s\n' "$s" | cig_claude_draft)"
+    if cig_own_paste "$2" "$d"; then echo own-paste
+    else echo "draft $(printf '%s' "$d" | cksum | cut -d' ' -f1)"; fi ;;
+  amp-text) echo draft ;;
+  amp-empty|claude-empty) echo empty ;;
+  *) echo unknown ;;
+esac'''
+
+
+def _held_reason() -> tuple[str, str]:
+    """(why, draft checksum) for a message the guard just held: busy | draft | dialog | unreadable."""
+    if os.environ.get("PHONE_SEND_DRY") == "1" or os.environ.get("SWITCHBOARD_TEST_SANDBOX") == "1":
+        why, _, sig = (os.environ.get("PHONE_HELD_WHY") or "busy").partition(":")
+        return why, sig
+    try:
+        if cos_status().get("state") == "blocked":
+            return "dialog", ""
+    except Exception:  # noqa: BLE001  the screen read below still answers
+        pass
+    try:
+        ref = cos_target().get("ref", "")
+    except Exception:  # noqa: BLE001
+        ref = ""
+    if not ref:
+        return "unreadable", ""
+    import bounded_run  # noqa: PLC0415
+    how, proc = bounded_run.run_status(["bash", "-c", _HELD_SCRIPT, "_", str(SCRIPTS / "lib" / "cmux-inject-guard.sh"),
+                                        ref], 30)
+    if how != "ok" or proc is None:
+        return "unreadable", ""
+    word, _, sig = (proc.stdout or "").strip().partition(" ")
+    if word == "dialog":   # a Claude Code dialog at the bottom of the pane: put it on the phone now
+        try:
+            import cos_dialog  # noqa: PLC0415
+            threading.Thread(target=cos_dialog.check, name="cos-dialog-now", daemon=True).start()
+        except Exception:  # noqa: BLE001
+            pass
+        return "dialog", ""
+    if word == "draft":
+        return "draft", sig.strip()
+    if word in ("unreadable", "unknown"):
+        return "unreadable", ""
+    return "busy", ""   # busy, the guard's own paste (it submits that itself) or a box that just emptied
+
+
+def _push_draft(waiting: int) -> str:
+    """One phone alert: a message is waiting behind unsent text in the CoS box. Returns app_push's result."""
+    try:
+        import app_push  # noqa: PLC0415
+        return str(app_push.add("cos-draft", held=waiting).get("result") or "")
+    except Exception as error:  # noqa: BLE001
+        return "error:" + type(error).__name__
+
+
+# The box's state between checks lives only in memory: the draft checksum would let a short draft ("ok", "yes") be
+# guessed back, so it never goes into the outbox file (code review). A server restart just starts the clock again.
+_box: dict[str, Any] = {"checked": 0.0, "sig": "", "since": 0.0, "why": ""}
+HELD_FIELDS = ("held_why", "held_since", "draft_alerted_at")
+
+
+def _note_held(row_id: str = "") -> None:
+    """After a held try: record why on every queued row (an Inbox echo line can be the one ahead of a phone message,
+    code review), and push once when the same draft has held the oldest phone message for DRAFT_ALERT_S."""
+    now = time.time()
+    if not any(r.get("state") == "queued" for r in _outbox()):
+        return
+    if now - float(_box.get("checked") or 0) < HELD_CHECK_S:
+        # No new screen read yet: a message queued since the last one takes the reason that read found.
+        why = str(_box.get("why") or "")
+        if why:
+            with _outbox_lock:
+                rows = _outbox()
+                fresh = [r for r in rows if r.get("state") == "queued" and not r.get("held_why")]
+                for row in fresh:
+                    row["held_why"], row["held_since"] = why, inbox.iso(datetime.now(timezone.utc))
+                if fresh:
+                    _save_outbox(rows)
+        return
+    _box["checked"] = now
+    why, sig = _held_reason()
+    _box["why"] = why
+    if why == "draft" and sig:
+        if sig != _box.get("sig"):
+            _box["sig"], _box["since"] = sig, now
+    else:
+        _box["sig"], _box["since"] = "", 0.0
+    # An empty checksum (an Amp box) cannot tell typing from a left draft, so it never pushes.
+    stale = bool(_box["sig"]) and now - float(_box["since"]) >= DRAFT_ALERT_S
+    alert_id, waiting = "", 0
+    with _outbox_lock:
+        rows = _outbox()
+        stamp = inbox.iso(datetime.now(timezone.utc))
+        queued = [r for r in rows if r.get("state") == "queued"]
+        for row in queued:
+            if row.get("held_why") != why:
+                row["held_why"], row["held_since"] = why, stamp
+        first = next((r for r in queued if not r.get("echo")), None)
+        if why == "draft" and stale and first is not None and not first.get("draft_alerted_at"):
+            first["draft_alerted_at"] = stamp   # claimed under the lock: a second thread never pushes it again
+            alert_id = str(first.get("id"))
+        waiting = sum(1 for r in queued if not r.get("echo"))
+        _save_outbox(rows)
+    if not alert_id:
+        return
+    result = _push_draft(waiting)
+    inbox.log(f"phone console: a phone message has waited {DRAFT_ALERT_S // 60} min behind unsent text in the CoS "
+              f"box; alert {result}")
+    if not result.startswith("error"):
+        return
+    with _outbox_lock:   # the push failed: release the claim, so the next check tries again
+        rows = _outbox()
+        for r in rows:
+            if r.get("id") == alert_id:
+                r.pop("draft_alerted_at", None)
+        _save_outbox(rows)
+
+
+def held_draft() -> bool:
+    """Whether the oldest waiting phone message is held by unsent text in the CoS box."""
+    first = next((r for r in _outbox() if r.get("state") == "queued" and not r.get("echo")), None)
+    return bool(first and first.get("held_why") == "draft")
 
 
 LEGACY_STATE = {"sending": "queued", "checking": "queued", "typed": "delivered"}   # what apps before 1.5.3 know
@@ -1664,7 +1967,10 @@ def outbox_view(timeline: bool = False) -> list[dict[str, Any]]:
                 continue
             state = LEGACY_STATE.get(state, state)
         text, images = phone_uploads.split_images(str(r.get("text") or ""))
-        out.append({"id": r.get("id"), "state": state, "text": redact(text), "at": r.get("at"), "images": images})
+        item = {"id": r.get("id"), "state": state, "text": redact(text), "at": r.get("at"), "images": images}
+        if r.get("state") == "queued" and r.get("held_why") in HELD_NOTE:
+            item["why"], item["note"] = r["held_why"], HELD_NOTE[r["held_why"]]   # apps from 1.5.7 show the note
+        out.append(item)
     return out[-20:]
 
 
@@ -1694,9 +2000,17 @@ def outbox_turns(turns: list[dict[str, Any]], timeline: bool) -> list[dict[str, 
         if timeline:
             turn["pending"] = state
             turn["outbox_id"] = str(r.get("id"))
+            why = r.get("held_why") if state == "queued" else None
+            if why in HELD_NOTE:
+                turn["pending_why"], turn["pending_note"] = why, HELD_NOTE[why]
         else:
             turn["text"] = (turn["text"] + "\n\n*" + LEGACY_NOTE[state] + "*").strip()
         extra.append(turn)
+        if timeline and turn.get("pending_why") == "draft":
+            # A laptop line under the message (apps that show activity lines), so "Waiting, CoS is busy" under the
+            # bubble is never the only word on it.
+            extra.append({"id": "ob-held-" + str(r.get("id")), "role": "activity", "text": DRAFT_ACTIVITY,
+                          "at": turn["at"]})
     if not extra:
         return turns
     return sorted(turns + extra, key=lambda t: inbox.parse_time(t.get("at")).timestamp())
@@ -1984,12 +2298,24 @@ def cos_view(base: Path | None = None, n: int = TURNS_MAX, activity: bool = Fals
         turns, status = snap["turns"], snap["status"]
     else:
         turns, status = _cos_parts(base)
+    if status.get("state") not in ("working", "blocked") and held_draft():
+        # The header reads "CoS · Unsent text in its box on the laptop" (every app shows a label for an unknown state).
+        status = {**status, "state": "draft", "label": DRAFT_STATUS}
     turns = outbox_turns(merge_echo(turns, activity), timeline)
     turns, has_older = page_of(turns, n, activity)
     outbox = outbox_view(timeline)
     digest = hashlib.sha1(json.dumps([turns[-1]["id"] if turns else "", len(turns), status, outbox],
                                      sort_keys=True).encode()).hexdigest()[:16]
-    return {"version": digest, "status": status, "turns": turns, "outbox": outbox, "has_older": has_older}
+    out = {"version": digest, "status": status, "turns": turns, "outbox": outbox, "has_older": has_older}
+    try:
+        import cos_dialog  # noqa: PLC0415  a dialog in the CoS pane, its options as buttons
+        dialog = cos_dialog.current()
+        if dialog:
+            out["dialog"] = dialog
+            out["version"] = hashlib.sha1((digest + dialog["id"] + str(dialog["cursor"])).encode()).hexdigest()[:16]
+    except Exception:  # noqa: BLE001  the chat still shows
+        pass
+    return out
 
 
 def cos_older(before: str, n: int = PAGE, activity: bool = True, timeline: bool = False) -> dict[str, Any]:
@@ -2129,7 +2455,7 @@ def kind_of(rel: str) -> str:
     return "other"
 
 
-NOTE_URL = re.compile(r"^https?://(?:127\.0\.0\.1|(?:obsidian\.)?localhost)(?::\d+)?/(n|c)/([0-9a-f]{6,40})/?$", re.I)
+NOTE_URL = re.compile(r"^https?://(?:127\.0\.0\.1|(?:obsidian\.)?localhost)(?::\d+)?/(n|v|c)/([0-9a-f]{6,40})/?$", re.I)
 OPEN_URL = re.compile(r"^https?://(?:127\.0\.0\.1|(?:obsidian\.)?localhost)(?::\d+)?/(?:open|view)\?(.*)$", re.I)
 ABSOLUTE = re.compile(r"^(?:[A-Za-z]:[\\/]|/)")
 
@@ -2140,9 +2466,75 @@ def _unc(text: str) -> bool:
     return str(text).replace("\\", "/").startswith("//")
 
 
+# --- full-message files ----------------------------------------------------------------------------------------------
+#
+# Every link CoS shows opens on the phone. A long report or steer
+# reaches CoS as " … [full message, N characters: C:\Users\…\.switchboard\messages\wmux-<n>.md: read that file …]". The
+# rest of ~/.switchboard stays hard-denied (keys live there); only a plain message file in its messages folder opens, as a
+# note, and only once a CoS reply or a report in the CoS chat names it (every send over 300 characters spills there,
+# steers and briefs too, and the names are guessable timestamps), after the same identifier and key scan every note
+# gets.
+
+MESSAGE_FILE = re.compile(r"[A-Za-z][A-Za-z0-9]{0,15}-[0-9]{6,20}\.md", re.ASCII)
+
+
+def messages_dir() -> Path:
+    """The folder wmux spills long sends into: the writer's setting (cmux-shim.py spill_dir) when set."""
+    spill = os.environ.get("SWITCHBOARD_WMUX_SPILL_DIR")
+    if spill:
+        return Path(spill)
+    return Path(os.environ.get("SWITCHBOARD_STATE_HOME") or Path.home() / ".switchboard") / "messages"
+
+
+def _message_target(plain: Path) -> Target | None:
+    """A full-message file named exactly <sender>-<digits>.md directly in the messages folder, else None."""
+    if not MESSAGE_FILE.fullmatch(plain.name):
+        return None
+    folder = messages_dir()
+    if os.path.normcase(os.path.abspath(str(plain.parent))) != os.path.normcase(os.path.abspath(str(folder))):
+        return None
+    return Target(folder, plain.name, "note")
+
+
+def is_message_target(target: Target) -> bool:
+    try:
+        return (os.path.normcase(os.path.abspath(str(target.checkout))) ==
+                os.path.normcase(os.path.abspath(str(messages_dir()))))
+    except (OSError, ValueError):
+        return False
+
+
+def _message_refusal(target: Target) -> str:
+    """Why a full-message file may not open: a name or kind other than <sender>-<digits>.md, no CoS reply or report
+    naming it, a link, too big, or a key or private identifier in it."""
+    if "/" in target.rel or not MESSAGE_FILE.fullmatch(target.rel) or target.kind != "note":
+        return "path"
+    if not named_in_reports(f"{messages_dir().name}/{target.rel}"):
+        return "message file no report names"
+    path = target.path
+    try:
+        if path.is_symlink():
+            return "link"
+        real = path.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return "missing"
+    if not real.is_file() or not _under(real, messages_dir().resolve()):
+        return "outside the vault"
+    if real.name.lower() != target.rel.lower():
+        return "link"
+    if real.stat().st_size > FILE_MAX:
+        return "too large"
+    if holds_private_file(real):
+        return "holds a private identifier or key"
+    return ""
+
+
 def _from_absolute(raw: str) -> Target | None:
     if _unc(raw) or "\x00" in raw:
         return None
+    message = _message_target(Path(os.path.abspath(raw)))
+    if message is not None:
+        return message
     base = root().resolve()
     plain = Path(os.path.abspath(raw))
     artifacts = phone_files.artifact_roots()
@@ -2171,6 +2563,27 @@ def _from_absolute(raw: str) -> Target | None:
     return None
 
 
+def landed_or_live(rel: str, kind: str = "") -> Target:
+    """A vault-relative file: main's copy when it is there, else the newest copy in a live task's worktree (an "Open on
+    phone" link to a page still in a worker's worktree used to make the phone say the laptop did not answer). The caller still applies `refusal`, so the worktree copy passes the
+    same gates as main's. Neither copy: main's Target, which `refusal` calls "missing"."""
+    base = root()
+    rel = rel.replace("\\", "/").lstrip("/")
+    if (base / rel).is_file():
+        return Target(base, rel, kind)
+    best: tuple[float, Path] | None = None
+    for checkout in live_checkouts():
+        try:
+            path = checkout / rel
+            if path.is_file():
+                mtime = path.stat().st_mtime
+                if best is None or mtime > best[0]:
+                    best = (mtime, checkout)
+        except (OSError, ValueError):
+            continue
+    return Target(best[1], rel, kind) if best else Target(base, rel, kind)
+
+
 def resolve(ref: str) -> Target | str:
     """A link or path from a CoS turn, report or inbox card, as a vault file. Returns a Target, "browser" for a
     link the phone opens in its own browser, or "" when it is no file the phone can show."""
@@ -2184,7 +2597,7 @@ def resolve(ref: str) -> Target | str:
     if m:
         import review_surface  # noqa: PLC0415
         kind, link_id = m.group(1).lower(), m.group(2).lower()
-        if kind == "n":
+        if kind in ("n", "v"):   # /v/ is the desktop note view (note_view.py), /n/ its Edit in Obsidian link
             rel = review_surface.note_for_link_id(link_id, root())
             if rel:
                 return Target(root(), rel if rel.endswith(".md") else rel + ".md", "note")
@@ -2218,7 +2631,7 @@ def resolve(ref: str) -> Target | str:
             return ""
         if not Path(rel).suffix:
             rel += ".md"
-        return Target(root(), rel)
+        return landed_or_live(rel)
     if low.startswith("file://"):
         raw = unquote(urlsplit(ref).path)
         if re.match(r"^/[A-Za-z]:/", raw):
@@ -2238,7 +2651,7 @@ def resolve(ref: str) -> Target | str:
         found = phone_files.by_file_name(rel)
         if found:
             return Target(root(), found)
-    return Target(root(), rel)
+    return landed_or_live(rel)
 
 
 def _git_ignored(checkout: Path, rel: str) -> bool:
@@ -2281,6 +2694,8 @@ def refusal(target: Target) -> str:
     parts = tuple(p.lower() for p in rel.split("/") if p)
     if not parts or any(p in ("..", ".") or ":" in p for p in parts):
         return "path"
+    if is_message_target(target):
+        return _message_refusal(target)
     if target.checkout.resolve() == root().resolve() and phone_files.owner_scope(rel):
         return _owner_refusal(target)
     if parts[0] in BLOCKED_TOP or parts[:2] in BLOCKED_PAIRS:
@@ -2399,8 +2814,34 @@ def _near(note: Target, link: str) -> Target | None:
     return None
 
 
-def inline(text: str, note: Target) -> str:
+class Links:
+    """How the note renderer links images and other files. These defaults are the phone's: text redacted, every
+    file checked by ``refusal``, images through /file and links through /view. The desktop note view
+    (note_view.py, served by the link server at /v/<id>) passes its own, so the laptop and the phone render a
+    note the same way."""
+
+    redact = True
+
+    def allowed(self, target: Target) -> bool:
+        return not refusal(target)
+
+    def view(self, ref: str) -> str:
+        return ref if ref.lower().startswith("https://claude.ai/") else view_href(ref)
+
+    def image(self, target: Target) -> str:
+        return file_href(target)
+
+    def bare(self, url: str) -> str:
+        """A bare URL in the text (the phone sends every one, claude.ai included, through /view)."""
+        return view_href(url)
+
+
+PHONE_LINKS = Links()
+
+
+def inline(text: str, note: Target, links: Links | None = None) -> str:
     """Inline Markdown to escaped HTML: images, wikilinks, links, code, bold, italic. Everything else is text."""
+    links = links or PHONE_LINKS
     tokens: list[str] = []
 
     def keep(markup: str) -> str:
@@ -2408,10 +2849,14 @@ def inline(text: str, note: Target) -> str:
         return f"\x00{len(tokens) - 1}\x00"
 
     def image(target: Target | None, alt: str) -> str:
-        if not target or target.kind != "image" or refusal(target):
+        if not target or target.kind != "image" or not links.allowed(target):
             return keep(f'<span class="refused">{esc(REFUSED)}</span>')
-        return keep(f'<a href="{esc(view_href(str(target.path)))}"><img src="{esc(file_href(target))}" '
-                    f'alt="{esc(alt)}"></a>')
+        src = links.image(target)
+        if not src:
+            return keep(f'<span class="refused">{esc(alt or Path(target.rel).name)}</span>')
+        img = f'<img src="{esc(src)}" alt="{esc(alt)}">'
+        href = links.view(str(target.path))
+        return keep(f'<a href="{esc(href)}">{img}</a>' if href else img)
 
     text = text.replace("\x00", "")
     text = re.sub(r"`([^`]+)`", lambda m: keep(f"<code>{esc(m.group(1))}</code>"), text)
@@ -2422,29 +2867,33 @@ def inline(text: str, note: Target) -> str:
         target, _, label = m.group(1).partition("|")
         found = _near(note, target)
         label = label or Path(target).stem
-        ok = found is not None and not refusal(found)
-        return keep(f'<a href="{esc(view_href(str(found.path)))}">{esc(label)}</a>') if ok else esc(label)
+        ok = found is not None and links.allowed(found)
+        return keep(f'<a href="{esc(links.view(str(found.path)))}">{esc(label)}</a>') if ok else esc(label)
     text = re.sub(r"\[\[([^\]]+)\]\]", wiki, text)
 
     def link(m: re.Match[str]) -> str:
         label, href = m.group(1), m.group(2)
         if re.match(r"^(https?|obsidian|file)://", href, re.I):
-            dest = href if href.lower().startswith("https://claude.ai/") else view_href(href)
+            dest = links.view(href)
         else:
             found = _near(note, href)
-            dest = view_href(str(found.path)) if found is not None and not refusal(found) else ""
+            dest = links.view(str(found.path)) if found is not None and links.allowed(found) else ""
         return keep(f'<a href="{esc(dest)}">{esc(label)}</a>') if dest else esc(label)
     text = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", link, text)
-    text = re.sub(r"(?<![\w\"=/])((?:https?|obsidian)://[^\s<>()\"]+)", lambda m: keep(f'<a href="{esc(view_href(m.group(1)))}">{esc(m.group(1))}</a>'), text)
+    text = re.sub(r"(?<![\w\"=/])((?:https?|obsidian)://[^\s<>()\"]+)", lambda m: keep(f'<a href="{esc(links.bare(m.group(1)))}">{esc(m.group(1))}</a>'), text)
     text = esc(text)
     text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text)
     text = re.sub(r"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])", r"<i>\1</i>", text)
     return re.sub(r"\x00(\d+)\x00", lambda m: tokens[int(m.group(1))], text)
 
 
-def markdown_html(text: str, note: Target) -> str:
+def markdown_html(text: str, note: Target, links: Links | None = None) -> str:
     """A small, safe Markdown renderer: no raw HTML passes, every character is escaped."""
-    text = redact_owner(text) if phone_files.owner_scope(note.rel) else redact(text, limit=NOTE_MAX)
+    links = links or PHONE_LINKS
+    if links.redact:
+        text = redact_owner(text) if phone_files.owner_scope(note.rel) else redact(text, limit=NOTE_MAX)
+    else:
+        text = text[:NOTE_MAX]
     lines = [ln[:LINE_MAX] for ln in text.replace("\r\n", "\n").split("\n")]
     if lines and lines[0].strip() == "---":
         end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), 0)
@@ -2456,7 +2905,7 @@ def markdown_html(text: str, note: Target) -> str:
 
     def flush() -> None:
         if para:
-            out.append(f"<p>{'<br>'.join(inline(p, note) for p in para)}</p>")
+            out.append(f"<p>{'<br>'.join(inline(p, note, links) for p in para)}</p>")
             para.clear()
 
     def close_lists() -> None:
@@ -2487,7 +2936,7 @@ def markdown_html(text: str, note: Target) -> str:
             flush()
             close_lists()
             level = len(m.group(1))
-            out.append(f"<h{level}>{inline(m.group(2), note)}</h{level}>")
+            out.append(f"<h{level}>{inline(m.group(2), note, links)}</h{level}>")
             i += 1
             continue
         if stripped.startswith("|") and i + 1 < len(lines) and re.match(r"^\|?\s*:?-{3,}", lines[i + 1].strip()):
@@ -2499,8 +2948,8 @@ def markdown_html(text: str, note: Target) -> str:
             while i < len(lines) and lines[i].strip().startswith("|"):
                 rows.append([c.strip() for c in lines[i].strip().strip("|").split("|")])
                 i += 1
-            body = "".join("<tr>" + "".join(f"<td>{inline(c, note)}</td>" for c in r) + "</tr>" for r in rows)
-            out.append('<div class="tablewrap"><table><thead><tr>' + "".join(f"<th>{inline(c, note)}</th>" for c in head)
+            body = "".join("<tr>" + "".join(f"<td>{inline(c, note, links)}</td>" for c in r) + "</tr>" for r in rows)
+            out.append('<div class="tablewrap"><table><thead><tr>' + "".join(f"<th>{inline(c, note, links)}</th>" for c in head)
                        + f"</tr></thead><tbody>{body}</tbody></table></div>")
             continue
         m = re.match(r"^(\s*)([-+]|\*|\d+[.)])\s+(.*)$", line)
@@ -2516,7 +2965,7 @@ def markdown_html(text: str, note: Target) -> str:
                 out.append(f"<{tag}>")
                 lists.append(tag)
             item = re.sub(r"^\[( |x|X)\]\s+", lambda c: "☑ " if c.group(1).strip() else "☐ ", m.group(3))
-            out.append(f"<li>{inline(item, note)}</li>")
+            out.append(f"<li>{inline(item, note, links)}</li>")
             i += 1
             continue
         if stripped.startswith(">"):
@@ -2526,7 +2975,7 @@ def markdown_html(text: str, note: Target) -> str:
             while i < len(lines) and lines[i].strip().startswith(">"):
                 quoted.append(lines[i].strip()[1:].strip())
                 i += 1
-            out.append("<blockquote>" + "<br>".join(inline(q, note) for q in quoted) + "</blockquote>")
+            out.append("<blockquote>" + "<br>".join(inline(q, note, links) for q in quoted) + "</blockquote>")
             continue
         if re.fullmatch(r"-{3,}", stripped):
             flush()
@@ -2552,15 +3001,19 @@ def compare_items(target: Target) -> tuple[str, list[tuple[str, Target | None]]]
         text = note.path.read_text(encoding="utf-8", errors="replace")
         m = re.search(r"^#\s+(.+)$", text, re.M)
         title = m.group(1).strip() if m else title
+        # Newer notes list each image as a Markdown link, "1. Label: [a.png](dir/a.png)"; older notes use an Obsidian
+        # link, "1. Label: [[a.png]]". Both count (the phone showed every compare page as "Not available on the phone"
+        # when only the older form was read).
         section = text.split("## Each image", 1)
         if len(section) == 2:
             for line in section[1].splitlines():
-                m = re.match(r"^\s*\d+\.\s+(.+?):\s*!?\[\[([^\]]+)\]\]", line)
+                m = re.match(r"^\s*\d+\.\s+(.+?):\s*(?:!?\[\[([^\]]+)\]\]|!?\[[^\]]*\]\(<?([^)>]+)>?\))", line)
                 if m:
-                    items.append((m.group(1), _near(note, m.group(2))))
+                    items.append((m.group(1), _near(note, m.group(2) or m.group(3))))
         if not items:
-            for m in re.finditer(r"!\[\[([^\]]+)\]\]", text):
-                items.append((Path(m.group(1)).stem, _near(note, m.group(1))))
+            for m in re.finditer(r"!\[\[([^\]]+)\]\]|!\[([^\]]*)\]\(<?([^)>]+)>?\)", text):
+                link = m.group(1) or m.group(3)
+                items.append((m.group(2) or Path(link).stem, _near(note, link)))
         return title, items
     page_text = target.path.read_text(encoding="utf-8", errors="replace")
     m = re.search(r"<title>([^<]*)</title>", page_text, re.I)
@@ -2634,6 +3087,8 @@ def render_view(target: Target) -> bytes:
     """HTML for a note, a compare page or an image. (PDFs go to the app's own PDF viewer through /file.)"""
     if target.kind == "note":
         text = target.path.read_text(encoding="utf-8", errors="replace")
+        if is_message_target(target):
+            return page("Full message", markdown_html(text, target))
         title = redact_owner(Path(target.rel).stem) if phone_files.owner_scope(target.rel) else redact(Path(target.rel).stem)
         return page(title, f'<p class="path">{esc(target.rel)}</p>' + markdown_html(text, target))
     if target.kind == "compare":
@@ -2649,8 +3104,7 @@ def render_view(target: Target) -> bytes:
 
 # --- review pages as they are ---------------------------------------------------------------------
 #
-# The owner, Dec 11 2026: "In the future (with links like this) I need something clickable. I can't
-# open that file link." A compare page image_compare built (a compare note sits beside it) still opens as the
+# A review page link from the laptop opens on the phone. A compare page image_compare built (a compare note sits beside it) still opens as the
 # swipeable image carousel above. Any other review page (the README before and after, the Pictures cleanup pilot)
 # opens as the page itself: its local images inlined when the phone may see them, its GitHub images through
 # /remote-img, served under a sandbox policy that lets it fetch nothing else and reach no cookie or API.
@@ -2765,12 +3219,78 @@ def remote_image(url: str) -> tuple[str, bytes] | None:
             pass
     return ctype, data
 
+# The phone never waits on a slow check: the first privacy scan of
+# a 3.8 MB review page in a worker's worktree took 21 s, and the app gives up at 20 s with "The laptop didn't answer
+# in time". `refusal_within` answers within CHECK_BUDGET_S; a check still running carries on in the background (its
+# verdict is cached by holds_private_file), and the phone gets a plain page saying so. Every app version opens a
+# "note" answer in its viewer, so the notice needs no app update.
+CHECK_BUDGET_S = 2.0
+CHECKS_MAX = 8
+NOT_LANDED = "This page has not landed yet"
+STILL_CHECKING = "Still checking this page"
+_checks: dict[tuple[str, str], dict[str, Any]] = {}
+_checks_lock = threading.Lock()
+
+
+def _run_check(key: tuple[str, str], job: dict[str, Any], target: Target) -> None:
+    try:
+        job["result"] = refusal(target)
+    except Exception as error:  # noqa: BLE001  a check that fails refuses
+        job["result"] = f"check failed ({type(error).__name__})"
+    finally:
+        job["done"].set()
+        with _checks_lock:
+            if _checks.get(key) is job:
+                _checks.pop(key, None)
+
+
+def refusal_within(target: Target, budget: float | None = None) -> str | None:
+    """refusal(target), or None when it has not finished within `budget` seconds (CHECK_BUDGET_S). The check keeps
+    running in the background, one per file, so the next open gets the cached verdict. None also when CHECKS_MAX
+    checks already run: the phone is told to try again, never shown the file."""
+    budget = CHECK_BUDGET_S if budget is None else budget
+    key = (str(target.checkout), target.rel)
+    with _checks_lock:
+        job = _checks.get(key)
+        if job is None:
+            if len(_checks) >= CHECKS_MAX:
+                return None
+            job = {"done": threading.Event(), "result": None}
+            _checks[key] = job
+            try:
+                threading.Thread(target=_run_check, args=(key, job, target), name="phone-file-check",
+                                 daemon=True).start()
+            except RuntimeError:   # no thread to run it on: refuse, and never leave the file stuck
+                _checks.pop(key, None)
+                return "check could not start"
+    if job["done"].wait(budget):
+        return str(job["result"] or "")
+    return None
+
+
+def notice_page(title: str) -> bytes:
+    """A plain page for a file the phone cannot show yet: not landed, or still being checked."""
+    hint = ("It is not on main and no running task has it. Open the link again once its task finishes."
+            if title == NOT_LANDED else "The laptop is checking it for keys and private details. Open the link "
+            "again in a minute.")
+    return page(title, f'<h1>{esc(title)}</h1><p class="hint">{esc(hint)}</p>')
+
+
 def resolve_payload(ref: str) -> dict[str, Any]:
-    """What the app should do with a tapped link: open the viewer, the PDF viewer, the phone browser, or say no."""
+    """What the app should do with a tapped link: open the viewer, the PDF viewer, the phone browser, or say no.
+    Answers within about CHECK_BUDGET_S: a file not landed, or one whose check is still running, opens the viewer
+    on a plain notice page (served by /view) instead of keeping the phone waiting."""
     got = resolve(ref)
     if got == "browser":
         return {"kind": "browser"}
-    if not isinstance(got, Target) or refusal(got):
+    if not isinstance(got, Target):
+        return {"kind": "refused", "message": REFUSED}
+    why = refusal_within(got)
+    if why is None or why == "missing":
+        # No file name before the check has passed: a /c/ or /n/ link names a path the phone never saw.
+        return {"kind": "note", "url": view_href(ref), "name": "",
+                "message": STILL_CHECKING if why is None else NOT_LANDED}
+    if why:
         return {"kind": "refused", "message": REFUSED}
     if got.kind == "pdf":
         return {"kind": "pdf", "url": file_href(got), "name": Path(got.rel).name}

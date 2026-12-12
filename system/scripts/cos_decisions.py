@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+from datetime import timedelta
 import os
 import re
 import threading
@@ -208,7 +209,11 @@ def item(entry: dict[str, Any], row: dict[str, Any] | None) -> dict[str, Any]:
         lean_line = f"CoS leans ({entry['lean']})" + (f": {reason}" if reason else ".")
     where = (f"Your pick goes to the {name} task as a steer" + (" and continues it." if task_id and not live else ".")
              if task_id else "Your pick is recorded as a ruling and goes to CoS.")
-    body = "\n\n".join(x for x in (context, lean_line, where) if x)
+    body = inbox.shown("\n\n".join(x for x in (context, lean_line, where) if x))
+    # The opened card carries the task's whole report under CoS's own framing, so it holds enough detail to decide.
+    report = inbox.report_detail(str((row or {}).get("summary") or "")) if task_id and row else ""
+    if report:
+        body += "\n\n**The worker's report:**\n\n" + report
     version = hashlib.sha256(f"{entry['id']}|{entry.get('options')}|{entry.get('lean')}".encode()).hexdigest()[:12]
     return {
         "key": KEY_PREFIX + entry["id"], "kind": "ruling", "task_id": task_id or None, "qid": "",
@@ -219,7 +224,7 @@ def item(entry: dict[str, Any], row: dict[str, Any] | None) -> dict[str, Any]:
         "continues": bool(task_id) and not live, "options": options, "version": version,
         "note": "Raised by CoS.", "section": "needs_you",
         "situation": fmt.sentences(fmt.second_person(inbox.plain(context)), 2) or inbox.plain(question),
-        "body": inbox.shown(body), "title": inbox.plain(question),
+        "body": body, "title": inbox.plain(question),
         "actions": [inbox._action(*inbox.SNOOZE)], "composer": {"enabled": True, "hint": "Answer in your own words"},
         "swipe": {"dismiss": True, "later": True}, "links": [],
     }
@@ -239,7 +244,11 @@ def open_items(led: Any, folded: dict[str, int], answered: dict[str, str]) -> li
     return out
 
 
-def option_labels() -> list[set[str]]:
-    """Open decisions' option labels, so the same ask parsed from CoS chat (inbox_more.cos_asks) is not shown twice."""
+def option_labels(hours: float = 24) -> list[set[str]]:
+    """Option labels of decisions open now or settled in the last `hours`, so the same ask parsed from CoS chat
+    (inbox_more.cos_asks) is not shown twice, and never comes back once its decision is answered (a chat ask used to
+    reappear beside its answered decision)."""
+    since = inbox.now() - timedelta(hours=hours)
     return [{inbox.option_parts(str(o))[0].lower() for o in d.get("options") or []}
-            for d in load() if d.get("status") == "open"]
+            for d in load() if d.get("status") == "open"
+            or inbox.parse_time(d.get("answered_at") or d.get("closed_at")) > since]
